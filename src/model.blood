@@ -74,6 +74,7 @@ pub struct Entry {
 pub struct Saved {
     pub path: str
     pub text: str
+    pub deleted: bool = false
 }
 
 // --- documents -----------------------------------------------------------------------------------
@@ -135,6 +136,7 @@ pub struct Doc {
     /// The text before the AI touched it. While this is set the changes wait for a verdict.
     pub before: Option<Vec<str>> = .None
     pub hunks: Vec<Hunk> = []
+    pub semantic_due: bool = false
     pub diags: Vec<Diag> = []
     pub symbols: Vec<Symbol> = []
     pub foldable: Vec<Fold> = []
@@ -168,12 +170,12 @@ pub enum Tab { Problems, Output, Tests, Effects, Terminal }
 
 /// Scrolling areas that are not the editor.
 @derive(Copy, Eq)
-pub enum Region { Editor, Side, Panel, Chat, Palette, Suggest, Hover, ChatInput, Tabs, Settings, Effects }
+pub enum Region { Editor, Side, Panel, Chat, Palette, Suggest, Hover, ChatInput, Tabs, Settings, Effects, Semantic, InlineDiff }
 
-pub const REGIONS: u64 = 11
+pub const REGIONS: u64 = 13
 
 pub fn Region.index(r: Region) -> u64 {
-    match r { .Editor => 0, .Side => 1, .Panel => 2, .Chat => 3, .Palette => 4, .Suggest => 5, .Hover => 6, .ChatInput => 7, .Tabs => 8, .Settings => 9, .Effects => 10 }
+    match r { .Editor => 0, .Side => 1, .Panel => 2, .Chat => 3, .Palette => 4, .Suggest => 5, .Hover => 6, .ChatInput => 7, .Tabs => 8, .Settings => 9, .Effects => 10, .Semantic => 11, .InlineDiff => 12 }
 }
 
 @derive(Copy, Eq)
@@ -201,6 +203,8 @@ pub enum Act {
     Drop(u64)
     KeepFile(str)
     DropFile(str)
+    ExpandDelta { zone: Region, i: u64 }
+    Review(Site)
     RunTest(str)
     Stage(str)
     Unstage(str)
@@ -364,6 +368,8 @@ pub struct Chat {
     pub rounds: u64 = 0
     pub before: Vec<Saved> = []
     pub changed: Vec<str> = []
+    pub deleted: Vec<str> = []
+    pub semantic: SemanticDiff = SemanticDiff {}
     pub open: Vec<u64> = []
     pub status: str = ""
     /// Messages in the API's own form, when talking to it directly.
@@ -436,6 +442,7 @@ pub struct ProjectSearch {
 pub struct Place {
     pub path: str
     pub at: Pos
+    pub removed: Option<(u64, u64)> = .None
 }
 
 pub struct App {
@@ -555,6 +562,7 @@ pub struct App {
 
     pub chat: Chat = Chat {}
     pub ask: Option<AskBox> = .None
+    pub inline_diff: SemanticDiff = SemanticDiff {}
     pub guide: str = ""
     pub streams: Vec<(Job, Stream)> = []
     pub tab_at: Pos = Pos {}

@@ -8,10 +8,13 @@ wait 4000
 expect The compiler refused 1 definition
 expect 4 tests pass
 expect 1 file changed
+expect Semantic Diff
+expect public fn Vec2.unit
 expect Vec2.unit
 key ⌘1
 click 700 300
 key ⌘⏎
 wait 200
 absent 1 file changed
+absent Semantic Diff
 wait 10

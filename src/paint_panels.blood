@@ -225,7 +225,9 @@ pub fn App.paint_chat(a: App, mut c: Canvas, at: ui.Rect) {
     let changed_h: f32 = if a.chat.changed.is_empty() { 0.0 } else { 30.0 + std.f32.min(a.chat.changed.len().to_f32(), 5.0) * 24.0 }
     let box_h = field_h + chips_h + 40.0
     let box = rect(at.x + 12.0, at.y + at.h - box_h - 12.0, wide, box_h)
-    let list = rect(at.x, at.y + 38.0, at.w, box.y - changed_h - at.y - 46.0)
+    let room = box.y - changed_h - at.y - 46.0
+    let diff_h = if a.chat.busy { 0.0 } else { a.chat.semantic.height(room * 0.45) }
+    let list = rect(at.x, at.y + 38.0, at.w, std.f32.max(0.0, room - diff_h - (if diff_h > 0.0 { 6.0 } else { 0.0 })))
 
     if a.chat.turns.is_empty() { a.paint_chat_start(mut c, list) } else {
         let f = a.chat_flow(c, at.w - 32.0)
@@ -237,6 +239,10 @@ pub fn App.paint_chat(a: App, mut c: Canvas, at: ui.Rect) {
     }
 
     c.layer(at, .None)
+    if diff_h > 0.0 {
+        a.paint_semantic(mut c, rect(box.x, box.y - changed_h - diff_h - 12.0, wide, diff_h), a.chat.semantic, .Semantic)
+        c.layer(at, .None)
+    }
     if changed_h > 0.0 { a.paint_changed(mut c, rect(box.x, box.y - changed_h - 6.0, wide, changed_h)) }
     c.outline(box, t.base, if a.focus is .Chat { t.wash(t.blood, 0.75) } else { t.line }, 10.0)
     if chips_h > 0.0 { let _ = a.chips(mut c, rect(box.x, box.y, wide, chips_h), false) }

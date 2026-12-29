@@ -654,7 +654,25 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Suggest(i) => if a.here() is .Some(ix) { a.take_suggestion(ix, i) }
         .Keep(h) => if a.here() is .Some(ix) { a.settle_hunk(ix, h, true) }
         .Drop(h) => if a.here() is .Some(ix) { a.settle_hunk(ix, h, false) }
-        .KeepFile(p) => { if p.is_empty() { a.chat.changed.clear(); for i in 0..a.docs.len() { if !(a.docs[i].kind is .Compare) { a.settle_all(i, true) } } } else { a.chat.changed.retain({ q => q != p }); if a.doc_at(p) is .Some(ix) { a.settle_all(ix, true) } } }
+        .KeepFile(p) => if p.is_empty() {
+            a.chat.changed.clear()
+            a.chat.deleted.clear()
+            a.chat.semantic = SemanticDiff {}
+            for i in 0..a.docs.len() { if !(a.docs[i].kind is .Compare) { a.settle_all(i, true) } }
+        } else {
+            a.chat.forget_change(p)
+            if a.doc_at(p) is .Some(ix) { a.settle_all(ix, true) }
+        }
+        .ExpandDelta { zone, i } => if zone is .InlineDiff { a.inline_diff.toggle(i) } else { a.chat.semantic.toggle(i) }
+        .Review(s) => {
+            if a.doc_at(s.path) is .Some(ix) {
+                for f in a.docs[ix].foldable {
+                    if f.from < s.at.line && f.to >= s.at.line { a.docs[ix].folded.retain({ line => line != f.from }) }
+                }
+            }
+            a.go(s.path, s.at, s.removed)
+            if a.ask is .Some(box) && a.cur == Option<u64>.Some(box.doc) { a.focus = .Ask }
+        }
         .DropFile(p) => a.restore(p)
         .RunTest(name) => a.run_test(name)
         .Stage(p) => a.git(["add", "--", p])

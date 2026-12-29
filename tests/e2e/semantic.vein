@@ -1,0 +1,26 @@
+# A grouped service and a single error, in a file that is not open.
+wait 900
+open src/main.blood 15 1
+key ⌘L
+type Add log readers
+key ⏎
+wait 3200
+expect 3 tests pass
+expect Semantic Diff
+expect needs std.sys.Fs
+expect 2 functions
+expect fails std.sys.IoError
+expect 1 file changed
+click 1200 666
+expect logbook.blood:7
+click 1200 666
+wait 300
+expect Ln 7, Col 42
+expect logbook.blood:3
+click 1200 690
+expect Ln 3, Col 62
+key ⌘⌫
+wait 500
+absent Semantic Diff
+absent priv fn second
+absent 1 file changed

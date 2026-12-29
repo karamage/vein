@@ -1,0 +1,77 @@
+/// A compact, scrollable summary just above the files waiting for Keep / Undo.
+namespace vein
+
+const DELTA_H: f32 = 24.0
+const DELTA_HEAD: f32 = 29.0
+
+priv fn SemanticDiff.content(d: SemanticDiff) -> f32 {
+    let rows = d.groups.len()
+    for g in d.groups { if g.open { rows += g.sites.len() } }
+    rows.to_f32() * DELTA_H
+}
+
+pub fn SemanticDiff.height(d: SemanticDiff, room: f32) -> f32 {
+    if d.groups.is_empty() { return 0.0 }
+    let limit = std.f32.clamp(room - DELTA_HEAD, DELTA_H, 6.0 * DELTA_H)
+    DELTA_HEAD + std.f32.min(d.content(), limit) + 5.0
+}
+
+pub fn App.paint_semantic(a: App, mut c: Canvas, at: ui.Rect, d: SemanticDiff, zone: Region) {
+    let t = a.theme
+    if zone is .Semantic { c.outline(at, t.raised, t.line, 9.0) }
+    c.icon(rect(at.x + 9.0, at.y, 17.0, DELTA_HEAD), "plus.forwardslash.minus", 11.0, t.dim)
+    let _ = c.label(rect(at.x + 31.0, at.y, at.w - 42.0, DELTA_HEAD), "Semantic Diff", T_UI_M, t.text)
+    let list = rect(at.x + 5.0, at.y + DELTA_HEAD, at.w - 10.0, at.h - DELTA_HEAD - 5.0)
+    let content = d.content()
+    let off = a.offset(zone, content, list.h)
+    let w = list.w - (if content > list.h { 10.0 } else { 0.0 })
+    let y = list.y - off
+    let clip = overlap(list, c.layers[c.layers.len() - 1].clip)
+    if clip.h <= 0.0 { return }
+    c.layer(clip, .None)
+    for i in 0..d.groups.len() {
+        if y >= list.y + list.h { break }
+        let g = d.groups[i]
+        let n = g.sites.len()
+        if y + DELTA_H > list.y {
+            let r = rect(list.x, y, w, DELTA_H)
+            let act: Act = if n > 1 { .ExpandDelta { zone, i } } else { .Review(g.sites[0].clone()) }
+            let hot = c.hit(r, act)
+            if hot { c.fill(r, t.hover, 5.0) }
+            let ink = match g.sign { "+" => t.good, "−" => t.bad, _ => t.info }
+            c.label_center(rect(r.x, y, 24.0, DELTA_H), g.sign, T_BODY_B, ink)
+            let detail = if n > 1 {
+                if g.label == ".clone()" { "$n calls" } else if g.label.starts_with("FFI ") { "$n sites" } else { "$n functions" }
+            } else if !g.sites[0].owner.is_empty() { g.sites[0].owner.clone() } else { g.sites[0].location() }
+            let icon = if n > 1 { if g.open { "chevron.down" } else { "chevron.right" } } else { "arrow.up.right" }
+            if n > 1 || hot { c.icon(rect(r.x + w - 19.0, y, 16.0, DELTA_H), icon, 8.0, t.dim) }
+            c.delta_text(t, r, g.label, detail)
+        }
+        y += DELTA_H
+        if !g.open { continue }
+        for s in g.sites {
+            if y >= list.y + list.h { break }
+            if y + DELTA_H > list.y {
+                let r = rect(list.x, y, w, DELTA_H)
+                let hot = c.hit(r, .Review(s.clone()))
+                if hot { c.fill(r, t.hover, 5.0) }
+                c.vline(r.x + 12.0, y, DELTA_H)
+                c.delta_text(t, r, if s.owner.is_empty() { a.short(s.path) } else { s.owner.clone() }, if s.owner.is_empty() { "L${s.number()}" } else { s.location() })
+                if hot { c.icon(rect(r.x + w - 19.0, y, 16.0, DELTA_H), "arrow.up.right", 8.0, t.dim) }
+            }
+            y += DELTA_H
+        }
+    }
+    if content > list.h && clip.h == list.h { c.scrollbar(t, list, zone, content, off) }
+}
+
+priv fn Site.number(s: Site) -> u64 { (s.old_line ?? s.at.line) + 1 }
+
+priv fn Site.location(s: Site) -> str { "${base_name(s.path)}:${s.number()}" }
+
+priv fn Canvas.delta_text(mut c: Canvas, t: Theme, r: ui.Rect, label: str, detail: str) {
+    let space = r.w - 52.0
+    let w = c.label(rect(r.x + 26.0, r.y, space - std.f32.min(space * 0.34, c.width(detail, T_SMALL)), r.h), label, T_UI, t.text)
+    let tail = c.elide(detail, T_SMALL, space - w)
+    let _ = c.label_right(rect(r.x, r.y, r.w - 21.0, r.h), tail, T_SMALL, t.dim)
+}

@@ -271,6 +271,9 @@ pub fn App.send_chat(mut a: App) {
     a.chat.mentions.clear()
     a.chat.rounds = 0
     a.chat.changed.clear()
+    a.chat.deleted.clear()
+    a.chat.semantic = SemanticDiff {}
+    a.scroll[Region.Semantic.index()] = 0.0
     a.chat.before.clear()
     if a.chat.edits { a.ask_for(.Snapshot { first: true }) }
     a.run_agent(prompt)
@@ -533,25 +536,53 @@ pub fn App.stop_agent(mut a: App) {
 pub fn App.on_changed(mut a: App, files: Vec<Saved>) {
     for f in files {
         let was = a.chat.before.find_index({ s => s.path == f.path })
-        let same = match was { .Some(i) => a.chat.before[i].text == f.text, .None => false }
-        a.chat.changed.retain({ p => p != f.path })
-        if !same { a.chat.changed.push(f.path.clone()) }
+        let same = match was { .Some(i) => !f.deleted && a.chat.before[i].text == f.text, .None => f.deleted }
+        let pending = a.chat.changed.contains(f.path)
+        if same { a.chat.forget_change(f.path) } else {
+            if !pending { a.chat.changed.push(f.path.clone()) }
+            a.chat.deleted.retain({ p => p != f.path })
+            if f.deleted { a.chat.deleted.push(f.path.clone()) }
+        }
         if a.doc_at(f.path) is .Some(ix) {
+            // A disk reload can beat the snapshot. Install the baseline in either order.
+            if !pending || same || a.docs[ix].before is .None { a.docs[ix].before = a.text_before(f.path) }
             if a.docs[ix].buf.text() != f.text {
-                let old = a.docs[ix].buf.lines.clone()
-                if a.docs[ix].before is .None { a.docs[ix].before = .Some(match was { .Some(i) => split_lines(a.chat.before[i].text), .None => old }) }
                 a.docs[ix].buf.set_text(f.text)
                 a.docs[ix].buf.mark_saved()
-                a.edited(ix)
-                // Bring the first change into view if this is what's being looked at.
-                if a.cur == Option<u64>.Some(a.docs[ix].id) && !a.docs[ix].hunks.is_empty() && a.now > a.typed_at + 3000 * MS {
-                    let l = a.docs[ix].hunks[a.docs[ix].hunks.len() - 1].at
-                    a.show_line(ix, l)
-                }
             }
+            a.edited(ix)
+            a.refresh_semantic(ix)
+            if a.cur == Option<u64>.Some(a.docs[ix].id) && !a.docs[ix].hunks.is_empty() && a.now > a.typed_at + 3000 * MS {
+                let l = a.docs[ix].hunks[a.docs[ix].hunks.len() - 1].at
+                a.show_line(ix, l)
+            }
+        } else if f.path.ends_with(".blood") && a.text_before(f.path) is .Some(old) {
+            let new = split_lines(f.text)
+            a.chat.semantic.update(f.path, old, new, hunks_between(old, new))
         }
     }
     a.stale = true
+}
+
+pub fn Chat.forget_change(mut chat: Chat, path: str) {
+    chat.changed.retain({ p => p != path })
+    chat.deleted.retain({ p => p != path })
+    chat.semantic.forget(path)
+}
+
+pub fn App.refresh_semantic(mut a: App, ix: u64) {
+    if !a.docs[ix].semantic_due { return }
+    a.docs[ix].semantic_due = false
+    let d = a.docs[ix]
+    let .Some(old) = d.before else { return }
+    if a.ask is .Some(box) && box.doc == d.id && box.applied && !box.busy && box.error.is_empty() {
+        a.inline_diff.update(d.path, old, d.buf.lines, d.hunks)
+        a.stale = true
+    }
+    if a.chat.changed.contains(d.path) {
+        a.chat.semantic.update(d.path, old, d.buf.lines, d.hunks)
+        a.stale = true
+    }
 }
 
 /// The text a changed file had before the agent, for a tab opened afterwards.
@@ -565,13 +596,19 @@ pub fn App.settle_hunk(mut a: App, ix: u64, k: u64, keep: bool) {
     if k >= a.docs[ix].hunks.len() { return }
     if keep {
         let next = with_hunk(before, a.docs[ix].buf.lines, a.docs[ix].hunks, k)
+        // Reopening the tab or undoing the remaining files must preserve the accepted hunk.
+        let path = a.docs[ix].path.clone()
+        if a.chat.changed.contains(path) {
+            let saved = Saved { path: path.clone(), text: std.text.join(next, "\n") }
+            if a.chat.before.find_index({ s => s.path == path }) is .Some(i) { a.chat.before[i] = saved } else { a.chat.before.push(saved) }
+        }
         a.docs[ix].before = .Some(next)
     } else {
         let next = without_hunk(a.docs[ix].buf.lines, a.docs[ix].hunks[k])
         a.docs[ix].buf.set_text(std.text.join(next, "\n"))
     }
     a.edited(ix)
-    if a.docs[ix].hunks.is_empty() { a.end_review(ix) }
+    if a.docs[ix].hunks.is_empty() { a.end_review(ix) } else { a.refresh_semantic(ix) }
     if !keep && a.docs[ix].kind is .File && !a.docs[ix].path.is_empty() && a.ask is .None { a.save(ix) }
 }
 
@@ -592,7 +629,7 @@ priv fn App.end_review(mut a: App, ix: u64) {
     a.docs[ix].before = .None
     a.docs[ix].hunks = []
     let path = a.docs[ix].path.clone()
-    a.chat.changed.retain({ p => p != path })
+    a.chat.forget_change(path)
     if a.ask is .Some(box) && box.doc == a.docs[ix].id && !box.busy { a.ask = .None; a.focus = .Editor }
 }
 
@@ -612,7 +649,7 @@ pub fn App.restore(mut a: App, only: str) {
                 if a.doc_at(p) is .Some(ix) { a.end_review(ix); a.drop_doc(ix) }
             }
         }
-        a.chat.changed.retain({ x => x != p })
+        a.chat.forget_change(p)
     }
     a.timers.tree = a.after(100)
 }
@@ -630,6 +667,7 @@ pub fn App.open_ask(mut a: App) {
     let to = Pos.at(last, b.lines[last].len())
     a.suggest = .None
     a.docs[ix].ghost = .None
+    a.inline_diff = SemanticDiff {}
     a.ask = .Some(AskBox { doc: a.docs[ix].id, from, to, original: b.slice(from, to), input: Buffer.new(""), end: to })
     a.focus = .Ask
     a.docs[ix].laid_rev = 0
@@ -655,6 +693,8 @@ pub fn App.send_ask(mut a: App) {
     prompt.push("Instruction: $want")
     if a.docs[ix].before is .None { a.docs[ix].before = .Some(b.lines.clone()) }
     box.busy = true
+    a.inline_diff = SemanticDiff {}
+    a.scroll[Region.InlineDiff.index()] = 0.0
     box.error = ""
     box.answer = ""
     box.original = region_text
@@ -695,6 +735,7 @@ priv fn App.on_inline(mut a: App, move e: AiEvent) {
         _ => ()
     }
     a.ask = .Some(box)
+    if a.ask is .Some(done) && !done.busy { a.refresh_semantic(ix) }
 }
 
 /// Replaces the region with the answer so far, as one undo step however often it runs.

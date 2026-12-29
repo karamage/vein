@@ -32,11 +32,25 @@ out({"type": "system", "subtype": "init", "session_id": "stub-session", "tools":
 if "--system-prompt" in args:                       # inline prompt, Tab, commit message
     if "<REGION>" in prompt:
         region = prompt.split("<REGION>")[1].split("</REGION>")[0]
+        if "require a clock" in prompt:
+            region = region.replace("area(s: Shape) -> f64", "area(s: Shape) -> f64 needs { std.sys.Clock }")
         say(region.replace("3.14159", "std.f64.PI").replace("side * side", "std.f64.abs(side) * std.f64.abs(side)") + "\n")
     elif "diff --git" in prompt or "commit" in prompt.lower(): say("Weigh the pull of every body by its mass")
     else: say("// from the stub")
     end()
 elif "FAILHARD" in prompt: end("Credit balance is too low", True)
+elif "Add log readers" in prompt:
+    edit("src/logbook.blood", "namespace orbit", """namespace orbit
+
+priv fn first(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_log(path)?
+}
+
+priv fn second(path: str) -> str needs { std.sys.Fs } {
+    read_log(path) ?? ""
+}""")
+    say("Added two log readers.")
+    end()
 elif "refuses the project" in prompt:               # second round
     say("The method is called `length`, not `len`. Fixing that.\n")
     edit("src/vec2.blood", "a.len()", "a.length()")

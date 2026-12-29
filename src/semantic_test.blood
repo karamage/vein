@@ -1,0 +1,151 @@
+namespace vein
+
+priv fn changes(before: str, after: str) -> SemanticDiff {
+    let d = SemanticDiff {}
+    let old = split_lines(before)
+    let new = split_lines(after)
+    d.update("/p/a.blood", old, new, hunks_between(old, new))
+    d
+}
+
+priv fn labels(d: SemanticDiff) -> Vec<str> {
+    Vec.from_fn<str>(d.groups.len(), { i => "${d.groups[i].sign} ${d.groups[i].label}" })
+}
+
+test "semantic: names, not positions, pair methods and namespaces" {
+    let d = changes("namespace a\npriv fn T.f() needs { A } fails { E } {}\nfn U.f() needs { B } {}\nnamespace b\nfn T.f() {}",
+        "namespace a\nfn U.f() needs { B } {}\npriv fn T.f() needs { B } {}\nnamespace b\nfn T.f() needs { B } {}")
+    assert labels(d) == ["+ needs B", "− needs A", "− fails E"]
+    assert d.groups[0].sites.len() == 2
+    assert d.groups[0].sites[0].owner == "T.f"
+    assert d.groups[0].sites[1].at.line == 4
+    assert d.groups[2].sites[0].removed == Option<(u64,u64)>.Some((0, 0))
+}
+
+test "semantic: multiline effects are sets, closures and comments stay out" {
+    let old = "pub fn Config.load<T>(f: () -> T needs { X }) -> T needs { A, std.sys.Fs } fails { E<A, B> } { f() }"
+    let new = "fn Config.load<T>(\n f: () -> T needs { X },\n) -> T\n needs{ std.sys.Fs, // fails { Bug }\n A, A, }\n fails\n { E<A,B>, }\n{ f() }"
+    assert changes(old, new).groups.is_empty()
+    let d = changes(old, new.replace("A, A,", "std.sys.Process,").replace("E<A,B>", "Other"))
+    assert labels(d) == ["+ needs std.sys.Process", "+ fails Other", "− needs A", "− fails E<A,B>"]
+    assert d.groups[0].sites[0].at == Pos.at(4, 1)
+    assert d.groups[1].sites[0].at.line == 6
+    assert changes(old, old.replace("-> T needs { X }", "-> T needs { Y }")).groups.len() == 1
+}
+
+test "semantic: public signatures, new and deleted functions" {
+    let d = changes("pub fn f(\n x: str\n) {}\npriv fn g() {}\nfn gone() fails { E } {}",
+        "pub fn f(\n x: u64\n) {}\npriv fn g(x: str) {}\nfn added() needs { A } {}")
+    assert labels(d) == ["~ public fn f", "+ needs A", "+ public fn added", "− fails E", "− public fn gone"]
+    assert d.groups[0].sites[0].at.line == 1
+    assert d.groups[3].sites[0].removed == Option<(u64,u64)>.Some((1, 1))
+    assert labels(changes("pub fn f() {}", "priv fn f() {}")) == ["− public fn f"]
+}
+
+test "semantic: clone sites and explicit FFI symbols survive strings and comments" {
+    let old = "extern service C { fn x() = \"old\" }\nfn f() { a.clone(); b.clone() }"
+    let new = "extern service C { fn x() = \"new\" }\n@export(\"run\") fn f() { a.clone(); c.clone(); c.clone() }\n// z.clone()\nconst NOTE: str = \"fn z() needs { A } { z.clone() }\""
+    let d = changes(old, new)
+    assert labels(d) == ["+ FFI import new", "+ FFI export run", "+ .clone()", "− FFI import old", "− .clone()"]
+    assert d.groups[2].sites.len() == 2
+    assert d.groups[4].sites.len() == 1
+}
+
+priv fn review_app() -> App {
+    let a = App.new("/p", "/h", Tools {})
+    a.w = 1400.0
+    a.h = 900.0
+    a.chat.before = [Saved { path: "/p/a.blood", text: "fn f() {}\n\nfn g() {}" }]
+    a.on_changed([
+        Saved { path: "/p/a.blood", text: "fn f() needs { A } {}\n\nfn g() fails { E } {}" },
+        Saved { path: "/p/b.blood", text: "priv fn b() needs { A } {}" },
+        Saved { path: "/p/readme.md", text: "fn c() needs { C } {}" },
+    ])
+    a
+}
+
+test "semantic: deltas accumulate across snapshots and disappear on retries and review" {
+    let a = review_app()
+    assert labels(a.chat.semantic) == ["+ needs A", "+ fails E"]
+    assert a.chat.semantic.groups[0].sites.len() == 2
+    a.on_changed([Saved { path: "/p/a.blood", text: "fn f() needs { A } {}\n\nfn g() fails { E } {}" }])
+    assert a.chat.semantic.groups[0].sites.len() == 2
+    a.on_changed([Saved { path: "/p/a.blood", text: "fn f() {}\n\nfn g() {}" }])
+    assert labels(a.chat.semantic) == ["+ needs A"]
+    assert a.chat.semantic.groups[0].sites.len() == 1
+    a.act(.KeepFile("/p/b.blood"), 0.0, 0.0, ui.Mods {}, 1)
+    assert a.chat.semantic.groups.is_empty()
+    assert a.chat.changed == ["/p/readme.md"]
+}
+
+test "semantic: accepting a hunk advances the baseline even after reopening and undoing all" {
+    let a = review_app()
+    let new = "fn f() needs { A } {}\n\nfn g() fails { E } {}"
+    let ix = a.add_doc("/p/a.blood", new, 1)
+    a.settle_hunk(ix, 0, true)
+    assert a.chat.semantic.groups[0].sites.len() == 1
+    assert a.chat.semantic.groups[0].sites[0].owner == "b"
+    a.drop_doc(ix)
+    let j = a.add_doc("/p/a.blood", new, 1)
+    assert a.docs[j].hunks.len() == 1
+    a.restore("")
+    assert a.chat.semantic.groups.is_empty()
+    assert a.docs[j].buf.text() == "fn f() needs { A } {}\n\nfn g() {}"
+}
+
+test "semantic: an open file can be reloaded before the snapshot and rejected hunk by hunk" {
+    let a = App.new("/p", "/h", Tools {})
+    let path = "/p/a.blood"
+    a.chat.before = [Saved { path: path.clone(), text: "fn f() {}\n\nfn g() {}" }]
+    let new = "fn f() needs { A } {}\n\nfn g() fails { E } {}"
+    let ix = a.add_doc(path, new, 1)
+    a.on_changed([Saved { path: path.clone(), text: new }])
+    assert a.docs[ix].hunks.len() == 2
+    a.settle_hunk(ix, 0, false)
+    assert labels(a.chat.semantic) == ["+ fails E"]
+    a.settle_hunk(ix, 0, false)
+    assert a.chat.semantic.groups.is_empty() && a.chat.changed.is_empty()
+}
+
+test "semantic: a deleted file opens at the removed row without writing it" {
+    let a = App.new("/p", "/h", Tools {})
+    a.w = 1400.0
+    a.h = 700.0
+    let path = "/p/gone.blood"
+    a.chat.before = [Saved { path: path.clone(), text: "${"// code\n".repeat(60)}priv fn f() fails { E } {}\n${"// after\n".repeat(80)}" }]
+    a.on_changed([Saved { path: path.clone(), text: "", deleted: true }])
+    let site = a.chat.semantic.groups[0].sites[0].clone()
+    assert site.removed == Option<(u64, u64)>.Some((0, 60))
+    a.act(.Review(site), 0.0, 0.0, ui.Mods {}, 1)
+    a.on_ev(.NoFile { path, why: .Open, error: "gone" })
+    assert a.docs.len() == 1
+    assert a.docs[0].scroll_y > 900.0
+    assert !a.reqs.any({ r => r is .Write { .. } })
+    a.act(.KeepFile(""), 0.0, 0.0, ui.Mods {}, 1)
+    assert a.chat.semantic.groups.is_empty()
+}
+
+test "semantic: raw examples stay out, interpolation is code, and receivers distinguish calls" {
+    let d = changes("fn f() { a.name.clone() }",
+        "const DOC: str = r#\"say(\"hello\")\nfn fake() needs { Fake } { x.clone() }\n\"#\nfn f() { b.name.clone(); say(\"$${other.clone()}\") }")
+    assert labels(d) == ["+ .clone()", "− .clone()"]
+    assert d.groups[0].sites.len() == 2
+    assert d.groups[1].sites.len() == 1
+}
+
+test "semantic: old positions account for insertions and trailing removals" {
+    let d = changes("fn f() {}\n\npriv fn gone() needs { A } {}", "fn f() {}\n// extra\n\n")
+    assert labels(d) == ["− needs A"]
+    assert d.groups[0].sites[0].old_line == Option<u64>.Some(2)
+    assert d.groups[0].sites[0].at.line == 3
+    assert d.groups[0].sites[0].removed == Option<(u64,u64)>.Some((1, 0))
+}
+
+test "semantic: body edits, comments and non-Blood files have no summary" {
+    assert changes("fn f() { 1 }", "fn f() { 2 } // needs { Fake }").groups.is_empty()
+    let d = SemanticDiff {}
+    let old: Vec<str> = [""]
+    let new: Vec<str> = ["fn f() needs { Fake } {}"]
+    d.update("notes.md", old, new, hunks_between(old, new))
+    assert d.groups.is_empty()
+}

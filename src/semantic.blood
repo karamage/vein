@@ -1,0 +1,265 @@
+/// Semantic Diff reads both sides of the review, including files that have no open tab.
+/// A source signature is available even if the compiler refused the agent's last edit.
+namespace vein
+
+pub struct SemanticDiff {
+    pub groups: Vec<Delta> = []
+}
+
+pub struct Delta {
+    pub sign: str
+    pub label: str
+    pub sites: Vec<Site> = []
+    pub open: bool = false
+}
+
+pub struct Site {
+    pub path: str
+    pub owner: str
+    pub at: Pos
+    /// A removal points into the red rows above the caret, even for a whole deleted function.
+    pub removed: Option<(u64, u64)> = .None
+    pub old_line: Option<u64> = .None
+}
+
+pub fn SemanticDiff.toggle(mut d: SemanticDiff, i: u64) {
+    if i < d.groups.len() && d.groups[i].sites.len() > 1 { d.groups[i].open = !d.groups[i].open }
+}
+
+pub fn SemanticDiff.forget(mut d: SemanticDiff, path: str) {
+    for g in mut d.groups { g.sites.retain({ s => s.path != path }) }
+    d.prune()
+}
+
+priv fn SemanticDiff.prune(mut d: SemanticDiff) {
+    d.groups.retain({ g => !g.sites.is_empty() })
+    for g in mut d.groups {
+        if g.sites.len() == 1 { g.open = false; continue }
+        // Opening one file refreshes it. Keep the sites under the pointer in place.
+        g.sites.sort_by { x, y =>
+            if x.path != y.path { x.path.cmp(y.path) }
+            else if x.at.line != y.at.line { x.at.line.cmp(y.at.line) }
+            else { (x.old_line ?? x.at.col).cmp(y.old_line ?? y.at.col) }
+        }
+    }
+}
+
+priv fn SemanticDiff.add(mut d: SemanticDiff, sign: str, label: str, move site: Site) {
+    if d.groups.find_index({ g => g.sign == sign && g.label == label }) is .Some(i) {
+        d.groups[i].sites.push(site)
+    } else { d.groups.push(Delta { sign: sign.clone(), label: label.clone(), sites: [site] }) }
+}
+
+/// A fact is identified by its qualified name. For public functions we also compare the
+/// parameter and result tokens. Effect rows have their own entries so order never matters.
+priv struct Fact {
+    key: str
+    label: str
+    owner: str
+    at: Pos
+    signature: str = ""
+    last: u64 = 0
+}
+
+priv struct Facts {
+    items: Vec<Fact> = []
+    index: Map<str, u64> = Map.new()
+}
+
+priv fn Facts.put(mut facts: Facts, move f: Fact) {
+    if facts.index.contains(f.key) { return }
+    facts.index.insert(f.key.clone(), facts.items.len())
+    facts.items.push(f)
+}
+
+/// The same masking as Effect Map. Keep the original coordinates, including across line
+/// breaks in a parameter list or between an effect name and its opening brace.
+priv fn tokens_of(lines: Vec<str>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let nest: Vec<u64> = []
+    for line in 0..lines.len() {
+        let code = bare_line(lines[line], mut nest)
+        let bytes: [u8] = code
+        let i: u64 = 0
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+            let col = i
+            if is_word(c.to_u32()) { i = code.skip_bytes(i, { b => is_word(b.to_u32()) }) } else { i += 1 }
+            out.push(Spot { name: code[col..i].clone(), line, col })
+        }
+    }
+    out
+}
+
+priv fn Spot.pos(s: Spot) -> Pos { Pos.at(s.line, s.col) }
+
+/// The name after `fn` or `namespace`, including a method's receiver.
+priv fn dotted(ts: Vec<Spot>, start: u64) -> str {
+    if start >= ts.len() || !is_word(ts[start].name.scalar_at(0)) { return "" }
+    let name = ts[start].name.clone()
+    let i = start + 1
+    while i + 1 < ts.len() && ts[i].name == "." {
+        name.push(".")
+        name.push(ts[i + 1].name)
+        i += 2
+    }
+    name
+}
+
+/// Read a whole row before recording any of it. Commas inside type arguments are not separators.
+priv fn Facts.effects(mut facts: Facts, ts: Vec<Spot>, start: u64, scope: str, owner: str) -> u64 {
+    let word = ts[start].name
+    let parts: Vec<Spot> = []
+    let name = ""
+    let from = start + 2
+    let depth: u64 = 0
+    for i in from..ts.len() {
+        let t = ts[i].name
+        if t == "{" || t == "fn" { return i }
+        if t == "}" || (depth == 0 && t == ",") {
+            if !name.is_empty() { parts.push(Spot { name, line: ts[from].line, col: ts[from].col }) }
+            if t == "}" {
+                for p in parts {
+                    let label = "$word ${p.name}"
+                    facts.put(Fact { key: "$scope.$owner $label", label, owner: owner.clone(), at: p.pos() })
+                }
+                return i + 1
+            }
+            from = i + 1
+            name = ""
+            continue
+        }
+        if t == "<" || t == "(" || t == "[" { depth += 1 }
+        if (t == ">" || t == ")" || t == "]") && depth > 0 { depth -= 1 }
+        name.push(t)
+    }
+    ts.len()
+}
+
+/// Stop at the body, skipping braces belonging to closures, effects and contracts.
+priv fn Facts.function(mut facts: Facts, ts: Vec<Spot>, start: u64, scope: str) -> u64 {
+    let owner = dotted(ts, start + 1)
+    if owner.is_empty() { return start + 1 }
+    let public = start == 0 || ts[start - 1].name != "priv"
+    let signature = ""
+    let depth: u64 = 0
+    let i = start + 1
+    while i < ts.len() {
+        let t = ts[i].name
+        if depth == 0 {
+            if t == "fn" && i + 1 < ts.len() && ts[i + 1].name != "(" { break }
+            if (t == "needs" || t == "fails") && i + 1 < ts.len() && ts[i + 1].name == "{" {
+                i = facts.effects(ts, i, scope, owner)
+                continue
+            }
+            if t == "{" && ts[i - 1].name != "from" && ts[i - 1].name != "ensures" {
+                if public {
+                    facts.put(Fact { key: "fn $scope.$owner", label: "public fn $owner", owner: "", at: ts[start].pos(), signature, last: ts[i].line })
+                }
+                break
+            }
+        }
+        if t == "(" || t == "[" || t == "{" { depth += 1 }
+        if (t == ")" || t == "]" || t == "}") && depth > 0 { depth -= 1 }
+        if public && !(t == "," && i + 1 < ts.len() && ts[i + 1].name == ")") {
+            signature.push(" ")
+            signature.push(t)
+        }
+        i += 1
+    }
+    i
+}
+
+/// String contents are only significant here when the declaration names a C symbol.
+priv fn Facts.symbol(mut facts: Facts, ts: Vec<Spot>, i: u64, lines: Vec<str>, kind: str) {
+    if i + 1 >= ts.len() || ts[i].name != "\"" || ts[i + 1].name != "\"" || ts[i].line != ts[i + 1].line { return }
+    let name = lines[ts[i].line][ts[i].col + 1..ts[i + 1].col]
+    let label = "FFI $kind $name"
+    facts.put(Fact { key: label.clone(), label, owner: "", at: ts[i].pos() })
+}
+
+/// A clone already present on a rewritten line does not count twice. Match occurrences
+/// by receiver within a hunk, never cancelling a removal against an unrelated addition.
+priv fn read_facts(lines: Vec<str>, hunks: Vec<Hunk>, old: bool) -> Facts {
+    let facts = Facts {}
+    let ts = tokens_of(lines)
+    let scope = ""
+    let depth: u64 = 0
+    let external = false
+    let h: u64 = 0
+    let gone: u64 = 0
+    let added: u64 = 0
+    let copies: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < ts.len() {
+        let t = ts[i].name
+        if depth == 0 {
+            if t == "namespace" { scope = dotted(ts, i + 1) }
+            if t == "fn" { i = facts.function(ts, i, scope); continue }
+            if t == "extern" && i + 1 < ts.len() && ts[i + 1].name == "service" { external = true }
+            if t == "@" && i + 2 < ts.len() && ts[i + 1].name == "export" && ts[i + 2].name == "(" {
+                facts.symbol(ts, i + 3, lines, "export")
+            }
+        }
+        if external && depth == 1 && t == "=" { facts.symbol(ts, i + 1, lines, "import") }
+        if t == "{" { depth += 1 }
+        if t == "}" && depth > 0 { depth -= 1; if depth == 0 { external = false } }
+        if t == "." && i > 0 && i + 3 < ts.len() && ts[i + 1].name == "clone" && ts[i + 2].name == "(" && ts[i + 3].name == ")" {
+            let line = ts[i].line
+            while h < hunks.len() {
+                let at = if old { hunks[h].at - added + gone } else { hunks[h].at }
+                if line < at { break }
+                if line < at + (if old { hunks[h].old.len() } else { hunks[h].len }) {
+                    let receiver = receiver_before(lines[line], ts[i].col)
+                    let key = "clone $h ${if receiver.is_empty() { ts[i - 1].name.clone() } else { receiver }}"
+                    let n = copies.get_cloned(key) ?? 0
+                    copies.insert(key.clone(), n + 1)
+                    facts.put(Fact { key: "$key $n", label: ".clone()", owner: "", at: ts[i].pos() })
+                    break
+                }
+                gone += hunks[h].old.len()
+                added += hunks[h].len
+                h += 1
+            }
+        }
+        i += 1
+    }
+    facts
+}
+
+/// Locate an old line among the editor's interleaved red and green rows.
+priv fn removal(path: str, f: Fact, hunks: Vec<Hunk>, n: u64) -> Site {
+    let line = f.at.line
+    for h in 0..hunks.len() {
+        let at = hunks[h].at
+        if line < at { break }
+        if line < at + hunks[h].old.len() {
+            return Site { path: path.clone(), owner: f.owner.clone(), at: Pos.at(if at < n { at } else { n - 1 }, 0), removed: .Some((h, line - at)), old_line: .Some(f.at.line) }
+        }
+        line = line - hunks[h].old.len() + hunks[h].len
+    }
+    Site { path: path.clone(), owner: f.owner.clone(), at: Pos.at(line, f.at.col) }
+}
+
+pub fn SemanticDiff.update(mut d: SemanticDiff, path: str, before: Vec<str>, after: Vec<str>, hunks: Vec<Hunk>) {
+    if !path.ends_with(".blood") || hunks.is_empty() { d.forget(path); return }
+    // Reuse groups so a refresh (e.g. opening a tab) keeps their order and disclosure state.
+    for g in mut d.groups { g.sites.retain({ s => s.path != path }) }
+    let old = read_facts(before, hunks, true)
+    let new = read_facts(after, hunks, false)
+    for f in new.items {
+        let at = f.at
+        let sign = "+"
+        if old.index.get_cloned(f.key) is .Some(i) {
+            if old.items[i].signature == f.signature { continue }
+            sign = "~"
+            for h in hunks { if h.at >= f.at.line && h.at <= f.last { at = Pos.at(h.at, 0); break } }
+        }
+        d.add(sign, f.label, Site { path: path.clone(), owner: f.owner.clone(), at })
+    }
+    for f in old.items {
+        if !new.index.contains(f.key) { d.add("−", f.label, removal(path, f, hunks, after.len())) }
+    }
+    d.prune()
+}

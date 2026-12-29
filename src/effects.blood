@@ -174,8 +174,8 @@ pub fn ops_of(names: Map<str, bool>, service: str, text: str) -> Vec<Op> {
 
 /// A line with the words of strings and comments blanked out, so that every byte keeps its column. What
 /// stands in `${..}` is code. `nest` is what the line begins inside of: 0 for a string, and for code in
-/// a string how many braces are open.
-priv fn bare_line(line: str, mut nest: Vec<u64>) -> str {
+/// a string how many braces are open. Raw strings have no interpolation or escapes.
+pub fn bare_line(line: str, mut nest: Vec<u64>) -> str {
     let out: Vec<u8> = std.bytes.of_str(line)
     let n = out.len()
     let i: u64 = 0
@@ -183,12 +183,23 @@ priv fn bare_line(line: str, mut nest: Vec<u64>) -> str {
         let c = out[i]
         let next = if i + 1 < n { out[i + 1] } else { 0u8 }
         let deep = nest.len()
+        if deep > 0 && nest[deep - 1] == std.u64.MAX {
+            if c == '"' && next == '#' { let _ = try nest.pop(); i += 2; continue }
+            out[i] = ' '
+            i += 1
+            continue
+        }
         if deep > 0 && nest[deep - 1] == 0 {
             if c == '"' { let _ = try nest.pop(); i += 1; continue }
             out[i] = ' '
             if c == '$' && next == '{' { nest.push(1); i += 2; continue }
             if (c == '\\' || (c == '$' && next == '$')) && i + 1 < n { out[i + 1] = ' '; i += 1 }
             i += 1
+            continue
+        }
+        if c == 'r' && next == '#' && i + 2 < n && out[i + 2] == '"' {
+            nest.push(std.u64.MAX)
+            i += 3
             continue
         }
         if c == '"' { nest.push(0) } else if c == '/' && next == '/' { for k in i..n { out[k] = ' ' }; break } else if c == '\'' {

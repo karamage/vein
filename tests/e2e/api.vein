@@ -10,4 +10,6 @@ expect over the API
 absent BAD RESULTS
 expect 3 tests pass
 expect pub fn Vec2.flip
+expect Semantic Diff
+expect public fn Vec2.flip
 wait 10

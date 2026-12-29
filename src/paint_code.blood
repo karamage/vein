@@ -385,10 +385,11 @@ priv fn App.paint_ask(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
     let .Some(box) = a.ask else { return }
     let r = a.docs[ix].rows.find_index({ x => x.kind is .Ask }) ?? 0
     let y = e.y + a.row_y(ix, r) - a.docs[ix].scroll_y
-    if y > e.y + e.h || y + ASK_H < e.y { return }
+    let height = a.ask_room(ix) + a.line_h()
+    if y > e.y + e.h || y + height < e.y { return }
     let g = a.gutter_w(ix)
     c.layer(e, .None)
-    let b = rect(e.x + g, y + 5.0, std.f32.min(e.w - g - 30.0, 640.0), ASK_H - 10.0)
+    let b = rect(e.x + g, y + 5.0, std.f32.min(e.w - g - 30.0, 640.0), height - 10.0)
     let _ = c.hit(b, .Focus(.Ask), .Arrow)
     c.outline(b, t.raised, t.wash(t.blood, 0.75), 9.0)
     c.icon(rect(b.x + 8.0, b.y + 8.0, 20.0, 22.0), "sparkles", 12.0, t.blood)
@@ -404,6 +405,9 @@ priv fn App.paint_ask(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
         let x = b.x + 10.0
         x += c.button(t, x, by, 23.0, "checkmark", "Keep ⌘⏎", .Do(.AcceptAll), .Primary) + 7.0
         let _ = c.button(t, x, by, 23.0, "xmark", "Undo ⎋", .Do(.RejectAll), .Soft)
+        if height > ASK_H {
+            a.paint_semantic(mut c, rect(b.x + 6.0, b.y + 34.0, b.w - 12.0, height - ASK_H), a.inline_diff, .InlineDiff)
+        }
         return
     }
     let _ = c.label(rect(b.x + 12.0, by, b.w - 100.0, 22.0), "⏎ to write, ⎋ to close", T_SMALL, t.faint)

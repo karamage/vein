@@ -133,6 +133,7 @@ pub fn App.edited(mut a: App, ix: u64) {
     a.close_twice = 0
     if a.docs[ix].buf.take_dirty() is .Some(line) { a.docs[ix].hl.cut(line) }
     if a.docs[ix].before is .Some(old) { a.docs[ix].hunks = hunks_between(old, a.docs[ix].buf.lines) } else { a.docs[ix].hunks = [] }
+    a.docs[ix].semantic_due = a.docs[ix].before is .Some(_) && a.docs[ix].kind is .File && a.docs[ix].hl.lang == "blood"
     if a.docs[ix].head is .Some(old) { a.docs[ix].marks = hunks_between(old, a.docs[ix].buf.lines) }
     a.docs[ix].laid_rev = 0
     a.docs[ix].preview = false
@@ -163,7 +164,7 @@ pub fn App.content_h(a: App, ix: u64) -> f32 { a.docs[ix].rows.len().to_f32() * 
 
 /// The inline prompt is taller than a line; this is by how much.
 pub fn App.ask_room(a: App, ix: u64) -> f32 {
-    match a.ask { .Some(box) => if box.doc == a.docs[ix].id { ASK_H - a.line_h() } else { 0.0 }, .None => 0.0 }
+    match a.ask { .Some(box) => if box.doc == a.docs[ix].id { ASK_H + a.inline_diff.height(126.0) - a.line_h() } else { 0.0 }, .None => 0.0 }
 }
 
 pub const ASK_H: f32 = 84.0
@@ -184,7 +185,7 @@ pub fn App.row_at(a: App, ix: u64, y: f32) -> u64 {
     if room > 0.0 {
         let at = a.docs[ix].rows.find_index({ x => x.kind is .Ask }) ?? 0
         let top = at.to_f32() * a.line_h()
-        if y >= top { r = if y < top + ASK_H { at } else { ((y - room) / a.line_h()).to_u64() } }
+        if y >= top { r = if y < top + room + a.line_h() { at } else { ((y - room) / a.line_h()).to_u64() } }
     }
     if r < n { r } else { n - 1 }
 }
@@ -249,17 +250,30 @@ pub fn App.open_path(mut a: App, path: str, pin: bool) {
 }
 
 /// Opens a file with the caret somewhere, and remembers where we came from.
-pub fn App.go(mut a: App, path: str, at: Pos) {
+pub fn App.go(mut a: App, path: str, at: Pos, removed: Option<(u64, u64)> = .None) {
     a.remember()
     if a.doc_at(path) is .Some(ix) {
         a.activate(ix)
-        a.docs[ix].buf.select(Sel.point(at))
-        a.show_line(ix, at.line)
-        a.focus = .Editor
+        a.land(ix, at, removed)
         return
     }
-    a.pending.push(Place { path: path.clone(), at })
+    a.pending.push(Place { path: path.clone(), at, removed })
     a.open_path(path, true)
+}
+
+/// A removed line has no caret position of its own. Scroll to its actual row in the diff.
+pub fn App.land(mut a: App, ix: u64, at: Pos, removed: Option<(u64, u64)>) {
+    a.docs[ix].buf.select(Sel.point(at))
+    a.show_line(ix, at.line)
+    if removed is .Some((h, k)) && a.docs[ix].rows.find_index({ r => r.kind == RowKind.Removed { h, k } }) is .Some(row) {
+        a.docs[ix].scroll_x = 0.0
+        a.docs[ix].scroll_y = a.row_y(ix, row) - a.frame().editor.h * 0.33
+        a.clamp_scroll(ix)
+    } else if a.docs[ix].before is .Some(_) {
+        a.scroll_to_caret(ix)
+        a.clamp_scroll(ix)
+    }
+    a.focus = .Editor
 }
 
 pub fn App.remember(mut a: App) {

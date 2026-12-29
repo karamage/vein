@@ -155,7 +155,14 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
                 if !first && h.snap.get_cloned(full) == Option<u64>.Some(stamp_of(s)) { continue }
                 if read_file(full) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
             }
-            if !first { for s in a.chat.before { if now.get_cloned(s.path) is .None && h.snap.get_cloned(s.path) is .Some(_) { out.push(Saved { path: s.path.clone(), text: "" }) } } }
+            if !first {
+                for path in h.snap.keys_view() {
+                    // An oversized file also drops out of the snapshot.
+                    if !now.contains(path) && (try std.sys.Fs.exists(path)) is .Ok(false) {
+                        out.push(Saved { path: path.clone(), text: "", deleted: true })
+                    }
+                }
+            }
             h.snap = now
             a.on_ev(.Snapshot { files: out, first })
         }

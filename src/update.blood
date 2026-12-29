@@ -88,7 +88,10 @@ pub fn App.on_ev(mut a: App, move e: Ev) {
     match move e {
         .File { path, text, stamp, why } => a.on_file(path, text, stamp, why)
         .NoFile { path, error, why } => match why {
-            .Open => { a.pending.retain({ p => p.path != path }); a.say("Can't open ${base_name(path)}: $error") }
+            .Open => if a.chat.deleted.contains(path) {
+                // The empty side of a deletion is a review tab, never a write to disk.
+                a.on_file(path, "", 0, .Open)
+            } else { a.pending.retain({ p => p.path != path }); a.say("Can't open ${base_name(path)}: $error") }
             .Session => if a.docs.is_empty() { a.open_something() }
             _ => ()
         }
@@ -146,10 +149,9 @@ priv fn App.on_file(mut a: App, path: str, text: str, stamp: u64, why: ReadFor) 
             a.activate(ix)
             if to is .Some(k) {
                 let at = a.pending[k].at
+                let removed = a.pending[k].removed
                 let _ = try a.pending.remove(k)
-                a.docs[ix].buf.select(Sel.point(at))
-                a.show_line(ix, at.line)
-                a.focus = .Editor
+                a.land(ix, at, removed)
             }
             a.timers.lsp = a.after(1)
         }
@@ -804,7 +806,12 @@ pub fn App.tick(mut a: App, now: u64) {
     a.now = now
     a.watch_caret()
     let t = a.timers
-    if t.lsp != 0 && t.lsp <= now { a.timers.lsp = 0; a.lsp_sync() }
+    if t.lsp != 0 && t.lsp <= now {
+        a.timers.lsp = 0
+        a.lsp_sync()
+        // Re-read signatures after a pause in typing, off the keystroke path.
+        for i in 0..a.docs.len() { if a.docs[i].semantic_due { a.refresh_semantic(i) } }
+    }
     if t.symbols != 0 && t.symbols <= now {
         a.timers.symbols = 0
         if a.here() is .Some(ix) {

@@ -15,3 +15,16 @@ wait 400
 expect std.f64.PI
 absent 3.14159
 wait 10
+# Inspect a signature in the inline prompt, then undo just that prompt.
+open src/main.blood 14 1
+key ⌘K
+type require a clock
+key ⏎
+wait 1200
+expect Semantic Diff
+expect needs std.sys.Clock
+key ⎋
+wait 300
+absent Semantic Diff
+absent needs { std.sys.Clock }
+expect std.f64.PI

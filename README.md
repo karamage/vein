@@ -44,6 +44,8 @@ The **AI coding agent (⌘L)** reads and edits the project. When it finishes, Ve
 
 **Edit in place (⌘K)** rewrites the lines you selected, or fills in at the caret, and shows the difference as it is written.
 
+**Semantic Diff** appears above Keep and Undo when the agent or ⌘K changes a function’s `needs` or `fails`, a public function signature, an explicit `.clone()` call or an FFI symbol. Click a change to see the line, including a line that was removed. If several functions gained the same service, expand the count to pick one. The summary updates as you keep or undo changes.
+
 **Tab** takes what is suggested in grey: the missing arms of a `match`, the missing fields of a struct, and the next place to carry on a rename. This works offline. *AI suggestions* in the settings adds suggestions from a model.
 
 **Blood language support**: completion that knows the type before the dot, signatures while you type a call, types and docs on hover, errors next to the line, go to definition, find callers, rename across the project, run and test buttons in the code, and an outline.
@@ -79,6 +81,7 @@ Your code is sent to the model only when you use the agent, ⌘K, an AI command,
 - Rename and *replace in project* work on whole words, not on meaning. Check the changes when a name is used for two things.
 - Ownership Vision asks about names from `let` and parameters of top-level functions and tests, not about those from patterns, loops and closure parameters. The file has to be part of the open project and free of errors; if not, Vein says so at the caret. In very long functions it asks about some of the statements only.
 - Effect Map reads the files as saved. Who calls whom comes from the compiler; the line of a call is the first in the function that fits its name. Calls inside the libraries aren't followed, and an error passed on with `?` from a `Result` is not traced to its source.
+- Semantic Diff compares Blood source within each file. It matches top-level functions and methods by name, so a rename or a move between files can appear as a removal and an addition. It counts explicit clone calls in changed lines and named FFI imports and exports in `extern service` and `@export`. It does not resolve aliases or infer runtime copies.
 - Vim mode has no block selection, macros or marks, and `/` and `:s` look for plain text, not patterns.
 - One window, one project at a time. ⌘O switches to another.
 
