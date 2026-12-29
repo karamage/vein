@@ -2,6 +2,8 @@
 
 Vein is a native macOS code editor (IDE) for [Blood](https://blood-lang.org), written in Blood itself. The whole app is 3 MB, with no Electron and no web view. Its AI coding agent runs on Claude Code or the Claude API, and the Blood compiler checks its edits before you see them as done.
 
+[Website and interactive demo](https://karamage.github.io/vein/) · [Download for macOS](https://github.com/karamage/vein/releases/latest/download/Vein.dmg)
+
 ![Vein, a code editor for the Blood programming language, showing an AI agent's edit with passing compiler checks and tests](docs/vein.png)
 
 ## Small, fast and light
