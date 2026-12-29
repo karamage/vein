@@ -1,0 +1,858 @@
+/// Keys, text, pointer and wheel, and the commands they run.
+namespace vein
+
+/// Editing keys every text box understands. False when the key means something else.
+pub fn edit_key(mut b: Buffer, key: ui.KeyIn, m: ui.Mods, many: bool) -> bool {
+    let s = m.shift
+    match key {
+        .Left => b.travel(if m.cmd { .Home } else if m.opt { .WordLeft } else { .Left }, s)
+        .Right => b.travel(if m.cmd { .End } else if m.opt { .WordRight } else { .Right }, s)
+        .Up => { if !many { return false }; b.travel(if m.cmd { .Top } else { .Up }, s) }
+        .Down => { if !many { return false }; b.travel(if m.cmd { .Bottom } else { .Down }, s) }
+        .Home => b.travel(if m.cmd { .Top } else { .Home }, s)
+        .End => b.travel(if m.cmd { .Bottom } else { .End }, s)
+        .Backspace => b.erase(if m.cmd { .Home } else if m.opt { .WordLeft } else { .Left })
+        .Delete => b.erase(if m.opt { .WordRight } else { .Right })
+        .Char { ch } => {
+            if m.cmd && !m.ctrl && !m.opt {
+                match ch {
+                    'a' => b.select_all()
+                    'z' | 'Z' => if s || ch == 'Z' { let _ = b.redo() } else { let _ = b.undo() }
+                    _ => return false
+                }
+                return true
+            }
+            if !m.ctrl || m.cmd || m.opt { return false }
+            // The bindings every Mac text field has had since NeXT.
+            match ch {
+                'a' => b.travel(.Home, s)
+                'e' => b.travel(.End, s)
+                'f' => b.travel(.Right, s)
+                'b' => b.travel(.Left, s)
+                'p' => b.travel(.Up, s)
+                'n' => b.travel(.Down, s)
+                'd' => b.erase(.Right)
+                'h' => b.erase(.Left)
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Runs `f` on the text box that has the focus. The editor's own buffer is handled apart.
+priv fn App.with_field(mut a: App, f: |mut Buffer| -> ()) {
+    match a.focus {
+        .Palette => if a.palette.clone() is .Some(old) { let p = old.clone(); f(mut p.input); a.palette = .Some(p); a.fill_palette() }
+        .Find => { f(mut a.find.what); a.refind(); a.first_hit() }
+        .Replace => f(mut a.find.with)
+        .Search => { let was = a.search.what.rev; f(mut a.search.what); if a.search.what.rev != was { a.timers.search = a.after(180) } }
+        .SearchWith => f(mut a.search.with)
+        .Chat => f(mut a.chat.input)
+        .Commit => f(mut a.message)
+        .Ask => if a.ask.clone() is .Some(old) { let box = old.clone(); f(mut box.input); a.ask = .Some(box) }
+        .Rename => if a.rename.clone() is .Some(old) { let b = old.clone(); f(mut b); a.rename = .Some(b) }
+        _ => ()
+    }
+    a.stale = true
+}
+
+/// While typing a search, the view follows the first hit without moving the caret.
+priv fn App.first_hit(mut a: App) {
+    if a.here() is .Some(ix) && !a.find.hits.is_empty() && a.find.at < a.find.hits.len() { let l = a.find.hits[a.find.at].from().line; a.show_near(ix, l) }
+}
+
+pub fn App.field_text(a: App) -> Buffer {
+    match a.focus {
+        .Palette => match a.palette { .Some(p) => p.input.clone(), .None => Buffer.new("") }
+        .Find => a.find.what.clone(), .Replace => a.find.with.clone()
+        .Search => a.search.what.clone(), .SearchWith => a.search.with.clone()
+        .Chat => a.chat.input.clone(), .Commit => a.message.clone()
+        .Ask => match a.ask { .Some(b) => b.input.clone(), .None => Buffer.new("") }
+        .Rename => match a.rename { .Some(b) => b.clone(), .None => Buffer.new("") }
+        .Editor => match a.here() { .Some(ix) => a.docs[ix].buf.clone(), .None => Buffer.new("") }
+        _ => Buffer.new("")
+    }
+}
+
+/// Whether the document in front can be typed into.
+priv fn App.writable(a: App) -> Option<u64> {
+    match a.here() { .Some(ix) => if a.docs[ix].kind is .Compare { .None } else { .Some(ix) }, .None => .None }
+}
+
+// --- text --------------------------------------------------------------------------------------------------------
+
+pub fn App.type_text(mut a: App, text: str) {
+    a.preedit = ""
+    if text.is_empty() || text.scalar_at(0) < 32 || text.scalar_at(0) == 127 || (text.scalar_at(0) >= 0xF700 && text.scalar_at(0) < 0xF900) { return }
+    a.typed_at = a.now
+    if a.focus is .Term { a.ask_for(.TermSend { bytes: text.clone() }); return }
+    if a.focus is .Editor {
+        let .Some(ix) = a.writable() else { return }
+        a.note_word(ix)
+        a.docs[ix].ghost = .None
+        a.hover = .None
+        a.docs[ix].buf.type_text(text)
+        a.edited(ix)
+        a.reveal = true
+        let c = text.scalar_at(0)
+        if is_word(c) || c == '.' { a.timers.complete = a.after(if a.suggest is .Some(_) { 1 } else { 35 }) } else { a.suggest = .None; a.timers.complete = 0 }
+        a.timers.ghost = a.after(350)
+        return
+    }
+    a.with_field({ mut b => b.type_text(text) })
+    if a.focus is .Chat && text == "@" { a.open_palette(.Mention) }
+}
+
+pub fn App.paste(mut a: App, text: str) {
+    if text.is_empty() { return }
+    if a.focus is .Term { a.ask_for(.TermSend { bytes: if a.term_brackets() { "\x1b[200~$text\x1b[201~" } else { text.clone() } }); return }
+    if a.focus is .Editor {
+        let .Some(ix) = a.writable() else { return }
+        a.docs[ix].buf.paste(text)
+        a.edited(ix)
+        a.reveal = true
+        return
+    }
+    let one = if a.focus is .Chat | .Commit { text } else { text.replace("\n", " ") }
+    a.with_field({ mut b => b.paste(one) })
+}
+
+priv fn App.term_brackets(a: App) -> bool { match a.term { .Some(t) => t.modes().bracketed_paste, .None => false } }
+
+priv fn App.copy_out(mut a: App, cut: bool) {
+    if a.focus is .Term {
+        let text = a.term_selected()
+        if !text.is_empty() { a.ask_for(.ClipSet { text }) }
+        return
+    }
+    let b = a.field_text()
+    let text = b.selected()
+    let whole = text.is_empty() && a.focus is .Editor
+    // With nothing selected, copy takes the line.
+    if whole { text = "${b.lines[b.caret().line]}\n" }
+    if text.is_empty() { return }
+    a.ask_for(.ClipSet { text })
+    if !cut { return }
+    if a.focus is .Editor {
+        let .Some(ix) = a.writable() else { return }
+        if whole { a.docs[ix].buf.delete_lines() } else { a.docs[ix].buf.erase(.Left) }
+        a.edited(ix)
+    } else { a.with_field({ mut b => b.erase(.Left) }) }
+}
+
+priv fn App.term_selected(a: App) -> str {
+    let .Some((x, y)) = a.term_sel else { return "" }
+    match a.term { .Some(t) => term_text(t, x.min(y), x.max(y)), .None => "" }
+}
+
+/// The text between two cells of the terminal.
+pub fn term_text(t: vt.Terminal, from: Pos, to: Pos) -> str {
+    let out: Vec<str> = []
+    for r in from.line..to.line + 1 {
+        if r >= t.rows() { break }
+        let line = t.row_text(r)
+        let lo = if r == from.line { byte_at_col(line, from.col.to_f32()) } else { 0 }
+        let hi = if r == to.line { byte_at_col(line, to.col.to_f32()) } else { line.len() }
+        out.push(if lo < hi { line[lo..hi].trim_end() } else { "" })
+    }
+    std.text.join(out, "\n")
+}
+
+// --- keys --------------------------------------------------------------------------------------------------------------
+
+pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
+    a.typed_at = a.now
+    a.stale = true
+    // While an input method is composing, the keys are its own.
+    if !a.preedit.is_empty() { return }
+    let c = chord(key, m)
+    if a.overlay_key(key, m, c) { return }
+    // The space bar comes as a key and never as text.
+    if key is .Space && !m.cmd && !m.ctrl { a.suggest = .None; a.type_text(" "); return }
+    if a.focus is .Term && !m.cmd && c != "⌃`" { a.term_key(key, m); return }
+    if a.focus is .Term && c == "⌘K" { a.ask_for(.TermSend { bytes: "\x0c" }); return }
+    if a.keys.get_cloned(c) is .Some(cmd) {
+        let field = !(a.focus is .Editor | .Tree | .Term)
+        // A few commands mean something else, or nothing, inside a text box.
+        let local = field && (cmd is .Undo | .Redo | .SelectAll | .Hover)
+        let review = match a.here() { .Some(ix) => a.docs[ix].before is .Some(_), .None => false }
+        let idle = (cmd is .AcceptAll | .RejectAll) && (!review || field)
+        if !local && !idle { a.run(cmd); return }
+    }
+    match a.focus {
+        .Editor => a.editor_key(key, m)
+        .Tree => a.tree_key(key)
+        _ => a.field_key(key, m)
+    }
+}
+
+/// Lists and cards that sit on top get first pick of the keys.
+priv fn App.overlay_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) -> bool {
+    if a.focus is .Palette && a.palette is .Some(p) {
+        let n = p.picks.len()
+        let at = p.at
+        let to: Option<u64> = match c {
+            "↓" | "⌃N" => .Some(if n == 0 { 0 } else { (at + 1) % n })
+            "↑" | "⌃P" => .Some(if n == 0 { 0 } else { (at + n - 1) % n })
+            "⏎" => { a.accept_pick(at); return true }
+            "⇥" => { if p.kind is .Folder { a.enter_folder() }; return true }
+            "⎋" => { a.focus = if p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; return true }
+            _ => .None
+        }
+        if to is .Some(i) {
+            let q = p.clone()
+            q.at = i
+            a.palette = .Some(q)
+            a.follow(.Palette, i, PICK_H, 10)
+            return true
+        }
+        return false
+    }
+    if a.focus is .Editor && a.suggest is .Some(s) {
+        let n = s.items.len()
+        let at = s.at
+        let to: Option<u64> = match c {
+            "↓" | "⌃N" => .Some((at + 1) % n)
+            "↑" | "⌃P" => .Some((at + n - 1) % n)
+            "⏎" | "⇥" => { if a.here() is .Some(ix) { a.take_suggestion(ix, at); a.reveal = true }; return true }
+            "⎋" => { a.suggest = .None; return true }
+            _ => .None
+        }
+        if to is .Some(i) {
+            let q = s.clone()
+            q.at = i
+            a.suggest = .Some(q)
+            a.follow(.Suggest, i, SUGGEST_H, 9)
+            return true
+        }
+        if key is .Left | .Right | .Home | .End { a.suggest = .None }
+    }
+    if a.focus is .Ask && a.ask is .Some(box) {
+        match c {
+            "⎋" => { a.close_ask(false); return true }
+            "⏎" => { if box.input.is_empty() && box.applied && !box.busy { a.close_ask(true) } else { a.send_ask() }; return true }
+            "⌘⏎" => { if box.applied && !box.busy { a.close_ask(true) } else { a.send_ask() }; return true }
+            "⌘⌫" => { a.close_ask(false); return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+/// Keeps row `i` of a list inside its window of `shown` rows.
+priv fn App.follow(mut a: App, r: Region, i: u64, h: f32, shown: u64) {
+    let k = r.index()
+    let y = i.to_f32() * h
+    let room = shown.to_f32() * h
+    if y < a.scroll[k] { a.scroll[k] = y }
+    if y + h > a.scroll[k] + room { a.scroll[k] = y + h - room }
+}
+
+priv fn App.editor_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
+    let .Some(ix) = a.here() else { return }
+    let locked = a.docs[ix].kind is .Compare
+    a.hover = .None
+    let changes = key is .Enter | .Tab | .Backspace | .Delete | .Space
+    if locked && changes { return }
+    match key {
+        .Escape => {
+            if a.docs[ix].ghost is .Some(_) { a.docs[ix].ghost = .None; a.docs[ix].laid_rev = 0; a.word_was = .None; return }
+            if a.docs[ix].buf.collapse() { return }
+            if a.find.open { a.find.open = false }
+            return
+        }
+        .Tab => {
+            if !m.shift && a.take_ghost(ix) { return }
+            if m.shift { a.docs[ix].buf.outdent() } else { a.docs[ix].buf.tab() }
+        }
+        .Enter => { if m.cmd { a.docs[ix].buf.open_line(m.shift) } else { a.docs[ix].buf.newline() }; a.timers.ghost = a.after(200) }
+        .Space => return
+        .PageUp => a.docs[ix].buf.travel(.PageUp(a.visible_rows() - 2), m.shift)
+        .PageDown => a.docs[ix].buf.travel(.PageDown(a.visible_rows() - 2), m.shift)
+        _ => {
+            if changes { a.note_word(ix) }
+            let rev = a.docs[ix].buf.rev
+            if !edit_key(mut a.docs[ix].buf, key, m, true) { return }
+            if a.docs[ix].buf.rev == rev {
+                a.reveal = true
+                if a.docs[ix].ghost is .Some(_) { a.docs[ix].ghost = .None; a.docs[ix].laid_rev = 0 }
+                if a.suggest is .Some(_) { a.suggest = .None }
+                return
+            }
+            if a.suggest is .Some(_) { a.timers.complete = a.after(1) }
+            a.timers.ghost = a.after(350)
+        }
+    }
+    a.docs[ix].ghost = .None
+    a.edited(ix)
+    a.reveal = true
+}
+
+priv fn App.field_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
+    let many = a.focus is .Chat | .Commit
+    match key {
+        .Escape => {
+            if a.focus is .Find | .Replace { a.find.open = false }
+            if a.focus is .Rename { a.rename = .None }
+            if a.focus is .Chat && a.chat.busy { a.stop_agent(); return }
+            a.focus = .Editor
+        }
+        .Enter => match a.focus {
+            .Chat => if m.shift || m.opt { a.with_field({ mut b => b.paste("\n") }) } else { a.send_chat() }
+            .Commit => if m.cmd { a.run(.Commit) } else { a.with_field({ mut b => b.paste("\n") }) }
+            .Find => a.find_step(m.shift)
+            .Replace => if m.cmd { a.replace_all() } else { a.replace_one() }
+            .Search => a.run_search()
+            .SearchWith => if m.cmd { a.replace_found() }
+            .Rename => a.finish_rename()
+            _ => ()
+        }
+        .Tab => match a.focus {
+            .Find => if a.find.replacing { a.focus = .Replace }
+            .Replace => a.focus = .Find
+            .Search => a.focus = .SearchWith
+            .SearchWith => a.focus = .Search
+            .Chat => a.chat.edits = !a.chat.edits
+            _ => ()
+        }
+        _ => a.with_field({ mut b => { let _ = edit_key(mut b, key, m, many) } })
+    }
+}
+
+/// Arrow keys in the file tree.
+priv fn App.tree_key(mut a: App, key: ui.KeyIn) {
+    let rows = a.tree_rows()
+    let at = rows.find_index({ e => a.full(e.path) == a.tree_at }) ?? 0
+    if rows.is_empty() { return }
+    match key {
+        .Down => if at + 1 < rows.len() { a.tree_at = a.full(rows[at + 1].path) }
+        .Up => if at > 0 { a.tree_at = a.full(rows[at - 1].path) }
+        .Right => if rows[at].is_dir && !a.open_dirs.contains(rows[at].path) { a.open_dirs.push(rows[at].path.clone()) }
+        .Left => {
+            let p = rows[at].path.clone()
+            if a.open_dirs.contains(p) { a.open_dirs.retain({ d => d != p }) } else if !parent_of(p).is_empty() { a.tree_at = a.full(parent_of(p)) }
+        }
+        .Enter => if !rows[at].is_dir { a.open_path(a.full(rows[at].path), true); a.focus = .Editor }
+        .Escape => a.focus = .Editor
+        _ => ()
+    }
+    a.follow(.Side, at, TREE_H, 20)
+}
+
+/// The tree with closed folders left out.
+pub fn App.tree_rows(a: App) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let shut = ""
+    for e in a.tree {
+        if !shut.is_empty() && e.path.starts_with(shut) { continue }
+        shut = ""
+        if e.is_dir && !a.open_dirs.contains(e.path) { shut = "${e.path}/" }
+        out.push(e.clone())
+    }
+    out
+}
+
+priv fn App.term_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
+    let .Some(t) = a.term else { return }
+    let k: vt.Key = match key {
+        .Enter => .Enter, .Tab => .Tab, .Backspace => .Backspace, .Escape => .Escape, .Delete => .Delete
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, .Home => .Home, .End => .End
+        .PageUp => .PageUp, .PageDown => .PageDown, .Space => .Char(32), .F { n } => .F(n)
+        .Char { ch } => { if !m.ctrl { return }; .Char(ch) }
+        _ => return
+    }
+    let out = std.bytes.Bytes.new()
+    vt.encode_key_into(vt.KeyEvent { key: k, mods: vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl, ..vt.KeyMods.none() } }, vt.KeyEncodeConfig { modes: t.modes(), kitty: t.kitty_flags() }, mut out)
+    a.term_sel = .None
+    a.ask_for(.TermSend { bytes: std.text.from_utf8_lossy(out.view_of()) })
+}
+
+// --- commands --------------------------------------------------------------------------------------------------------------
+
+pub fn App.run(mut a: App, cmd: Cmd) {
+    a.stale = true
+    let here = a.here()
+    match cmd {
+        .Palette => a.open_palette(.Commands)
+        .QuickOpen => a.open_palette(.Files)
+        .GotoLine => a.open_palette(.Line)
+        .GotoSymbol => a.open_palette(.Symbols)
+        .ProjectSymbol => a.open_palette(.ProjectSymbols)
+        .OpenFolder => a.open_palette(.Folder)
+        .NewFile => a.new_file()
+        .SaveAll => a.save_all()
+        .CloseTab => if a.cur is .Some(id) { a.close_doc(id) }
+        .ReopenTab => if (try a.closed.pop()) is .Ok(p) { a.open_path(p, true) }
+        .NextTab | .PrevTab => if here is .Some(ix) { let n = a.docs.len(); a.activate(if cmd is .NextTab { (ix + 1) % n } else { (ix + n - 1) % n }) }
+        .Copy => a.copy_out(false)
+        .Cut => a.copy_out(true)
+        .Paste => a.ask_for(.ClipGet)
+        .Find | .FindReplace => a.open_find(cmd is .FindReplace)
+        .FindNext => a.find_step(false)
+        .FindPrev => a.find_step(true)
+        .ReplaceAll => a.replace_all()
+        .Back => a.step_back(true)
+        .Forward => a.step_back(false)
+        .NextProblem | .PrevProblem => a.next_problem(cmd is .PrevProblem)
+        .Files => a.show_side(.Files)
+        .Search => { if here is .Some(ix) { let s = a.docs[ix].buf.selected(); if !s.is_empty() && !s.contains("\n") { a.search.what = Buffer.new(s); a.timers.search = a.after(1) } }; a.show_side(.Search); a.focus = .Search; a.search.what.select_all() }
+        .Git => a.show_side(.Git)
+        .Outline => a.show_side(.Outline)
+        .Sidebar => { a.side_open = !a.side_open; a.timers.session = a.after(500) }
+        .Chat => a.toggle_chat()
+        .Panel => a.panel_open = !a.panel_open
+        .Problems => a.show_panel(.Problems)
+        .Output => a.show_panel(.Output)
+        .Tests => a.show_panel(.Tests)
+        .Terminal => if a.panel_open && a.panel is .Terminal && a.focus is .Term { a.panel_open = false; a.focus = .Editor } else { a.open_terminal() }
+        .NewTerminal => { a.ask_for(.TermStop); a.term_on = false; a.open_terminal() }
+        .ZoomIn => { if a.settings.code_pt < 32.0 { a.settings.code_pt += 1.0 }; a.keep_settings() }
+        .ZoomOut => { if a.settings.code_pt > 8.0 { a.settings.code_pt -= 1.0 }; a.keep_settings() }
+        .ZoomReset => { a.settings.code_pt = 13.0; a.keep_settings() }
+        .Theme => { a.settings.dark = !a.settings.dark; a.theme = if a.settings.dark { Theme.dark() } else { Theme.light() }; a.keep_settings() }
+        .Wrap => { a.settings.wrap = !a.settings.wrap; a.keep_settings() }
+        .Run => a.start_task(.Run, "blood run", ["run"])
+        .Build => a.start_task(.Build, "blood build", ["build"])
+        .Check => a.start_task(.Check, "blood check", ["check"])
+        .Test => { for i in 0..a.tests.len() { a.tests[i].state = "run" }; a.start_task(.Test, "blood test", ["--json", "test"]) }
+        .Lint => a.start_task(.Lint, "blood lint", ["--json", "lint"])
+        .Stop => if a.task is .Some(t) && t.code is .None { a.ask_for(.Stop { job: .Task }); let u = t.clone(); u.code = .Some(130); u.took = a.now - u.started; a.task = .Some(u) } else { a.stop_agent() }
+        .Ask => a.open_ask()
+        .NewChat => { a.stop_agent(); a.chat = Chat { edits: a.chat.edits }; a.chat_open = true; a.focus = .Chat }
+        .AddToChat => { let _ = a.mention_selection(); a.chat_open = true; a.focus = .Chat }
+        .StopAi => a.stop_agent()
+        .Restore => a.restore("")
+        .Backend => {
+            a.settings.backend = if a.settings.backend is .Claude { .Api } else { .Claude }
+            a.settings.model = ""
+            a.keep_settings()
+            a.say(if a.settings.backend is .Claude { "AI now runs through Claude Code" } else { "AI now runs through the Claude API" })
+        }
+        .Model => a.next_model()
+        .GitRefresh => a.git_refresh()
+        .StageAll => a.git(["add", "-A", "--", "."])
+        .Commit => a.commit()
+        .CommitMessage => {
+            let staged = a.changes.any({ f => f.staged != ' ' && f.staged != '?' })
+            a.ask_for(.Start { job: .Diff, argv: if staged { ["git", "diff", "--staged"] } else { ["git", "diff", "HEAD"] }, cwd: a.root.clone(), input: "", keep_open: false })
+        }
+        .Settings => { a.ask_for(.Write { path: a.settings_path(), text: a.settings_text() }); a.open_path(a.settings_path(), true) }
+        _ => if here is .Some(ix) { a.run_on(ix, cmd) }
+    }
+}
+
+/// Commands that need a document.
+priv fn App.run_on(mut a: App, ix: u64, cmd: Cmd) {
+    let p = a.docs[ix].buf.caret()
+    let rev = a.docs[ix].buf.rev
+    let locked = a.docs[ix].kind is .Compare
+    match cmd {
+        .Save => a.save(ix)
+        .SelectAll => a.docs[ix].buf.select_all()
+        .SelectLine => a.docs[ix].buf.select_lines()
+        .CaretUp => a.docs[ix].buf.add_caret_vertical(false)
+        .CaretDown => a.docs[ix].buf.add_caret_vertical(true)
+        .NextMatch => a.docs[ix].buf.add_next_match()
+        .AllMatches => a.docs[ix].buf.select_all_matches()
+        .Complete => { a.reach_caret(ix); a.complete(ix, true) }
+        .Definition => if !a.lsp_at(ix, p, .Definition) { a.on_no_definition(Asked { id: 0, want: .Definition, path: a.docs[ix].path.clone(), at: p }) }
+        .Hover => if !a.lsp_at(ix, p, .Hover) { a.on_hover(Asked { id: 0, want: .Hover, path: a.docs[ix].path.clone(), at: p }, "") }
+        .References => { a.search.busy = true; let name = a.symbol_here(ix); a.run_blood(.Callers, ["--json", "show", "--callers", name]) }
+        .Bracket => if a.docs[ix].buf.bracket_pair() is .Some((x, y)) { a.docs[ix].buf.select(Sel.point(if p == x || p == Pos.at(x.line, x.col + 1) { y } else { x })); a.reveal = true }
+        .FoldHere => a.toggle_fold(ix, p.line)
+        .FoldAll => { let f: Vec<u64> = []; for x in a.docs[ix].foldable { f.push(x.from) }; a.docs[ix].folded = f; a.docs[ix].laid_rev = 0 }
+        .UnfoldAll => { a.docs[ix].folded = []; a.docs[ix].laid_rev = 0 }
+        .Rename => {
+            let w = a.docs[ix].buf.word_at(p)
+            let word = a.docs[ix].buf.slice(w.from(), w.to())
+            if word.trim().is_empty() || !is_word(word.scalar_at(0)) { return }
+            a.rename_from = word.clone()
+            let b = Buffer.new(word)
+            b.select_all()
+            a.rename = .Some(b)
+            a.focus = .Rename
+        }
+        .TestHere => {
+            let l = p.line + 1
+            while l > 0 { l -= 1; if a.docs[ix].buf.lines[l].starts_with("test \"") { a.run_test_at(ix, l); return } }
+            a.say("There is no test above the caret")
+        }
+        .FixProblem => {
+            let near = a.docs[ix].diags.find_index({ d => d.from.line == p.line })
+            if near is .None { near = a.docs[ix].diags.find_index({ d => d.severity is .Error }) }
+            let .Some(k) = near else { a.say("No problems in this file"); return }
+            let d = a.docs[ix].diags[k].clone()
+            a.chat_open = true
+            a.chat.edits = true
+            a.chat.input = Buffer.new("Fix this in ${a.short(d.path)}:${d.from.line + 1}\n${d.text}")
+            a.send_chat()
+        }
+        .Explain | .WriteTests => {
+            if !a.mention_selection() { a.docs[ix].buf.select_lines(); let _ = a.mention_selection() }
+            a.chat_open = true
+            a.chat.edits = cmd is .WriteTests
+            a.chat.input = Buffer.new(if cmd is .Explain { "Explain what this does and why it is written this way." } else { "Write focused tests for this code, next to it." })
+            a.send_chat()
+        }
+        .AcceptAll => if a.ask is .Some(_) { a.close_ask(true) } else { a.settle_all(ix, true) }
+        .RejectAll => if a.ask is .Some(_) { a.close_ask(false) } else { a.settle_all(ix, false) }
+        .OpenChanges => { a.compare_next = a.docs[ix].path.clone(); a.want_head(a.docs[ix].path.clone()) }
+        _ => {
+            if locked { return }
+            match cmd {
+                .Undo => { let _ = a.docs[ix].buf.undo() }
+                .Redo => { let _ = a.docs[ix].buf.redo() }
+                .ToggleComment => a.docs[ix].buf.toggle_comment(if a.docs[ix].hl.lang == "shell" || a.docs[ix].hl.lang == "python" || a.docs[ix].hl.lang == "yaml" { "#" } else { "//" })
+                .LineUp => a.docs[ix].buf.move_lines(false)
+                .LineDown => a.docs[ix].buf.move_lines(true)
+                .DuplicateLine => a.docs[ix].buf.duplicate_lines(true)
+                .DeleteLine => a.docs[ix].buf.delete_lines()
+                .JoinLines => a.docs[ix].buf.join_lines()
+                .Format => a.format(ix)
+                _ => ()
+            }
+        }
+    }
+    if ix < a.docs.len() && a.docs[ix].buf.rev != rev { a.edited(ix) }
+    if !(cmd is .SelectAll | .Save | .Hover | .FoldHere | .FoldAll | .UnfoldAll | .Definition | .OpenChanges) { a.reveal = true }
+}
+
+pub fn App.run_test_at(mut a: App, ix: u64, line: u64) {
+    let path = a.docs[ix].path.clone()
+    for t in scan_tests(path, a.docs[ix].buf.lines) { if t.line == line { a.run_test(t.name); return } }
+}
+
+pub fn App.toggle_fold(mut a: App, ix: u64, line: u64) {
+    // From inside a block, the nearest block around the line folds.
+    let best: Option<u64> = .None
+    for f in a.docs[ix].foldable { if f.from <= line && f.to >= line { best = .Some(f.from) } }
+    let .Some(at) = best else { return }
+    if a.docs[ix].folded.contains(at) { a.docs[ix].folded.retain({ x => x != at }) } else {
+        a.docs[ix].folded.push(at)
+        if a.docs[ix].buf.caret().line > at { a.docs[ix].buf.select(Sel.point(Pos.at(at, a.docs[ix].buf.lines[at].len()))) }
+    }
+    a.docs[ix].laid_rev = 0
+    a.stale = true
+}
+
+priv fn App.show_side(mut a: App, s: Side) {
+    a.side_open = true
+    if a.side != s { a.scroll[Region.Side.index()] = 0.0 }
+    a.side = s
+}
+
+priv fn App.show_panel(mut a: App, t: Tab) {
+    if a.panel_open && a.panel == t { a.panel_open = false; return }
+    a.panel_open = true
+    a.panel = t
+    a.scroll[Region.Panel.index()] = 0.0
+}
+
+priv fn App.toggle_chat(mut a: App) {
+    if a.chat_open && a.focus is .Chat { a.chat_open = false; a.focus = .Editor; return }
+    if a.focus is .Editor { let _ = a.mention_selection() }
+    a.chat_open = true
+    a.focus = .Chat
+}
+
+priv fn App.open_find(mut a: App, replacing: bool) {
+    let .Some(ix) = a.here() else { return }
+    let s = a.docs[ix].buf.selected()
+    if !s.is_empty() && !s.contains("\n") { a.find.what = Buffer.new(s) }
+    a.find.what.select_all()
+    a.find.open = true
+    a.find.replacing = replacing
+    a.focus = .Find
+    a.refind()
+}
+
+priv fn App.next_problem(mut a: App, back: bool) {
+    let all = a.diags.clone()
+    if all.is_empty() { a.say("No problems"); return }
+    all.sort_by { x, y => if x.path != y.path { x.path.cmp(y.path) } else if x.from.before(y.from) { .Less } else if y.from.before(x.from) { .Greater } else { .Equal } }
+    let n = all.len()
+    let path = match a.here() { .Some(ix) => a.docs[ix].path.clone(), .None => "" }
+    let p = match a.here() { .Some(ix) => a.docs[ix].buf.caret(), .None => Pos {} }
+    let after = all.find_index({ d => d.path > path || (d.path == path && p.before(d.from)) }) ?? 0
+    let k = if back { let at = all.find_index({ d => d.path > path || (d.path == path && !d.from.before(p)) }) ?? 0; (at + n - 1) % n } else { after }
+    a.go(all[k].path, all[k].from)
+}
+
+priv fn App.next_model(mut a: App) {
+    let models: Vec<str> = ["", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
+    let at = models.find_index({ m => m == a.settings.model }) ?? 0
+    a.settings.model = models[(at + 1) % models.len()].clone()
+    a.keep_settings()
+    a.say("Model: ${if a.settings.model.is_empty() { "default" } else { a.settings.model }}")
+}
+
+priv fn App.git(mut a: App, args: Vec<str>) {
+    let argv: Vec<str> = ["git"]
+    for x in args { argv.push(x.clone()) }
+    a.ask_for(.Start { job: .GitDo, argv, cwd: a.root.clone(), input: "", keep_open: false })
+}
+
+priv fn App.commit(mut a: App) {
+    let text = a.message.text().trim()
+    if text.is_empty() { a.say("Write a commit message first"); a.show_side(.Git); a.focus = .Commit; return }
+    if a.changes.is_empty() { a.say("There is nothing to commit"); return }
+    a.committing = true
+    // Nothing staged means everything, as the button says.
+    let staged = a.changes.any({ f => f.staged != ' ' && f.staged != '?' })
+    if staged { a.git(["commit", "-m", text]) } else { a.ask_for(.Start { job: .GitDo, argv: ["/bin/sh", "-c", "git add -A -- . && git commit -m \"$$1\"", "sh", text], cwd: a.root.clone(), input: "", keep_open: false }) }
+}
+
+// --- pointer --------------------------------------------------------------------------------------------------------------------
+
+pub fn App.pointer_down(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, right: bool) {
+    a.canvas.mouse_x = x
+    a.canvas.mouse_y = y
+    a.typed_at = a.now
+    a.hover = .None
+    a.stale = true
+    let .Some(i) = a.canvas.find_hit(x, y) else { return }
+    let act = a.canvas.hits[i].act.clone()
+    if right { return }
+    a.grab_x = x
+    a.grab_y = y
+    a.act(act, x, y, m, clicks)
+}
+
+pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u64) {
+    match move act {
+        .Nothing => ()
+        .Do(c) => a.run(c)
+        .Focus(f) => a.focus = f
+        .Editor => a.press_editor(x, y, m, clicks)
+        .Gutter => if a.here() is .Some(ix) {
+            let l = a.pos_at(ix, x, y).line
+            a.docs[ix].buf.select(Sel.point(Pos.at(l, 0)))
+            a.docs[ix].buf.select_lines()
+            a.focus = .Editor
+        }
+        .Fold(l) => if a.here() is .Some(ix) { a.toggle_fold(ix, l) }
+        .Open { path, pin } => { a.tree_at = path.clone(); a.open_path(path, pin || clicks > 1); a.focus = if clicks > 1 { .Editor } else { .Tree } }
+        .At { path, line, col } => a.go(path, Pos.at(line, col))
+        .Dir(p) => { a.focus = .Tree; a.tree_at = a.full(p); if a.open_dirs.contains(p) { a.open_dirs.retain({ d => d != p }) } else { a.open_dirs.push(p) } }
+        .Tab(id) => if a.doc_ix(id) is .Some(ix) { a.activate(ix); if clicks > 1 { a.docs[ix].preview = false }; a.focus = .Editor }
+        .CloseTab(id) => a.close_doc(id)
+        .Side(s) => { a.show_side(s); if s is .Search { a.focus = .Search } }
+        .Panel(t) => if t is .Terminal { a.open_terminal() } else { a.panel = t; a.scroll[Region.Panel.index()] = 0.0 }
+        .Grab(g) => a.start_grab(g, x, y, m, clicks)
+        .Pick(i) => a.accept_pick(i)
+        .Suggest(i) => if a.here() is .Some(ix) { a.take_suggestion(ix, i) }
+        .Keep(h) => if a.here() is .Some(ix) { a.settle_hunk(ix, h, true) }
+        .Drop(h) => if a.here() is .Some(ix) { a.settle_hunk(ix, h, false) }
+        .KeepFile(p) => { if p.is_empty() { a.chat.changed.clear(); for i in 0..a.docs.len() { if !(a.docs[i].kind is .Compare) { a.settle_all(i, true) } } } else { a.chat.changed.retain({ q => q != p }); if a.doc_at(p) is .Some(ix) { a.settle_all(ix, true) } } }
+        .DropFile(p) => a.restore(p)
+        .RunTest(name) => a.run_test(name)
+        .Stage(p) => a.git(["add", "--", p])
+        .Unstage(p) => a.git(["restore", "--staged", "--", p])
+        .Discard(p) => {
+            // Throwing work away takes two clicks on the same file.
+            if a.discard_twice != p { a.discard_twice = p.clone(); a.say("Click again to discard the changes in ${base_name(p)} for good"); return }
+            a.discard_twice = ""
+            a.git(["restore", "--", p])
+        }
+        .Compare(p) => { a.compare_next = p.clone(); a.want_head(p) }
+        .Attach => a.open_palette(.Mention)
+        .ChatMode => a.chat.edits = !a.chat.edits
+        .DropContext(i) => if i < a.chat.mentions.len() { let _ = try a.chat.mentions.remove(i) }
+        .Say(t) => { a.chat.input = Buffer.new(t); a.focus = .Chat; a.send_chat() }
+        .CopyText(t) => { a.ask_for(.ClipSet { text: t }); a.say("Copied") }
+        .Insert(t) => if a.writable() is .Some(ix) { a.docs[ix].buf.paste(t); a.edited(ix); a.focus = .Editor; a.reveal = true }
+        .Toggle(k) => if a.chat.open.contains(k) { a.chat.open.retain({ x => x != k }) } else { a.chat.open.push(k) }
+        .Case => if a.focus is .Find | .Replace { a.find.exact = !a.find.exact; a.refind() } else { a.search.exact = !a.search.exact; a.run_search() }
+        .Word => { a.search.word = !a.search.word; a.run_search() }
+        .Regex => { a.search.regex = !a.search.regex; a.run_search() }
+        .Dismiss => { a.focus = if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None }
+        .Link(u) => a.ask_for(.Reveal { path: u })
+    }
+}
+
+priv fn App.press_editor(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64) {
+    let .Some(ix) = a.here() else { return }
+    a.focus = .Editor
+    a.suggest = .None
+    a.docs[ix].preview = false
+    if a.docs[ix].ghost is .Some(_) { a.docs[ix].ghost = .None; a.docs[ix].laid_rev = 0 }
+    let p = a.pos_at(ix, x, y)
+    if m.cmd { a.docs[ix].buf.select(Sel.point(p)); a.run(.Definition); return }
+    if m.opt { a.docs[ix].buf.add_caret(p); return }
+    a.grab_from = p
+    if m.shift { let s = a.docs[ix].buf.main(); a.grab_from = s.anchor; a.docs[ix].buf.select(Sel.span(s.anchor, p)); a.grab = .Some(.Text); return }
+    if clicks == 2 { let w = a.docs[ix].buf.word_at(p); a.docs[ix].buf.select(w); a.grab = .Some(.Words); return }
+    if clicks >= 3 { a.docs[ix].buf.select(Sel.point(p)); a.docs[ix].buf.select_lines(); a.grab = .Some(.Lines); return }
+    a.docs[ix].buf.select(Sel.point(p))
+    a.grab = .Some(.Text)
+}
+
+priv fn App.start_grab(mut a: App, g: Grab, x: f32, y: f32, m: ui.Mods, clicks: u64) {
+    a.grab = .Some(g)
+    match g {
+        .Field(f) => {
+            a.focus = f
+            if a.field_pos(f, x, y) is .Some(p) {
+                a.grab_from = p
+                a.with_field({ mut b => if clicks == 2 { let w = b.word_at(b.clamp(p)); b.select(w) } else if clicks > 2 { b.select_all() } else if m.shift { let s = b.main(); b.select(Sel.span(s.anchor, p)) } else { b.select(Sel.point(p)) } })
+            }
+        }
+        .Term => { a.focus = .Term; a.term_sel = .None; a.grab_from = a.term_cell(x, y) }
+        .Scrollbar(_) => a.pointer_move(x, y)
+        _ => ()
+    }
+}
+
+/// The caret position a click in a text box means.
+priv fn App.field_pos(a: App, f: Focus, x: f32, y: f32) -> Option<Pos> {
+    let .Some(k) = a.canvas.fields.find_index({ t => t.focus == f }) else { return .None }
+    let t = a.canvas.fields[k]
+    let r = (std.f32.max(y - t.at.y, 0.0) / FIELD_LINE).to_u64()
+    if t.rows.is_empty() { return .Some(Pos {}) }
+    let row = t.rows[if r < t.rows.len() { r } else { t.rows.len() - 1 }]
+    let b = a.field_of(f)
+    if row.line >= b.lines.len() { return .Some(b.end()) }
+    .Some(Pos.at(row.line, a.canvas.byte_at(b.lines[row.line], row.from, row.to, t.ty, x - t.at.x)))
+}
+
+priv fn App.field_of(a: App, f: Focus) -> Buffer {
+    match f {
+        .Find => a.find.what.clone(), .Replace => a.find.with.clone(), .Search => a.search.what.clone(), .SearchWith => a.search.with.clone()
+        .Chat => a.chat.input.clone(), .Commit => a.message.clone()
+        .Palette => match a.palette { .Some(p) => p.input.clone(), .None => Buffer.new("") }
+        .Ask => match a.ask { .Some(b) => b.input.clone(), .None => Buffer.new("") }
+        .Rename => match a.rename { .Some(b) => b.clone(), .None => Buffer.new("") }
+        _ => Buffer.new("")
+    }
+}
+
+/// Row and column of the terminal under a point.
+pub fn App.term_cell(a: App, x: f32, y: f32) -> Pos {
+    let p = a.frame().panel
+    let cell = a.cell * TERM_PT / a.settings.code_pt
+    let r = (std.f32.max(y - p.y - 38.0, 0.0) / TERM_LINE).to_u64()
+    let c = (std.f32.max(x - p.x - 14.0, 0.0) / cell + 0.5).to_u64()
+    Pos.at(if r < a.term_rows || a.term_rows == 0 { r } else { a.term_rows - 1 }, c)
+}
+
+pub fn App.pointer_move(mut a: App, x: f32, y: f32) {
+    let moved = x != a.canvas.mouse_x || y != a.canvas.mouse_y
+    a.canvas.mouse_x = x
+    a.canvas.mouse_y = y
+    if a.grab is .Some(g) {
+        a.stale = true
+        let f = a.frame()
+        match g {
+            .Sidebar => a.side_w = std.f32.clamp(x, 180.0, a.w * 0.4)
+            .Chat => a.chat_w = std.f32.clamp(a.w - x, 300.0, a.w * 0.5)
+            .Panel => a.panel_h = std.f32.clamp(a.h - STATUS_H - y, 110.0, a.h - 260.0)
+            .Text | .Words | .Lines | .Column => if a.here() is .Some(ix) {
+                // Dragging past an edge scrolls.
+                if y < f.editor.y { a.docs[ix].scroll_y -= f.editor.y - y }
+                if y > f.editor.y + f.editor.h { a.docs[ix].scroll_y += y - f.editor.y - f.editor.h }
+                a.clamp_scroll(ix)
+                let p = a.pos_at(ix, x, std.f32.clamp(y, f.editor.y, f.editor.y + f.editor.h - 1.0))
+                let from = a.grab_from
+                if g is .Words {
+                    let u = a.docs[ix].buf.word_at(from)
+                    let v = a.docs[ix].buf.word_at(p)
+                    a.docs[ix].buf.select(if p.before(from) { Sel.span(u.to(), v.from()) } else { Sel.span(u.from(), v.to()) })
+                } else if g is .Lines {
+                    a.docs[ix].buf.select(Sel.span(from.min(p), from.max(p)))
+                    a.docs[ix].buf.select_lines()
+                } else { a.docs[ix].buf.select(Sel.span(from, p)) }
+            }
+            .Field(t) => if a.field_pos(t, x, y) is .Some(p) { let from = a.grab_from; a.with_field({ mut b => b.select(Sel.span(from, p)) }) }
+            .Term => { let p = a.term_cell(x, y); a.term_sel = if p == a.grab_from { .None } else { .Some((a.grab_from, p)) } }
+            .Scrollbar(r) => if a.canvas.areas.find_index({ s => s.zone == r }) is .Some(k) {
+                let s = a.canvas.areas[k]
+                let to = (y - s.at.y) / s.at.h * s.content - s.at.h / 2.0
+                a.scroll_to(r, to, s.content, s.at.h)
+            }
+        }
+        return
+    }
+    if moved {
+        a.moved_at = a.now
+        if a.canvas.track() { a.stale = true }
+        a.timers.hover = a.after(420)
+        if a.hover is .Some(_) && !a.over_card(x, y) { a.hover = .None; a.stale = true }
+    }
+}
+
+/// A hover card stays while the pointer travels onto it.
+priv fn App.over_card(a: App, x: f32, y: f32) -> bool {
+    match a.canvas.areas.find_index({ s => s.zone is .Hover }) { .Some(k) => inside(inset(a.canvas.areas[k].at, -14.0, -22.0), x, y), .None => false }
+}
+
+pub fn App.pointer_up(mut a: App) {
+    if a.grab is .Some(g) && (g is .Sidebar | .Chat | .Panel) { a.timers.session = a.after(300); a.relayout() }
+    a.grab = .None
+}
+
+priv fn App.scroll_to(mut a: App, r: Region, to: f32, content: f32, h: f32) {
+    if r is .Editor { if a.here() is .Some(ix) { a.docs[ix].scroll_y = to; a.clamp_scroll(ix) }; return }
+    a.scroll[r.index()] = std.f32.clamp(to, 0.0, std.f32.max(content - h, 0.0))
+    if r is .Chat { a.chat.follow = to >= content - h - 4.0 }
+}
+
+pub fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32) {
+    let i = a.canvas.areas.len()
+    while i > 0 {
+        i -= 1
+        let s = a.canvas.areas[i]
+        if !inside(s.at, x, y) { continue }
+        a.stale = true
+        let zone = s.zone
+        let content = s.content
+        let h = s.at.h
+        let w = s.at.w
+        if zone is .Editor {
+            if a.here() is .Some(ix) {
+                a.docs[ix].scroll_y -= dy
+                if std.f32.abs(dx) > std.f32.abs(dy) { a.docs[ix].scroll_x -= dx }
+                a.clamp_scroll(ix)
+                a.hover = .None
+            }
+            return
+        }
+        if zone is .Panel && a.panel is .Terminal {
+            a.scroll_acc += dy
+            let lines = (std.f32.abs(a.scroll_acc) / TERM_LINE).to_u64().to_i64()
+            if lines > 0 {
+                let up = a.scroll_acc > 0.0
+                a.scroll_acc = 0.0
+                let held = std.mem.take(mut a.term)
+                if move held is .Some(t) { let t = t; t.scroll(.Delta(if up { lines } else { -lines })); a.term = .Some(t) }
+            }
+            return
+        }
+        if zone is .Tabs { let d = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }; a.scroll_to(zone, a.scroll[zone.index()] - d, content, w); return }
+        a.scroll_to(zone, a.scroll[zone.index()] - dy, content, h)
+        return
+    }
+}
+
+// --- the event funnel -------------------------------------------------------------------------------------------------------------------
+
+pub fn App.input(mut a: App, move e: ui.InputEvent) {
+    let x = e.x
+    let y = e.y
+    let m = e.mods
+    match move e.kind {
+        .Down { button, clicks } => a.pointer_down(x, y, m, clicks.to_u64(), !(button is .Left))
+        .Move { .. } => a.pointer_move(x, y)
+        .Up { .. } | .Cancel => a.pointer_up()
+        .Leave => { a.canvas.mouse_x = -1.0; if a.canvas.track() { a.stale = true } }
+        // The toolkit says how far the view moves; `wheel` takes how far the content does.
+        .Wheel { dx, dy, precise } => { let k: f32 = if precise { -1.0 } else { -18.0 }; a.wheel(x, y, dx * k, dy * k) }
+        .Key { key, .. } => a.key(key, m)
+        .Text { text } => a.type_text(text)
+        .Composing { text, .. } => { a.preedit = text; a.typed_at = a.now; a.stale = true }
+        .Focus => { a.focused = true; a.stale = true; a.timers.tree = a.after(50) }
+        .Blur => { a.focused = false; a.stale = true }
+        _ => ()
+    }
+}

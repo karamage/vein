@@ -1,0 +1,619 @@
+/// Opening, laying out, moving around in and saving documents.
+namespace vein
+
+/// Where everything is, worked out from the window and what's open. Painting and clicking share it.
+@derive(Copy)
+pub struct Frame {
+    pub title: ui.Rect
+    pub side: ui.Rect
+    pub tabs: ui.Rect
+    pub crumbs: ui.Rect
+    pub find: ui.Rect
+    pub editor: ui.Rect
+    pub panel: ui.Rect
+    pub chat: ui.Rect
+    pub status: ui.Rect
+}
+
+/// Tall enough for the window's own buttons to sit in the middle of it.
+pub const TITLE_H: f32 = 52.0
+pub const STATUS_H: f32 = 25.0
+
+pub fn App.frame(a: App) -> Frame {
+    let body_h = a.h - TITLE_H - STATUS_H
+    let side_w: f32 = if a.side_open { std.f32.min(a.side_w, a.w * 0.4) } else { 0.0 }
+    let chat_w: f32 = if a.chat_open { std.f32.min(a.chat_w, a.w * 0.5) } else { 0.0 }
+    // The code keeps a readable width: first the agent gives way, then the sidebar.
+    let least: f32 = 380.0
+    if a.w - side_w - chat_w < least { chat_w = std.f32.min(chat_w, std.f32.max(a.w - side_w - least, 290.0)) }
+    if a.w - side_w - chat_w < least { side_w = std.f32.min(side_w, std.f32.max(a.w - chat_w - least, 0.0)); if side_w < 150.0 { side_w = 0.0 } }
+    let mid = std.f32.max(a.w - side_w - chat_w, 80.0)
+    let has = a.here() is .Some(_)
+    let tabs_h: f32 = if a.docs.is_empty() { 0.0 } else { 36.0 }
+    let crumbs_h: f32 = if has { 25.0 } else { 0.0 }
+    let find_h: f32 = if a.find.open && has { if a.find.replacing { 72.0 } else { 39.0 } } else { 0.0 }
+    let panel_h: f32 = if a.panel_open { std.f32.min(a.panel_h, body_h - 120.0) } else { 0.0 }
+    let top = TITLE_H + tabs_h + crumbs_h + find_h
+    Frame {
+        title: rect(0.0, 0.0, a.w, TITLE_H)
+        side: rect(0.0, TITLE_H, side_w, body_h)
+        tabs: rect(side_w, TITLE_H, mid, tabs_h)
+        crumbs: rect(side_w, TITLE_H + tabs_h, mid, crumbs_h)
+        find: rect(side_w, TITLE_H + tabs_h + crumbs_h, mid, find_h)
+        editor: rect(side_w, top, mid, TITLE_H + body_h - panel_h - top)
+        panel: rect(side_w, TITLE_H + body_h - panel_h, mid, panel_h)
+        chat: rect(side_w + mid, TITLE_H, chat_w, body_h)
+        status: rect(0.0, a.h - STATUS_H, a.w, STATUS_H)
+    }
+}
+
+pub fn App.line_h(a: App) -> f32 { std.f32.round(a.settings.code_pt * 1.58) }
+
+/// Width left of the code: change marks, line numbers, fold arrows.
+pub fn App.gutter_w(a: App, ix: u64) -> f32 {
+    let digits = std.text.decimal_len(a.docs[ix].buf.lines.len())
+    (if digits < 3 { 3 } else { digits }).to_f32() * a.cell + 40.0
+}
+
+pub fn App.visible_rows(a: App) -> u64 {
+    let n = (a.frame().editor.h / a.line_h()).to_u64()
+    if n < 3 { 3 } else { n }
+}
+
+// --- layout -----------------------------------------------------------------------------------------
+
+/// Brings a document's derived state in line with its text. Cheap when nothing changed.
+pub fn App.lay_out(mut a: App, ix: u64) {
+    let wrap_at = if a.settings.wrap { Option<u64>.Some(((a.frame().editor.w - a.gutter_w(ix) - 20.0) / a.cell).to_u64()) } else { Option<u64>.None }
+    let d = a.docs[ix].clone_shell()
+    let ask: Option<u64> = match a.ask { .Some(box) => if box.doc == a.docs[ix].id { .Some(box.from.line) } else { .None }, .None => .None }
+    let rows: Vec<Row> = []
+    let compare = a.docs[ix].kind is .Compare
+    let n = a.docs[ix].buf.lines.len()
+    let h: u64 = 0
+    let lens = lens_lines(a.docs[ix].buf.lines, a.docs[ix].hl.lang)
+    let next_lens: u64 = 0
+    let skip_to: u64 = 0
+    for i in 0..n {
+        while h < d.hunks.len() && a.docs[ix].hunks[h].at == i && (a.docs[ix].hunks[h].len > 0 || a.docs[ix].hunks[h].at == i) {
+            if !compare { rows.push(Row { line: i, kind: .Bar { h } }) }
+            for k in 0..a.docs[ix].hunks[h].old.len() { rows.push(Row { line: i, kind: .Removed { h, k } }) }
+            h += 1
+        }
+        if ask == Option<u64>.Some(i) { rows.push(Row { line: i, kind: .Ask }) }
+        if i < skip_to { continue }
+        while next_lens < lens.len() && lens[next_lens] < i { next_lens += 1 }
+        if next_lens < lens.len() && lens[next_lens] == i { rows.push(Row { line: i, kind: .Lens }) }
+        if wrap_at is .Some(cols) {
+            for r in wrap_rows([a.docs[ix].buf.lines[i].clone()], cols) { rows.push(Row { line: i, from: r.from, to: r.to }) }
+        } else { rows.push(Row { line: i, from: 0, to: a.docs[ix].buf.lines[i].len() }) }
+        if d.ghost_line == Option<u64>.Some(i) { for k in 1..d.ghost_len { rows.push(Row { line: i, kind: .Ghost { k } }) } }
+        if a.docs[ix].folded.contains(i) {
+            for f in a.docs[ix].foldable { if f.from == i && f.to > skip_to { skip_to = f.to } }
+        }
+    }
+    // Lines removed from the very end have no line to stand in front of.
+    while h < a.docs[ix].hunks.len() {
+        if !compare { rows.push(Row { line: n - 1, kind: .Bar { h } }) }
+        for k in 0..a.docs[ix].hunks[h].old.len() { rows.push(Row { line: n - 1, kind: .Removed { h, k } }) }
+        h += 1
+    }
+    a.docs[ix].rows = rows
+    a.docs[ix].laid_rev = a.docs[ix].buf.rev + 1
+}
+
+/// The few facts about a document that laying it out reads while writing its rows.
+priv struct Shell { hunks: Vec<u64>, ghost_line: Option<u64>, ghost_len: u64 }
+
+priv fn Doc.clone_shell(d: Doc) -> Shell {
+    let ghost_line: Option<u64> = .None
+    let ghost_len: u64 = 0
+    if d.ghost is .Some(g) && g.jump is .None { ghost_line = .Some(g.at.line); ghost_len = g.lines.len() }
+    Shell { hunks: Vec.from_fn<u64>(d.hunks.len(), { i => i }), ghost_line, ghost_len }
+}
+
+/// Lines that get a "Run" above them: `main` and the tests.
+pub fn lens_lines(lines: Vec<str>, lang: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if lang != "blood" { return out }
+    for i in 0..lines.len() {
+        if lines[i].starts_with("pub fn main(") || lines[i].starts_with("test \"") { out.push(i) }
+    }
+    out
+}
+
+/// Called after every change to a document's text.
+pub fn App.edited(mut a: App, ix: u64) {
+    // An earlier "again to discard" was about the text as it was then.
+    a.close_twice = 0
+    if a.docs[ix].buf.take_dirty() is .Some(line) { a.docs[ix].hl.cut(line) }
+    if a.docs[ix].before is .Some(old) { a.docs[ix].hunks = hunks_between(old, a.docs[ix].buf.lines) } else { a.docs[ix].hunks = [] }
+    if a.docs[ix].head is .Some(old) { a.docs[ix].marks = hunks_between(old, a.docs[ix].buf.lines) }
+    a.docs[ix].laid_rev = 0
+    a.docs[ix].preview = false
+    a.timers.lsp = a.after(150)
+    a.timers.symbols = a.after(700)
+    if a.find.open { a.refind() }
+    a.stale = true
+}
+
+/// Everything painting relies on, computed ahead because painting only reads.
+pub fn App.prepare(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if a.docs[ix].laid_rev != a.docs[ix].buf.rev + 1 { a.lay_out(ix) }
+    if a.reveal { a.reveal = false; a.scroll_to_caret(ix) }
+    a.clamp_scroll(ix)
+    let lh = a.line_h()
+    let last = ((a.docs[ix].scroll_y + a.frame().editor.h) / lh).to_u64() + 1
+    let n = a.docs[ix].rows.len()
+    let line = a.docs[ix].rows[if last < n { last } else { n - 1 }].line
+    let lines = a.docs[ix].buf.lines.clone()
+    a.docs[ix].hl.reach(lines, line)
+}
+
+pub fn App.content_h(a: App, ix: u64) -> f32 { a.docs[ix].rows.len().to_f32() * a.line_h() + a.ask_room(ix) }
+
+/// The inline prompt is taller than a line; this is by how much.
+pub fn App.ask_room(a: App, ix: u64) -> f32 {
+    match a.ask { .Some(box) => if box.doc == a.docs[ix].id { ASK_H - a.line_h() } else { 0.0 }, .None => 0.0 }
+}
+
+pub const ASK_H: f32 = 84.0
+
+/// Top of row `r` in the document, in points.
+pub fn App.row_y(a: App, ix: u64, r: u64) -> f32 {
+    let y = r.to_f32() * a.line_h()
+    let room = a.ask_room(ix)
+    if room == 0.0 { return y }
+    let at = a.docs[ix].rows.find_index({ x => x.kind is .Ask }) ?? std.u64.MAX
+    if r > at { y + room } else { y }
+}
+
+pub fn App.row_at(a: App, ix: u64, y: f32) -> u64 {
+    let n = a.docs[ix].rows.len()
+    let r = (std.f32.max(y, 0.0) / a.line_h()).to_u64()
+    let room = a.ask_room(ix)
+    if room > 0.0 {
+        let at = a.docs[ix].rows.find_index({ x => x.kind is .Ask }) ?? 0
+        let top = at.to_f32() * a.line_h()
+        if y >= top { r = if y < top + ASK_H { at } else { ((y - room) / a.line_h()).to_u64() } }
+    }
+    if r < n { r } else { n - 1 }
+}
+
+pub fn App.clamp_scroll(mut a: App, ix: u64) {
+    let e = a.frame().editor
+    // The last line may go up to the middle, so the end of a file isn't edited at the screen's edge.
+    let most = std.f32.max(a.content_h(ix) - e.h * 0.5, 0.0)
+    if a.content_h(ix) <= e.h { most = 0.0 }
+    a.docs[ix].scroll_y = std.f32.clamp(a.docs[ix].scroll_y, 0.0, most)
+    if a.settings.wrap { a.docs[ix].scroll_x = 0.0 }
+    if a.docs[ix].scroll_x < 0.0 { a.docs[ix].scroll_x = 0.0 }
+}
+
+pub fn App.scroll_to_caret(mut a: App, ix: u64) {
+    let e = a.frame().editor
+    let lh = a.line_h()
+    let p = a.docs[ix].buf.caret()
+    let r = row_of(a.docs[ix].rows, p)
+    let y = a.row_y(ix, r)
+    let top = a.docs[ix].scroll_y
+    let pad = std.f32.min(lh * 3.0, e.h / 4.0)
+    if y < top + pad { a.docs[ix].scroll_y = y - pad }
+    if y + lh > top + e.h - pad { a.docs[ix].scroll_y = y + lh - e.h + pad }
+    let x = vis_col(a.docs[ix].buf.lines[p.line], p.col).to_f32() * a.cell
+    let room = e.w - a.gutter_w(ix) - 40.0
+    if x < a.docs[ix].scroll_x { a.docs[ix].scroll_x = x - 60.0 }
+    if x > a.docs[ix].scroll_x + room { a.docs[ix].scroll_x = x - room + 60.0 }
+}
+
+/// Puts a line a third of the way down.
+pub fn App.show_line(mut a: App, ix: u64, line: u64) {
+    a.lay_out(ix)
+    let r = row_of(a.docs[ix].rows, Pos.at(line, 0))
+    a.docs[ix].scroll_y = a.row_y(ix, r) - a.frame().editor.h * 0.33
+    a.clamp_scroll(ix)
+    a.stale = true
+}
+
+/// The text position under a point of the window.
+pub fn App.pos_at(a: App, ix: u64, x: f32, y: f32) -> Pos {
+    let e = a.frame().editor
+    let r = a.docs[ix].rows[a.row_at(ix, y - e.y + a.docs[ix].scroll_y)]
+    let line = a.docs[ix].buf.lines[r.line].clone()
+    if !(r.kind is .Text) { return Pos.at(r.line, 0) }
+    let want = (x - e.x - a.gutter_w(ix) + a.docs[ix].scroll_x) / a.cell
+    let lead = vis_col(line, r.from).to_f32()
+    let col = byte_at_col(line, want + lead)
+    Pos.at(r.line, if col > r.to { r.to } else { col })
+}
+
+// --- opening and closing --------------------------------------------------------------------------------
+
+pub fn App.open_path(mut a: App, path: str, pin: bool) {
+    if a.doc_at(path) is .Some(ix) {
+        if pin { a.docs[ix].preview = false }
+        a.activate(ix)
+        return
+    }
+    a.want_pin = pin
+    a.ask_for(.Read { path: path.clone(), why: .Open })
+}
+
+/// Opens a file with the caret somewhere, and remembers where we came from.
+pub fn App.go(mut a: App, path: str, at: Pos) {
+    a.remember()
+    if a.doc_at(path) is .Some(ix) {
+        a.activate(ix)
+        a.docs[ix].buf.select(Sel.point(at))
+        a.show_line(ix, at.line)
+        a.focus = .Editor
+        return
+    }
+    a.pending.push(Place { path: path.clone(), at })
+    a.open_path(path, true)
+}
+
+pub fn App.remember(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    let here = Place { path: a.docs[ix].path.clone(), at: a.docs[ix].buf.caret() }
+    if here.path.is_empty() { return }
+    let n = a.back.len()
+    if n > 0 && a.back[n - 1].path == here.path && a.back[n - 1].at.line == here.at.line { return }
+    a.back.push(here)
+    a.forward.clear()
+    if a.back.len() > 100 { a.back.drop_front(1) }
+}
+
+pub fn App.step_back(mut a: App, back: bool) {
+    let from = if back { a.back.clone() } else { a.forward.clone() }
+    if from.is_empty() { return }
+    let to = from[from.len() - 1].clone()
+    from.truncate(from.len() - 1)
+    let here: Option<Place> = match a.here() { .Some(ix) => .Some(Place { path: a.docs[ix].path.clone(), at: a.docs[ix].buf.caret() }), .None => .None }
+    let keep_back = a.back.clone()
+    let keep_forward = a.forward.clone()
+    a.go(to.path, to.at)
+    if back {
+        a.back = from
+        if here is .Some(h) { keep_forward.push(h.clone()) }
+        a.forward = keep_forward
+    } else {
+        a.forward = from
+        if here is .Some(h) { keep_back.push(h.clone()) }
+        a.back = keep_back
+    }
+}
+
+pub fn App.activate(mut a: App, ix: u64) {
+    if a.cur != Option<u64>.Some(a.docs[ix].id) {
+        a.suggest = .None
+        a.hover = .None
+        a.timers.symbols = a.after(50)
+        a.timers.session = a.after(500)
+    }
+    a.cur = .Some(a.docs[ix].id)
+    a.tree_at = a.docs[ix].path.clone()
+    a.reveal_in_tree()
+    if a.find.open { a.refind() }
+    a.stale = true
+}
+
+/// Opens the folders above the current file.
+priv fn App.reveal_in_tree(mut a: App) {
+    let p = parent_of(a.short(a.tree_at))
+    while !p.is_empty() && p != "/" && !p.starts_with("~") {
+        if !a.open_dirs.contains(p) { a.open_dirs.push(p.clone()) }
+        p = parent_of(p)
+    }
+}
+
+/// Adds a document that was just read.
+pub fn App.add_doc(mut a: App, path: str, text: str, stamp: u64) -> u64 {
+    let d = Doc.new(a.next_id, path, base_name(path), text)
+    a.next_id += 1
+    d.stamp = stamp
+    d.preview = !a.want_pin && !a.pending.any({ p => p.path == path })
+    d.before = a.text_before(path)
+    let mine: Vec<Diag> = []
+    for x in a.diags { if x.path == path { mine.push(x.clone()) } }
+    d.diags = mine
+    // A preview tab is replaced by the next one.
+    let slot = if d.preview { a.docs.find_index({ x => x.preview && !x.buf.is_modified() }) } else { Option<u64>.None }
+    let ix = match slot {
+        .Some(i) => { a.lsp_close(a.docs[i].path.clone()); a.docs[i] = d; i }
+        .None => {
+            // Next to the current tab, where the eye is.
+            let at = match a.here() { .Some(h) => h + 1, .None => a.docs.len() }
+            let _ = try a.docs.insert(at, d)
+            at
+        }
+    }
+    a.edited(ix)
+    a.docs[ix].preview = slot is .Some(_) || (!a.want_pin && !a.pending.any({ p => p.path == path }))
+    if a.is_repo { a.want_head(path) }
+    ix
+}
+
+pub fn App.want_head(mut a: App, path: str) {
+    if !path.starts_with("${a.root}/") || a.heads.contains(path) { return }
+    a.heads.push(path.clone())
+    if a.heads.len() == 1 { a.next_head() }
+}
+
+pub fn App.next_head(mut a: App) {
+    if a.heads.is_empty() { return }
+    let short = a.short(a.heads[0])
+    a.ask_for(.Start { job: .Head, argv: ["git", "show", "HEAD:./$short"], cwd: a.root.clone(), input: "", keep_open: false })
+}
+
+pub fn App.new_file(mut a: App) {
+    let id = a.next_id
+    a.next_id += 1
+    let d = Doc.new(id, "", "Untitled-$id", "")
+    d.kind = .Scratch
+    d.hl = Highlight.new("blood")
+    a.docs.push(d)
+    let ix = a.docs.len() - 1
+    a.edited(ix)
+    a.activate(ix)
+    a.focus = .Editor
+}
+
+/// Closes a tab, asking first when that would lose something.
+pub fn App.close_doc(mut a: App, id: u64) {
+    let .Some(ix) = a.doc_ix(id) else { return }
+    let d = a.docs[ix].clone()
+    if d.buf.is_modified() && !d.buf.is_empty() && !(d.kind is .Compare) && a.close_twice != id {
+        a.close_twice = id
+        a.activate(ix)
+        a.say("${d.name} has unsaved changes. Save with ⌘S, or close again to discard them")
+        return
+    }
+    if !d.path.is_empty() { a.closed.push(d.path.clone()); a.lsp_close(d.path) }
+    a.drop_doc(ix)
+}
+
+pub fn App.drop_doc(mut a: App, ix: u64) {
+    let was = a.docs[ix].id
+    let _ = try a.docs.remove(ix)
+    if a.cur == Option<u64>.Some(was) {
+        a.cur = .None
+        a.suggest = .None
+        a.hover = .None
+        a.ask = .None
+        if !a.docs.is_empty() { a.activate(if ix < a.docs.len() { ix } else { a.docs.len() - 1 }) }
+    }
+    a.timers.session = a.after(500)
+    a.stale = true
+}
+
+// --- saving --------------------------------------------------------------------------------------------------
+
+pub fn App.save(mut a: App, ix: u64) {
+    if a.docs[ix].kind is .Compare { return }
+    if a.docs[ix].path.is_empty() {
+        a.open_palette(.NewFile)
+        return
+    }
+    if a.docs[ix].hl.lang == "blood" { a.docs[ix].buf.tidy(); a.edited(ix) }
+    a.docs[ix].conflict = false
+    a.docs[ix].preview = false
+    a.docs[ix].buf.mark_saved()
+    a.ask_for(.Write { path: a.docs[ix].path.clone(), text: a.docs[ix].buf.text() })
+    a.stale = true
+}
+
+pub fn App.save_all(mut a: App) {
+    for i in 0..a.docs.len() { if a.docs[i].buf.is_modified() && a.docs[i].kind is .File { a.save(i) } }
+}
+
+pub fn App.on_wrote(mut a: App, path: str, stamp: u64, error: str) {
+    if !error.is_empty() {
+        a.say("Couldn't save ${base_name(path)}: $error")
+        if a.doc_at(path) is .Some(ix) { a.docs[ix].buf.saved = .None }
+        return
+    }
+    if a.doc_at(path) is .Some(ix) { a.docs[ix].stamp = stamp }
+    if path == a.settings_path() { a.ask_for(.Read { path: path.clone(), why: .Settings }) }
+    if path.starts_with("${a.root}/") { a.after_disk_change() }
+}
+
+/// Things worth asking again once a project file changed.
+pub fn App.after_disk_change(mut a: App) {
+    a.timers.tree = a.after(120)
+}
+
+/// Compares a file with its last commit in a tab of its own.
+pub fn App.open_compare(mut a: App, path: str, old: Vec<str>, new: str) {
+    let name = "${base_name(path)} (changes)"
+    a.docs.retain({ d => !(d.kind is .Compare && d.name == name) })
+    let d = Doc.new(a.next_id, path, name, new)
+    a.next_id += 1
+    d.kind = .Compare
+    d.before = .Some(old.clone())
+    a.docs.push(d)
+    let ix = a.docs.len() - 1
+    a.edited(ix)
+    a.docs[ix].buf.mark_saved()
+    a.activate(ix)
+    if !a.docs[ix].hunks.is_empty() { let l = a.docs[ix].hunks[0].at; a.show_line(ix, l) }
+}
+
+// --- finding ---------------------------------------------------------------------------------------------------
+
+pub fn App.refind(mut a: App) {
+    let .Some(ix) = a.here() else { a.find.hits = []; return }
+    let what = a.find.what.text()
+    a.find.hits = a.docs[ix].buf.find_all(what, a.find.exact)
+    let p = a.docs[ix].buf.main().from()
+    a.find.at = a.find.hits.find_index({ h => !h.from().before(p) }) ?? 0
+}
+
+pub fn App.find_step(mut a: App, back: bool) {
+    let .Some(ix) = a.here() else { return }
+    a.refind()
+    let n = a.find.hits.len()
+    if n == 0 { return }
+    let m = a.docs[ix].buf.main()
+    let to = if back {
+        let k = a.find.hits.find_index({ h => !h.from().before(m.from()) }) ?? 0
+        (k + n - 1) % n
+    } else {
+        a.find.hits.find_index({ h => m.from().before(h.from()) }) ?? 0
+    }
+    a.find.at = to
+    a.docs[ix].buf.select(a.find.hits[to])
+    let line = a.find.hits[to].from().line
+    a.show_line(ix, line)
+}
+
+pub fn App.replace_one(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if a.find.hits.is_empty() || a.docs[ix].kind is .Compare { return }
+    let k = if a.find.at < a.find.hits.len() { a.find.at } else { 0 }
+    let h = a.find.hits[k]
+    let with = a.find.with.text()
+    a.docs[ix].buf.replace(h.from(), h.to(), with)
+    a.edited(ix)
+    a.find_step(false)
+}
+
+pub fn App.replace_all(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if a.docs[ix].kind is .Compare { return }
+    a.refind()
+    let n = a.find.hits.len()
+    if n == 0 { return }
+    let with = a.find.with.text()
+    let b = a.docs[ix].buf.clone()
+    let before = b.sels.clone()
+    let k = n
+    while k > 0 { k -= 1; let _ = b.splice(a.find.hits[k].from(), a.find.hits[k].to(), with) }
+    b.commit(before, .Other)
+    a.docs[ix].buf = b
+    a.edited(ix)
+    a.say("Replaced $n ${if n == 1 { "match" } else { "matches" }}")
+}
+
+/// Renames every whole-word use in the open file and, through the project search, in the others.
+pub fn App.finish_rename(mut a: App) {
+    let .Some(box) = a.rename.clone() else { return }
+    a.rename = .None
+    a.focus = .Editor
+    a.stale = true
+    let new = box.text().trim()
+    let old = a.rename_from.clone()
+    if new.is_empty() || new == old { return }
+    if new.skip_bytes(0, { c => is_word(c.to_u32()) }) != new.len() || std.text.is_ascii_digit(new.byte(0)) { a.say("“$new” isn't a name"); return }
+    let count: u64 = 0
+    let files: u64 = 0
+    for s in a.sources.clone() {
+        let text = match a.doc_at(s.path) { .Some(ix) => a.docs[ix].buf.text(), .None => s.text }
+        let (next, n) = replace_word(text, old, new)
+        if n == 0 { continue }
+        count += n
+        files += 1
+        if a.doc_at(s.path) is .Some(ix) { a.docs[ix].buf.set_text(next); a.edited(ix); a.save(ix) } else { a.ask_for(.Write { path: s.path.clone(), text: next }) }
+    }
+    a.say("Renamed $count ${if count == 1 { "use" } else { "uses" }} of $old in $files ${if files == 1 { "file" } else { "files" }}")
+}
+
+/// Replaces whole words outside strings and comments.
+pub fn replace_word(text: str, old: str, new: str) -> (str, u64) {
+    let out: Vec<str> = []
+    let n: u64 = 0
+    let lx = syntax.start("blood")
+    for line in split_lines(text) {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lx, line, mut spans)
+        let made = ""
+        let at: u64 = 0
+        for h in word_hits(line, old) {
+            let prose = spans.any({ s => h >= s.start && h < s.end && (s.tone is .Comment || (s.tone is .StringLit && !line[s.start..h].contains("{"))) })
+            if prose { continue }
+            made.push(line[at..h])
+            made.push(new)
+            at = h + old.len()
+            n += 1
+        }
+        made.push(line[at..])
+        out.push(made)
+    }
+    (std.text.join(out, "\n"), n)
+}
+
+/// Where `word` stands on its own in a line.
+pub fn word_hits(line: str, word: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if word.is_empty() { return out }
+    let at: u64 = 0
+    while (try line.find_from(word, at)) is .Ok(h) {
+        let end = h + word.len()
+        let left = h == 0 || !is_word(line.byte(h - 1).to_u32())
+        let right = end >= line.len() || !is_word(line.byte(end).to_u32())
+        if left && right { out.push(h) }
+        at = end
+    }
+    out
+}
+
+/// Re-indents Blood by its brackets and trims what trails. Lines inside a string that spans lines,
+/// and continuation lines, keep the indentation they have relative to nothing: they aren't touched.
+pub fn reindent(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let lx = syntax.start("blood")
+    let in_string = false
+    let blanks: u64 = 0
+    for raw in lines {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lx, raw, mut spans)
+        let quotes: u64 = 0
+        let first_close: u64 = 0
+        let leading = true
+        let delta: i64 = 0
+        let code = raw.trim()
+        let bytes: [u8] = raw
+        let ind = indent_of(raw)
+        let was_string = in_string
+        for i in ind..bytes.len() {
+            let c = bytes[i]
+            let quiet = spans.any({ s => i >= s.start && i < s.end && (s.tone is .Comment || s.tone is .StringLit) })
+            if c == '"' && !spans.any({ s => i >= s.start && i < s.end && s.tone is .Comment }) && !(i > 0 && bytes[i - 1] == '\\') { quotes += 1 }
+            if quiet { leading = false; continue }
+            if c == '{' || c == '(' || c == '[' { delta += 1; leading = false } else if c == '}' || c == ')' || c == ']' { delta -= 1; if leading { first_close += 1 } } else if c != ' ' { leading = false }
+        }
+        if quotes % 2 == 1 { in_string = !in_string }
+        if was_string { out.push(raw.clone()); depth = add_signed(depth, delta); continue }
+        if code.is_empty() {
+            blanks += 1
+            if blanks < 2 { out.push("") }
+            continue
+        }
+        blanks = 0
+        let level = if depth > first_close { depth - first_close } else { 0 }
+        // A line that starts with an operator continues the one above.
+        let more: u64 = if code.starts_with("&& ") || code.starts_with("|| ") || code.starts_with("+ ") || code.starts_with("?? ") || (code.starts_with(".") && ind > level * TAB && !out.is_empty() && continues(out[out.len() - 1])) { 1 } else { 0 }
+        out.push("${" ".repeat((level + more) * TAB)}$code")
+        depth = add_signed(depth, delta)
+    }
+    out
+}
+
+priv fn continues(line: str) -> bool {
+    let t = line.trim()
+    !(t.is_empty() || t.ends_with("{") || t.ends_with(",") || t.ends_with("(") || t.ends_with("=>"))
+}
+
+priv fn add_signed(n: u64, d: i64) -> u64 {
+    let r = n.to_i64() + d
+    if r > 0 { r.to_u64() } else { 0 }
+}
+
+pub fn App.format(mut a: App, ix: u64) {
+    if a.docs[ix].hl.lang != "blood" || a.docs[ix].kind is .Compare { a.say("Only Blood files can be tidied"); return }
+    let next = reindent(a.docs[ix].buf.lines)
+    a.docs[ix].buf.set_text(std.text.join(next, "\n"))
+    a.edited(ix)
+}

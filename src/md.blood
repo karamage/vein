@@ -1,0 +1,244 @@
+/// Text laid out into something that can be measured first and placed later: chat turns, hover cards.
+namespace vein
+
+/// Drawing operations relative to their own top left corner.
+pub struct Flow {
+    pub w: f32
+    pub h: f32 = 0.0
+    pub rects: Vec<ui.PaintRect> = []
+    pub texts: Vec<TextOp> = []
+    pub icons: Vec<IconOp> = []
+    pub hits: Vec<Hit> = []
+}
+
+/// Paints a flow with its corner at `(x, y)`, skipping what the layer doesn't show.
+pub fn Canvas.place(mut c: Canvas, t: Theme, f: Flow, x: f32, y: f32) {
+    let k = c.layers.len() - 1
+    let clip = c.layers[k].clip
+    let top = clip.y - y
+    let end = top + clip.h
+    for r in f.rects { if r.at.y < end && r.at.y + r.at.h > top { c.layers[k].rects.push(ui.PaintRect { at: rect(r.at.x + x, r.at.y + y, r.at.w, r.at.h), ..r }) } }
+    for h in f.hits {
+        if h.at.y >= end || h.at.y + h.at.h <= top { continue }
+        let at = rect(h.at.x + x, h.at.y + y, h.at.w, h.at.h)
+        if c.hit(at, h.act.clone(), h.pointer) && h.pointer is .Hand { c.fill(at, t.hover, 5.0) }
+    }
+    for o in f.texts { if o.y < end && o.y + o.ty.pt * 2.0 > top { c.layers[k].texts.push(TextOp { text: o.text.clone(), x: o.x + x, y: o.y + y, ty: o.ty, color: o.color }) } }
+    for o in f.icons { if o.y < end && o.y + o.box_pt > top { c.layers[k].icons.push(IconOp { name: o.name.clone(), x: o.x + x, y: o.y + y, box_pt: o.box_pt, pt: o.pt, color: o.color }) } }
+}
+
+@derive(Copy, Eq)
+priv enum Ink { Plain, Bold, Code, Link }
+
+priv struct Seg { text: str, ink: Ink, to: str }
+
+pub const LEAD: f32 = 1.55
+
+/// Splits one line of markdown into runs of a single style.
+priv fn segs_of(line: str) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let bold = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        let ink: Ink = if bold { .Bold } else { .Plain }
+        if c == '`' {
+            if (try line.find_from("`", i + 1)) is .Ok(end) {
+                if i > from { out.push(Seg { text: line[from..i].clone(), ink, to: "" }) }
+                out.push(Seg { text: line[i + 1..end].clone(), ink: .Code, to: "" })
+                i = end + 1
+                from = i
+                continue
+            }
+        }
+        if c == '*' && i + 1 < line.len() && line.byte(i + 1) == '*' {
+            if i > from { out.push(Seg { text: line[from..i].clone(), ink, to: "" }) }
+            bold = !bold
+            i += 2
+            from = i
+            continue
+        }
+        if c == '[' {
+            if (try line.find_from("](", i)) is .Ok(mid) && (try line.find_from(")", mid)) is .Ok(end) {
+                if i > from { out.push(Seg { text: line[from..i].clone(), ink, to: "" }) }
+                out.push(Seg { text: line[i + 1..mid].clone(), ink: .Link, to: line[mid + 2..end].clone() })
+                i = end + 1
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if from < line.len() { out.push(Seg { text: line[from..].clone(), ink: if bold { .Bold } else { .Plain }, to: "" }) }
+    out
+}
+
+/// Closing punctuation never starts a line.
+priv fn hangs(c: u32) -> bool { c == 0x3001 || c == 0x3002 || c == 0x300D || c == 0x300F || c == 0xFF09 || c == 0xFF0C || c == 0xFF01 || c == 0xFF1F || c == 0x30FC }
+
+/// One wrapped paragraph with inline styles.
+pub fn Flow.para(mut f: Flow, c: Canvas, t: Theme, line: str, x: f32, base: Type, color: ui.Color) {
+    let lead = std.f32.round(base.pt * LEAD)
+    let at = x
+    let y = f.h
+    for s in segs_of(line) {
+        let ty: Type = match s.ink { .Bold => Type { face: 2, pt: base.pt }, .Code => Type { face: ui.FACE_MONO, pt: base.pt - 1.0 }, _ => base }
+        let ink = match s.ink { .Bold => t.text, .Code => t.ty, .Link => t.info, _ => color }
+        let run = ""
+        let from = at
+        let k: u64 = 0
+        if s.ink is .Code { at += 4.0; from = at }
+        while k < s.text.len() {
+            // The next piece that can't be broken: a word with its spaces, or one wide character.
+            let e = k
+            let d = std.text.decode_char(s.text, k)
+            if d.c >= 0x2E80 { e = k + d.len } else {
+                while e < s.text.len() {
+                    let n = std.text.decode_char(s.text, e)
+                    if n.c >= 0x2E80 { break }
+                    e += n.len
+                    if n.c == ' ' { break }
+                }
+            }
+            let piece = s.text[k..e].clone()
+            let w = c.width(piece, ty)
+            if at + c.width(piece.trim_end(), ty) > f.w && at > x && !hangs(d.c) {
+                f.run(t, run, from, y, lead, ty, ink, s, at)
+                run = ""
+                y += lead
+                at = x
+                from = x
+                if piece == " " { k = e; continue }
+            }
+            // A word longer than the line goes in as many pieces as it takes.
+            if w > f.w - x {
+                for ch in piece.chars() {
+                    let one = std.text.from_scalar(ch)
+                    let cw = c.width(one, ty)
+                    if at + cw > f.w { f.run(t, run, from, y, lead, ty, ink, s, at); run = ""; y += lead; at = x; from = x }
+                    run.push(one)
+                    at += cw
+                }
+            } else { run.push(piece); at += w }
+            k = e
+        }
+        f.run(t, run, from, y, lead, ty, ink, s, at)
+        if s.ink is .Code { at += 4.0 }
+    }
+    f.h = y + lead
+}
+
+priv fn Flow.run(mut f: Flow, t: Theme, text: str, x: f32, y: f32, lead: f32, ty: Type, color: ui.Color, s: Seg, end: f32) {
+    if text.is_empty() { return }
+    if s.ink is .Code { f.rects.push(ui.PaintRect { at: rect(x - 3.0, y + 1.5, end - x + 6.0, lead - 3.0), fill: t.wash(color, 0.16), radius: 4.0 }) }
+    if s.ink is .Link {
+        f.rects.push(ui.PaintRect { at: rect(x, y + lead - 3.0, end - x, 1.0), fill: t.wash(color, 0.6), radius: 0.0 })
+        f.hits.push(Hit { at: rect(x, y, end - x, lead), act: .Link(s.to.clone()), pointer: .Hand })
+    }
+    f.texts.push(TextOp { text: text.clone(), x, y: y + (lead - line_box(ty)) / 2.0, ty, color })
+}
+
+/// A block of code with its language, and buttons that copy it or put it in the editor.
+pub fn Flow.code(mut f: Flow, c: Canvas, t: Theme, lang: str, lines: Vec<str>, x: f32, tools: bool) {
+    let ty = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let cell = c.cell * ty.pt / c.code_pt
+    let lead: f32 = 17.0
+    // Without its tools the code is all there is, so it goes without a frame too.
+    let in_x: f32 = if tools { 11.0 } else { 0.0 }
+    let top = if tools { f.h + 3.0 } else { f.h }
+    let head: f32 = if tools { 26.0 } else { 0.0 }
+    let at_y = top + head + (if tools { 7.0f32 } else { 0.0f32 })
+    let w = f.w - x
+    let slot = f.rects.len()
+    if tools { f.rects.push(ui.PaintRect { at: rect(x, top, w, 0.0), fill: t.base, radius: 7.0, border_w: 1.0, border_color: t.line }) }
+    if tools {
+        let body = std.text.join(lines, "\n")
+        f.texts.push(TextOp { text: if lang.is_empty() { "text" } else { lang.clone() }, x: x + in_x, y: top + 6.0, ty: T_SMALL, color: t.faint })
+        f.icons.push(IconOp { name: "doc.on.doc", x: x + w - 25.0, y: top + 5.0, box_pt: 16.0, pt: 10.5, color: t.dim })
+        f.icons.push(IconOp { name: "text.insert", x: x + w - 49.0, y: top + 5.0, box_pt: 16.0, pt: 10.5, color: t.dim })
+        f.hits.push(Hit { at: rect(x + w - 28.0, top + 2.0, 22.0, 22.0), act: .CopyText(body.clone()), pointer: .Hand })
+        f.hits.push(Hit { at: rect(x + w - 52.0, top + 2.0, 22.0, 22.0), act: .Insert(body), pointer: .Hand })
+    }
+    let lx = syntax.start(lang_name(lang))
+    let y = at_y
+    let cols = ((w - in_x * 2.0) / cell).to_u64()
+    for l in lines {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lx, l, mut spans)
+        for r in wrap_rows([l.clone()], cols) {
+            let base = vis_col(l, r.from)
+            let at = r.from
+            for s in spans {
+                if s.end <= r.from || s.start >= r.to { continue }
+                let lo = if s.start > r.from { s.start } else { r.from }
+                let hi = if s.end < r.to { s.end } else { r.to }
+                if lo > at { f.texts.push(TextOp { text: l[at..lo].clone(), x: x + in_x + (vis_col(l, at) - base).to_f32() * cell, y, ty, color: t.text }) }
+                f.texts.push(TextOp { text: l[lo..hi].clone(), x: x + in_x + (vis_col(l, lo) - base).to_f32() * cell, y, ty, color: t.tone(s.tone) })
+                at = hi
+            }
+            if at < r.to { f.texts.push(TextOp { text: l[at..r.to].clone(), x: x + in_x + (vis_col(l, at) - base).to_f32() * cell, y, ty, color: t.text }) }
+            y += lead
+        }
+    }
+    if tools { f.rects[slot].at = rect(x, top, w, y - top + 7.0) }
+    f.h = y + (if tools { 13.0f32 } else { 6.0f32 })
+}
+
+priv fn lang_name(s: str) -> str {
+    match s { "ts" | "js" | "tsx" | "javascript" => "typescript", "sh" | "bash" | "zsh" | "console" => "shell", "md" => "markdown", "" => "", _ => s.clone() }
+}
+
+/// Markdown as the agent and the compiler write it.
+pub fn Flow.markdown(mut f: Flow, c: Canvas, t: Theme, text: str, x: f32, base: Type, tools: bool) {
+    let lines = split_lines(text)
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        let l = raw.trim()
+        i += 1
+        if l.starts_with("```") {
+            let lang = l[3..].trim()
+            let body: Vec<str> = []
+            while i < lines.len() && !lines[i].trim().starts_with("```") { body.push(lines[i].clone()); i += 1 }
+            i += 1
+            while !body.is_empty() && body[body.len() - 1].trim().is_empty() { body.truncate(body.len() - 1) }
+            f.code(c, t, lang, body, x, tools)
+            continue
+        }
+        if l.is_empty() { f.h += 7.0; continue }
+        if l == "---" || l == "***" { f.rects.push(ui.PaintRect { at: rect(x, f.h + 5.0, f.w - x, 1.0), fill: t.line, radius: 0.0 }); f.h += 11.0; continue }
+        if l.starts_with("#") {
+            let n = l.skip_bytes(0, { ch => ch == '#' })
+            if n < 7 && n < l.len() && l.byte(n) == ' ' {
+                f.h += 4.0
+                f.para(c, t, l[n + 1..].clone(), x, if n < 3 { Type { face: 2, pt: base.pt + 2.0 } } else { Type { face: 2, pt: base.pt + 0.5 } }, t.text)
+                f.h += 2.0
+                continue
+            }
+        }
+        if l.starts_with("> ") {
+            let top = f.h
+            f.para(c, t, l[2..], x + 12.0, base, t.dim)
+            f.rects.push(ui.PaintRect { at: rect(x, top + 2.0, 2.5, f.h - top - 4.0), fill: t.line, radius: 1.0 })
+            continue
+        }
+        let deep = (indent_of(raw) / 2).to_f32() * 14.0
+        if l.starts_with("- ") || l.starts_with("* ") {
+            let lead = std.f32.round(base.pt * LEAD)
+            f.rects.push(ui.PaintRect { at: rect(x + deep + 5.0, f.h + lead / 2.0 - 2.0, 4.0, 4.0), fill: t.faint, radius: 2.0 })
+            f.para(c, t, l[2..], x + deep + 17.0, base, t.text)
+            f.h += 1.0
+            continue
+        }
+        let digits = l.skip_bytes(0, { ch => ch >= '0' && ch <= '9' })
+        if digits > 0 && digits < 4 && digits + 1 < l.len() && l.byte(digits) == '.' && l.byte(digits + 1) == ' ' {
+            let lead = std.f32.round(base.pt * LEAD)
+            f.texts.push(TextOp { text: l[0..digits + 1].clone(), x: x + deep, y: f.h + (lead - line_box(base)) / 2.0, ty: base, color: t.dim })
+            f.para(c, t, l[digits + 2..], x + deep + 20.0, base, t.text)
+            f.h += 1.0
+            continue
+        }
+        f.para(c, t, l, x, base, t.text)
+    }
+}

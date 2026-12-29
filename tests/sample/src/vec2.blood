@@ -1,0 +1,23 @@
+namespace orbit
+
+@derive(Copy, Eq)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn Vec2.plus(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+
+pub fn Vec2.minus(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+pub fn Vec2.times(a: Vec2, k: f64) -> Vec2 { Vec2 { x: a.x * k, y: a.y * k } }
+
+pub fn Vec2.length(a: Vec2) -> f64 { std.f64.sqrt(a.x * a.x + a.y * a.y) }
+
+test "plus adds both sides" {
+    assert Vec2 { x: 1.0, y: 2.0 }.plus(Vec2 { x: 3.0, y: 4.0 }) == Vec2 { x: 4.0, y: 6.0 }
+}
+
+test "length of a 3-4-5 triangle" {
+    assert Vec2 { x: 3.0, y: 4.0 }.length() == 5.0
+}

@@ -1,0 +1,156 @@
+/// Every colour and size Vein draws with.
+namespace vein
+
+pub struct Theme {
+    pub dark: bool
+    /// Window, side panels, editor, raised things, and what sits under the pointer.
+    pub base: ui.Color
+    pub panel: ui.Color
+    pub editor: ui.Color
+    pub raised: ui.Color
+    pub hover: ui.Color
+    pub active: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub dim: ui.Color
+    pub faint: ui.Color
+    /// Arterial red: the caret, the active tab, the one primary button on a screen.
+    pub blood: ui.Color
+    pub on_blood: ui.Color
+    pub select: ui.Color
+    pub current: ui.Color
+    pub match_bg: ui.Color
+    pub good: ui.Color
+    pub warn: ui.Color
+    pub bad: ui.Color
+    pub info: ui.Color
+    pub add_bg: ui.Color
+    pub del_bg: ui.Color
+    pub keyword: ui.Color
+    pub string: ui.Color
+    pub comment: ui.Color
+    pub number: ui.Color
+    pub ty: ui.Color
+    pub func: ui.Color
+    pub prop: ui.Color
+    pub param: ui.Color
+    pub constant: ui.Color
+    pub oper: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn rgba(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+pub fn Theme.dark() -> Theme {
+    Theme {
+        dark: true
+        base: rgb(0x121113)
+        panel: rgb(0x161517)
+        editor: rgb(0x1a191b)
+        raised: rgb(0x232125)
+        hover: rgb(0x252327)
+        active: rgb(0x322f35)
+        line: rgb(0x2b282d)
+        text: rgb(0xe4e1e3)
+        dim: rgb(0xa19ba1)
+        faint: rgb(0x6d676e)
+        blood: rgb(0xe5484d)
+        on_blood: rgb(0xffffff)
+        select: rgb(0x4d2529)
+        current: rgb(0x212023)
+        match_bg: rgb(0x574528)
+        good: rgb(0x6cc18a)
+        warn: rgb(0xe9b05f)
+        bad: rgb(0xff6b6b)
+        info: rgb(0x7fb4e8)
+        add_bg: rgb(0x1d2f25)
+        del_bg: rgb(0x3a2023)
+        keyword: rgb(0xf47a85)
+        string: rgb(0xb5cf8f)
+        comment: rgb(0x79727b)
+        number: rgb(0xe8a36b)
+        ty: rgb(0xe9c98d)
+        func: rgb(0x8fbdf0)
+        prop: rgb(0xd6cdd3)
+        param: rgb(0xddc3cf)
+        constant: rgb(0xe8a36b)
+        oper: rgb(0xa79fa8)
+    }
+}
+
+pub fn Theme.light() -> Theme {
+    Theme {
+        dark: false
+        base: rgb(0xefedec)
+        panel: rgb(0xf6f4f3)
+        editor: rgb(0xfdfcfb)
+        raised: rgb(0xffffff)
+        hover: rgb(0xe9e5e4)
+        active: rgb(0xdcd6d5)
+        line: rgb(0xddd8d6)
+        text: rgb(0x2a2426)
+        dim: rgb(0x6a6063)
+        faint: rgb(0x988d90)
+        blood: rgb(0xc62a33)
+        on_blood: rgb(0xffffff)
+        select: rgb(0xf4d3d3)
+        current: rgb(0xf5f2f0)
+        match_bg: rgb(0xf7dfae)
+        good: rgb(0x2c8050)
+        warn: rgb(0xa8680c)
+        bad: rgb(0xc9242c)
+        info: rgb(0x2869ac)
+        add_bg: rgb(0xdff1e4)
+        del_bg: rgb(0xfae0df)
+        keyword: rgb(0xb3202c)
+        string: rgb(0x4d7326)
+        comment: rgb(0x8d8386)
+        number: rgb(0xa8520f)
+        ty: rgb(0x8a5a05)
+        func: rgb(0x1f5fa8)
+        prop: rgb(0x4a4044)
+        param: rgb(0x6f3f55)
+        constant: rgb(0xa8520f)
+        oper: rgb(0x75696d)
+    }
+}
+
+pub fn Theme.tone(t: Theme, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => t.keyword
+        .StringLit => t.string
+        .Comment => t.comment
+        .Number => t.number
+        .Type => t.ty
+        .Function => t.func
+        .Property => t.prop
+        .Parameter => t.param
+        .Constant => t.constant
+        .Operator | .Punctuation => t.oper
+        .Addition => t.good
+        .Deletion => t.bad
+        .Info => t.info
+        _ => t.text
+    }
+}
+
+/// `ink` as a tint of strength `k`. The window blends in linear light, where a faint colour on black
+/// comes out far brighter than it reads and one on white far weaker; this evens that out.
+pub fn Theme.wash(t: Theme, ink: ui.Color, k: f32) -> ui.Color { ink.with_alpha(if t.dark { k * k * 1.15 } else { std.f32.min(k * 1.5, 1.0) }) }
+
+/// The sixteen colours programs in the terminal pick from, tuned to sit on this theme.
+pub fn Theme.ansi(t: Theme, i: u64) -> ui.Color {
+    match i {
+        0 => if t.dark { rgb(0x4a464e) } else { rgb(0x2b2a2d) }
+        1 | 9 => t.bad
+        2 | 10 => t.good
+        3 | 11 => t.warn
+        4 | 12 => t.info
+        5 | 13 => if t.dark { rgb(0xc99be0) } else { rgb(0x8a3ea3) }
+        6 | 14 => if t.dark { rgb(0x6cc3c7) } else { rgb(0x1b7a82) }
+        7 => t.dim
+        8 => t.faint
+        _ => t.text
+    }
+}

@@ -1,0 +1,51 @@
+/// Small helpers for JSON whose shape is only half known.
+namespace vein
+
+/// A JSON string literal.
+pub fn q(s: str) -> str { std.json.encode(s) }
+
+pub fn parse_json(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? std.json.Value.Null }
+
+pub fn sub(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+}
+
+pub fn sub_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+pub fn sub_num(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) { .Some(x) => x.as_u64() ?? 0, .None => 0 }
+}
+
+pub fn sub_bool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(x) => x.as_bool() ?? false, .None => false }
+}
+
+pub fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+/// Takes the whole lines out of `buf`, leaving the unfinished one behind.
+pub fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: [u8] = buf.view_of()
+    let from: u64 = 0
+    for i in 0..all.len() {
+        if all[i] == '\n' {
+            let end = if i > from && all[i - 1] == '\r' { i - 1 } else { i }
+            out.push(std.text.from_utf8_lossy(all[from..end]))
+            from = i + 1
+        }
+    }
+    buf.consume(from)
+    out
+}
+
+pub fn has(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}

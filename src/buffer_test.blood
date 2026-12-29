@@ -1,0 +1,174 @@
+namespace vein
+
+priv fn at(text: str, line: u64, col: u64) -> Buffer {
+    let b = Buffer.new(text)
+    b.select(Sel.point(Pos.at(line, col)))
+    b
+}
+
+test "text round-trips and CRLF is normalised" {
+    assert Buffer.new("a\r\nb\n").text() == "a\nb\n"
+    assert Buffer.new("").line_count() == 1
+}
+
+test "typing merges into one undo step" {
+    let b = Buffer.new("")
+    b.type_text("a")
+    b.type_text("b")
+    b.type_text("c")
+    assert b.text() == "abc"
+    assert b.undo()
+    assert b.text() == ""
+    assert b.redo()
+    assert b.text() == "abc"
+    assert !b.redo()
+}
+
+test "undo restores a multi-line edit and its carets" {
+    let b = Buffer.new("one\ntwo\nthree")
+    b.select(Sel.span(Pos.at(0, 1), Pos.at(2, 2)))
+    b.paste("X\nY")
+    assert b.text() == "oX\nYree"
+    assert b.caret() == Pos.at(1, 1)
+    assert b.undo()
+    assert b.text() == "one\ntwo\nthree"
+    assert b.main() == Sel.span(Pos.at(0, 1), Pos.at(2, 2))
+}
+
+test "brackets pair, step over, wrap and vanish together" {
+    let b = Buffer.new("")
+    b.type_text("(")
+    assert b.text() == "()"
+    b.type_text(")")
+    assert b.text() == "()"
+    assert b.caret() == Pos.at(0, 2)
+    b.travel(.Left, false)
+    b.erase(.Left)
+    assert b.text() == ""
+    b.paste("abc")
+    b.select_all()
+    b.type_text("[")
+    assert b.text() == "[abc]"
+    assert b.selected() == "abc"
+}
+
+test "enter between braces opens a block" {
+    let b = at("fn f() {}", 0, 8)
+    b.newline()
+    assert b.text() == "fn f() {\n    \n}"
+    assert b.caret() == Pos.at(1, 4)
+    let c = at("    /// doc", 0, 11)
+    c.newline()
+    assert c.text() == "    /// doc\n    /// "
+}
+
+test "a lone closing brace lines up with its block" {
+    let b = at("fn f() {\n    if x {\n        ", 2, 8)
+    b.type_text("}")
+    assert b.text() == "fn f() {\n    if x {\n    }"
+}
+
+test "multiple carets edit together and merge" {
+    let b = Buffer.new("foo bar foo foo")
+    b.add_next_match()
+    b.add_next_match()
+    assert b.sels.len() == 2
+    b.type_text("x")
+    assert b.text() == "x bar x foo"
+    assert b.undo()
+    assert b.text() == "foo bar foo foo"
+    b.select(Sel.point(Pos.at(0, 0)))
+    b.select_all_matches()
+    assert b.sels.len() == 3
+    b.paste("a\nb\nc")
+    assert b.text() == "a bar b c"
+}
+
+test "vertical moves remember the column" {
+    let b = at("abcdef\nab\nabcdef", 0, 5)
+    b.travel(.Down, false)
+    assert b.caret() == Pos.at(1, 2)
+    b.travel(.Down, false)
+    assert b.caret() == Pos.at(2, 5)
+}
+
+test "wide and multi-byte characters move as one" {
+    let b = at("日本語x", 0, 0)
+    b.travel(.Right, false)
+    assert b.caret().col == 3
+    assert vis_col(b.lines[0], 9) == 6
+    assert byte_at_col(b.lines[0], 2.2) == 3
+    b.erase(.Left)
+    assert b.text() == "本語x"
+}
+
+test "comment toggles both ways" {
+    let b = Buffer.new("    a\n\n        b")
+    b.select_all()
+    b.toggle_comment("//")
+    assert b.text() == "    // a\n\n    //     b"
+    b.toggle_comment("//")
+    assert b.text() == "    a\n\n        b"
+}
+
+test "lines move, duplicate, join and delete" {
+    let b = at("a\nb\nc", 0, 1)
+    b.move_lines(true)
+    assert b.text() == "b\na\nc"
+    assert b.caret() == Pos.at(1, 1)
+    b.move_lines(false)
+    assert b.text() == "a\nb\nc"
+    b.duplicate_lines(true)
+    assert b.text() == "a\na\nb\nc"
+    b.delete_lines()
+    assert b.text() == "a\nb\nc"
+    b.select(Sel.point(Pos {}))
+    b.join_lines()
+    assert b.text() == "a b\nc"
+    b.select_all()
+    b.delete_lines()
+    assert b.text() == ""
+}
+
+test "set_text only touches what changed and undoes in one step" {
+    let cases: [(str, str); 7] = [
+        ("a\nb\nc", "a\nX\nc"), ("a\nb\nc", "a\nc"), ("a", "a\nb"), ("a\nb", "a"), ("a\nb", "z\na\nb"), ("", "x\n"), ("a\nb\n", ""),
+    ]
+    for (from, to) in cases {
+        let b = Buffer.new(from)
+        b.set_text(to)
+        assert b.text() == to
+        assert b.undo()
+        assert b.text() == from
+    }
+    let b = at("a\nb\nc", 2, 1)
+    b.set_text("new\na\nb\nc")
+    assert b.caret() == Pos.at(3, 1)
+}
+
+test "modified follows the saved state through undo" {
+    let b = Buffer.new("a")
+    assert !b.is_modified()
+    b.type_text("x")
+    assert b.is_modified()
+    b.undo()
+    assert !b.is_modified()
+    b.redo()
+    b.mark_saved()
+    b.undo()
+    b.type_text("y")
+    assert b.is_modified()
+}
+
+test "word moves, brackets and tidy" {
+    let b = at("let foo_bar = (a + b)", 0, 0)
+    b.travel(.WordRight, false)
+    b.travel(.WordRight, true)
+    assert b.selected() == " foo_bar"
+    b.select(Sel.point(Pos.at(0, 14)))
+    assert b.bracket_pair() is .Some((_, _))
+    let c = Buffer.new("a  \nb")
+    c.select(Sel.point(Pos.at(1, 0)))
+    c.tidy()
+    assert c.text() == "a\nb\n"
+}

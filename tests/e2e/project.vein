@@ -1,0 +1,28 @@
+wait 900
+key ⇧⌘F
+type Vec2
+wait 900
+expect 12 results
+open src/main.blood 23 9
+key F2
+key ⌘A
+type step
+key ⏎
+wait 900
+expect pub fn step(mut bodies
+expect for _ in 0..10 { step(mut bodies, 0.1) }
+key ⌘U
+wait 2500
+expect plus adds both sides
+key ⌘R
+wait 2500
+expect Earth is at
+key ⌃⇧G
+wait 500
+expect Not staged
+click 100 150
+type Rename advance
+cmd Commit
+wait 900
+absent Not staged
+wait 10

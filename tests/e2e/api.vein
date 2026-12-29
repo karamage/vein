@@ -1,0 +1,13 @@
+# The API's tool loop: a read, two calls that must be refused, an edit, and the compiler's verdict.
+wait 900
+open src/vec2.blood 12 1
+cmd Switch AI Backend (Claude Code or API)
+key ⌘L
+type Add a flip method
+key ⏎
+wait 4000
+expect over the API
+absent BAD RESULTS
+expect 2 tests pass
+expect pub fn Vec2.flip
+wait 10

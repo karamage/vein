@@ -1,0 +1,229 @@
+/// Vein: opens the window and turns the loop. `--shot` and `--script` drive the same code without
+/// one, for tests and pictures.
+namespace vein
+
+@derive(Eq)
+pub enum Msg {
+    In(ui.InputEvent)
+    Sized(ui.WindowInfo)
+    Tick
+    Quit
+}
+
+/// Plays the canvas back into the window.
+pub fn replay(mut v: ui.View<Msg>, a: App) {
+    let c = a.canvas
+    let base = v.style(ui.Style { bg: .Some(a.theme.base) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+        for i in 0..c.layers.len() {
+            let l = c.layers[i]
+            if l.rects.is_empty() && l.texts.is_empty() && l.icons.is_empty() && l.bg is .None { continue }
+            let look = v.style(if l.floating {
+                ui.Style { clip_children: true, bg: l.bg, radius: l.radius, shadow_blur: 36.0, shadow_dy: 12.0, shadow_alpha: if a.theme.dark { 0.55 } else { 0.2 }, border: .Some(a.theme.line), border_w: 1.0 }
+            } else { ui.Style { clip_children: true, bg: l.bg } })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: l.clip.x, top: l.clip.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.col("clip", ui.Box { w: .Fixed { pt: l.clip.w }, h: .Fixed { pt: l.clip.h }, style: look }) { mut v =>
+                    v.stack("body", ui.Box { w: .Fixed { pt: l.clip.w }, h: .Fixed { pt: l.clip.h } }) { mut v => replay_layer(mut v, c, l) }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Mods | .KeyUp { .. } => .Pass, _ => .Send(.In(e)) } }
+}
+
+priv fn replay_layer(mut v: ui.View<Msg>, c: Canvas, l: Layer) {
+    let ox = l.clip.x
+    let oy = l.clip.y
+    for r in l.rects { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.at.x - ox, y: r.at.y - oy, w: r.at.w, h: r.at.h }, ..r }) }
+    for t in l.texts {
+        // Generous, because a box that is a hair too narrow would drop the last letter.
+        let w = c.width(t.text, t.ty) * 1.15 + 24.0
+        let _ = v.paint_text(t.text, ui.PaintText { at: ui.Rect { x: t.x - ox, y: t.y - oy, w, h: line_box(t.ty) }, color: t.color, font: ui.Font.sized(t.ty.pt, t.ty.face) })
+    }
+    for i in 0..l.icons.len() {
+        let k = l.icons[i]
+        v.col_ix(i, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: k.x - ox, top: k.y - oy, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.system_symbol("i", k.name, k.box_pt, k.pt, 5u8, .Color { color: k.color })
+        }
+    }
+}
+
+/// Folds one message into the state.
+pub fn step(mut a: App, move m: Msg) {
+    match move m {
+        .In(e) => a.input(move e)
+        .Sized(i) => if i.w > 0.0 && (i.w != a.w || i.h != a.h) { a.w = i.w; a.h = i.h; a.relayout(); a.fit_terminal() }
+        .Tick => ()
+        .Quit => {
+            // Unsaved work gets one warning, the same as closing a tab.
+            let open = a.docs.find_index({ d => d.buf.is_modified() && !d.buf.is_empty() && !(d.kind is .Compare) })
+            if open is .Some(i) && a.close_twice != std.u64.MAX { a.close_twice = std.u64.MAX; a.activate(i); a.say("${a.docs[i].name} has unsaved changes. Quit again to discard them") } else { a.quitting = true }
+        }
+    }
+}
+
+priv struct Args { live: bool = false, root: str, file: str, script: str, shot: str, w: f32, h: f32 }
+
+priv fn read_args() -> Args needs { std.sys.Env, std.sys.Fs } {
+    let out = Args { root: "", file: "", script: "", shot: "", w: 1440.0, h: 900.0 }
+    let given = std.os.args()
+    let i: u64 = 0
+    while i < given.len() {
+        let x = given[i].clone()
+        let next = if i + 1 < given.len() { given[i + 1].clone() } else { "" }
+        match x {
+            "--script" => { out.script = next; i += 1 }
+            "--shot" => { out.shot = next; i += 1 }
+            "--live" => out.live = true
+            "--size" => {
+                let p = next.split("x")
+                if p.len() == 2 { out.w = ((try std.text.parse_u64(p[0])).ok() ?? 1440).to_f32(); out.h = ((try std.text.parse_u64(p[1])).ok() ?? 900).to_f32() }
+                i += 1
+            }
+            _ => if !x.starts_with("-") { out.root = x }
+        }
+        i += 1
+    }
+    if !out.root.is_empty() {
+        let full = (try std.sys.Fs.resolve(out.root)).ok() ?? out.root.clone()
+        if (try std.sys.Fs.stat(full)) is .Ok(s) && !(s.kind is .Dir) { out.file = full.clone(); full = project_of(parent_of(full)) }
+        out.root = full
+    } else {
+        // Started from a terminal inside a project, that project is what's meant.
+        let here = (try std.sys.Fs.resolve(".")).ok() ?? ""
+        if here.len() > 1 { out.root = project_of(here) }
+    }
+    out
+}
+
+/// The nearest folder upwards with a `package.blood`, else the folder itself.
+priv fn project_of(dir: str) -> str needs { std.sys.Fs } {
+    let d = dir.clone()
+    while d.len() > 1 {
+        if (try std.sys.Fs.exists("$d/package.blood")) == Result<bool, std.sys.IoError>.Ok(true) { return d }
+        d = parent_of(d)
+    }
+    dir.clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let args = read_args()
+        let root = args.root.clone()
+        let file = args.file.clone()
+        let script = Script.load(args.script)
+        let home = home_dir()
+        // Started from the Dock: carry on where the last session was.
+        if root.is_empty() { let known = recent_projects(home); if known.len() > 0 { root = known[0].clone() } }
+        while true {
+            let next = session(args, root, file, home, mut script)
+            if next.is_empty() { break }
+            root = next
+            file = ""
+        }
+        // A script with a failed expectation fails the program.
+        if script.failures() > 0 { 1 } else { 0 }
+    }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("VEIN_HOME") ?? std.sys.Env.var_non_empty("HOME") ?? "" }
+
+/// One project from opening to closing. Returns the folder to open next, if one was chosen.
+priv fn session(args: Args, root: str, file: str, home: str, mut script: Script) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let (tools, path) = find_tools(root)
+    let h = Host.new(root, home, path)
+    defer Host.close(move h)
+    let a = App.new(root, home, tools)
+    a.now = std.sys.Clock.now()
+    a.w = args.w
+    a.h = args.h
+    let played = !args.script.is_empty()
+    // `--live` plays a script in a real window instead of a hidden one.
+    let quiet = (played || !args.shot.is_empty()) && !args.live
+    let r = if quiet { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer r.close()
+    r.font(FACE_MONO_BOLD, "/System/Library/Fonts/SFNSMono.ttf", 3u8)
+    r.font(FACE_MONO_ITALIC, "/System/Library/Fonts/SFNSMonoItalic.ttf", 0u8)
+    a.recent = recent_projects(home)
+    a.start()
+    if !file.is_empty() { a.go(file, Pos {}) }
+    let cursor: Pointer = .Arrow
+    let title = ""
+    let rooted = false
+    while true {
+        a.tick(std.sys.Clock.now())
+        let _ = h.turn(mut a)
+        if !a.quitting && played && script.play(mut a, h.busy(a.now)) { a.quitting = true }
+        if a.metrics_due && r.with_window(ui.app.MAIN, { mut w => a.measure(mut w) }) { a.metrics_due = false }
+        if a.stale || a.chat.busy { a.fit_terminal(); a.stale = false; a.paint(); r.invalidate(ui.app.MAIN); r.wake_now() }
+        if a.quitting || h.quit || !a.open_root.is_empty() { a.keep_session(); let _ = h.turn(mut a); break }
+        let fd = h.shell_fd()
+        // Fast while something talks, slow enough to sleep when nothing does.
+        let pace: u64 = if h.busy(a.now) || a.chat.busy || played { 12 } else if a.grab is .Some(_) { 8 } else { a.nap() }
+        let name = window_title(a)
+        let alive = r.next(mut a, { s, mut sh =>
+            sh.window_with(ui.app.MAIN, name, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: args.w, h: args.h }, min: .Some(ui.Size { w: 820.0, h: 520.0 }), toolbar: .Unified { sidebar_w: 0.0 }, close: .Ask, tabbed: true }
+                theme: if s.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                capacity: 8192
+            })
+            sh.on_close(.Quit)
+            sh.on_change { i => .Sized(i) }
+            sh.on_quit(.Quit)
+            sh.every("tick", std.time.millis(pace.to_i64()), .Tick)
+            if fd is .Some(n) { sh.fd(n, .Tick) }
+        }, { _w, s, mut v => replay(mut v, s) }, { mut s, move m, mut c =>
+            // Nothing in the window takes keys until something has the focus.
+            if !rooted { rooted = true; c.focus(ui.key("root")) }
+            step(mut s, move m)
+        })
+        if !alive { break }
+        if h.window == 0 && !quiet { h.window = r.window_handle(ui.app.MAIN) }
+        let want = a.pointer()
+        if want != cursor || name != title {
+            cursor = want
+            title = name.clone()
+            let _ = r.with_window(ui.app.MAIN) { mut w =>
+                let _ = w.set_cursor(match want { .Arrow => .Default, .Hand => .Pointer, .Beam => .Text, .Horizontal => .ResizeEW, .Vertical => .ResizeNS })
+                let _ = w.set_title(name)
+            }
+        }
+        if !quiet { let at = a.canvas.ime; let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ui.ImeCursor.at(at, 0u32, 0u32)) } } }
+        if !script.posts.is_empty() {
+            let posts = std.mem.take(mut script.posts)
+            let _ = r.with_window(ui.app.MAIN) { mut w => for (k, m, x, y) in posts { let _ = w.post_event(k, m, x, y) } }
+        }
+        if !script.shot.is_empty() {
+            let to = script.shot.clone()
+            script.shot = ""
+            let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.screenshot(to) } }
+        }
+        if quiet && args.script.is_empty() && script.waited(a, h.busy(a.now)) { let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.screenshot(args.shot) } }; break }
+    }
+    a.open_root.clone()
+}
+
+priv fn window_title(a: App) -> str {
+    let project = if a.root.is_empty() { "Vein" } else { base_name(a.root) }
+    match a.here() { .Some(ix) => "${a.docs[ix].name} — $project", .None => project }
+}
+
+pub fn App.pointer(a: App) -> Pointer {
+    if a.grab is .Some(g) { return match g { .Sidebar | .Chat => .Horizontal, .Panel => .Vertical, .Text | .Words | .Lines | .Field(_) | .Term => .Beam, _ => .Arrow } }
+    match a.canvas.find_hit(a.canvas.mouse_x, a.canvas.mouse_y) { .Some(i) => a.canvas.hits[i].pointer, .None => .Arrow }
+}
+
+/// Measures the fonts, which layout and clicking both depend on.
+priv fn App.measure(mut a: App, mut w: ui.Window) needs { ui.WindowHost } {
+    let pt = a.settings.code_pt
+    let m = w.measure_text("0000000000000000000000000000000000000000", pt, ui.FACE_MONO, "") / 40.0
+    if m > 1.0 { a.cell = m }
+    if a.canvas.tables.is_empty() {
+        for ty in UI_TYPES {
+            let widths: Vec<f32> = []
+            for c in 32..127 { widths.push(w.measure_text(std.text.from_scalar(c.to_u32()), ty.pt, ty.face, "")) }
+            if widths[33] > 0.5 { a.canvas.tables.push(WidthTable { ty, widths }) }
+        }
+    }
+    a.stale = true
+}

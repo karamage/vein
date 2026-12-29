@@ -1,0 +1,17 @@
+# The agent makes a mistake, the compiler refuses it, the agent fixes it, and the change is kept.
+wait 900
+open src/vec2.blood 12 1
+key ⌘L
+type Add a unit method to Vec2
+key ⏎
+wait 4000
+expect The compiler refused 1 definition
+expect 3 tests pass
+expect 1 file changed
+expect Vec2.unit
+key ⌘1
+click 700 300
+key ⌘⏎
+wait 200
+absent 1 file changed
+wait 10

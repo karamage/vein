@@ -1,0 +1,154 @@
+/// Suggestions Vein can make on its own, at once and offline: the next place an edit wants to be
+/// repeated, the arms a `match` is missing, the fields a literal still needs.
+namespace vein
+
+/// Remembers the word the caret is in before it gets edited.
+pub fn App.note_word(mut a: App, ix: u64) {
+    let b = a.docs[ix].buf.clone()
+    if b.sels.len() > 1 { a.word_was = .None; return }
+    let p = b.main().from()
+    if a.word_was is .Some(w) && w.doc == a.docs[ix].id && w.line == p.line {
+        let end = w.from + b.lines[p.line][floor_to(b.lines[p.line], w.from)..].skip_bytes(0, { c => is_word(c.to_u32()) })
+        if p.col >= w.from && p.col <= end { return }
+    }
+    let s = b.word_at(p)
+    let word = b.slice(s.from(), s.to())
+    a.word_was = if !word.is_empty() && is_word(word.scalar_at(0)) && !std.text.is_ascii_digit(word.byte(0)) { .Some(WordWas { doc: a.docs[ix].id, line: s.from().line, from: s.from().col, text: word }) } else { .None }
+}
+
+priv fn floor_to(s: str, at: u64) -> u64 { if at > s.len() { s.len() } else { s.floor_char_boundary(at) } }
+
+/// Fills in the ghost for the caret, if there's anything worth offering.
+pub fn App.predict(mut a: App, ix: u64) {
+    if a.docs[ix].kind is .Compare || a.docs[ix].buf.sels.len() > 1 || a.docs[ix].before is .Some(_) { return }
+    let g = a.next_rename(ix) ?? a.missing_parts(ix)
+    if g is .Some(_) {
+        a.docs[ix].ghost = g
+        a.docs[ix].laid_rev = 0
+        a.stale = true
+        return
+    }
+    a.ask_tab(ix)
+}
+
+/// A renamed word still has its old name elsewhere: offer the nearest one below, then from the top.
+priv fn App.next_rename(a: App, ix: u64) -> Option<Option<Ghost>> {
+    let .Some(w) = a.word_was else { return .None }
+    let b = a.docs[ix].buf
+    if w.doc != a.docs[ix].id || w.line >= b.lines.len() || w.from >= b.lines[w.line].len() || !b.lines[w.line].is_char_boundary(w.from) { return .None }
+    let end = b.lines[w.line].skip_bytes(w.from, { c => is_word(c.to_u32()) })
+    let new = b.lines[w.line][w.from..end].clone()
+    if new == w.text || new.len() < 2 || w.text.len() < 2 || has(KEYWORDS, w.text) { return .None }
+    let n = b.lines.len()
+    for k in 0..n {
+        let i = (w.line + k) % n
+        for h in word_hits(b.lines[i], w.text) {
+            if i == w.line && h <= w.from { continue }
+            if a.docs[ix].hl.is_prose(Pos.at(i, h + 1)) { continue }
+            return .Some(.Some(Ghost { at: b.caret(), lines: [new], jump: .Some(Sel.span(Pos.at(i, h), Pos.at(i, h + w.text.len()))) }))
+        }
+    }
+    .None
+}
+
+/// Inside an empty `match` or a struct literal: everything that has to be there.
+priv fn App.missing_parts(a: App, ix: u64) -> Option<Ghost> {
+    let b = a.docs[ix].buf
+    let p = b.caret()
+    let line = b.lines[p.line].clone()
+    if a.docs[ix].hl.lang != "blood" || !line.trim().is_empty() { return .None }
+    let .Some(open) = b.match_back(p) else { return .None }
+    if open.line + 1 != p.line || b.lines[open.line].byte(open.col) != '{' { return .None }
+    // Something is already in there.
+    let .Some(close) = b.match_forward(p) else { return .None }
+    if !b.slice(p, close).trim().is_empty() { return .None }
+    let head = b.lines[open.line][0..open.col].trim_end()
+    let pad = " ".repeat(if p.col > 0 { 0 } else { indent_of(b.lines[open.line]) + TAB })
+    let next = " ".repeat(indent_of(b.lines[open.line]) + TAB)
+    let out: Vec<str> = []
+    if (try head.rfind("match ")) is .Ok(i) {
+        let subject = head[i + 6..].trim()
+        let ty = a.type_of(ix, open, subject)
+        let bare = bare_type(ty)
+        if bare == "std.Option" { out = [".Some(x) => ()", ".None => ()"] } else if bare == "std.Result" { out = [".Ok(x) => ()", ".Err(e) => ()"] } else {
+            let .Some(k) = a.shapes.find_index({ s => s.is_enum && (s.name == bare || s.name.ends_with(".$bare")) }) else { return .None }
+            for (name, carries) in a.shapes[k].parts { out.push(".$name${binding_of(carries)} => ()") }
+        }
+    } else {
+        let end = head.len()
+        let from = head.rskip_bytes(end, { c => is_word(c.to_u32()) || c == '.' })
+        let name = head[from..end].clone()
+        if name.is_empty() || head[0..from].contains("struct ") || head[0..from].contains("enum ") { return .None }
+        let .Some(k) = a.shapes.find_index({ s => !s.is_enum && (s.name == name || s.name.ends_with(".$name")) }) else { return .None }
+        for (field, ty) in a.shapes[k].parts { out.push("$field: ${blank_of(ty)},") }
+    }
+    if out.is_empty() { return .None }
+    for i in 0..out.len() { out[i] = "${if i == 0 { pad } else { next }}${out[i]}" }
+    .Some(Ghost { at: p, lines: out, jump: .None })
+}
+
+/// Names for what a variant carries: `(str)` binds one thing, `{ a: T, b: U }` binds its fields.
+pub fn binding_of(carries: str) -> str {
+    let t = carries.trim()
+    if t.starts_with("(") {
+        let n = split_top(t.trim_matches("()")).len()
+        let names: [str; 4] = ["x", "y", "z", "w"]
+        let out = "("
+        for i in 0..n { if i > 0 { out.push(", ") }; out.push(if i < 4 { names[i] } else { "_" }) }
+        out.push(")")
+        return out
+    }
+    if t.starts_with("{") {
+        let out = " { "
+        let any = false
+        for p in split_top(t.trim_matches("{} ")) {
+            let c = match try p.find(":") { .Ok(i) => p[0..i].trim(), .Err(_) => continue }
+            if any { out.push(", ") }
+            out.push(c)
+            any = true
+        }
+        out.push(" }")
+        return out
+    }
+    ""
+}
+
+priv fn blank_of(ty: str) -> str {
+    match ty.trim() {
+        "str" => "\"\""
+        "bool" => "false"
+        "f32" | "f64" => "0.0"
+        t => if t.starts_with("Vec<") || t.starts_with("std.Vec<") || t.starts_with("[") { "[]" } else if t.starts_with("Option<") || t.starts_with("std.Option<") { ".None" } else { "0" }
+    }
+}
+
+/// Takes the ghost. For a rename the next one is offered straight away, so Tab, Tab, Tab does them all.
+pub fn App.take_ghost(mut a: App, ix: u64) -> bool {
+    let .Some(g) = a.docs[ix].ghost.clone() else { return false }
+    a.docs[ix].ghost = .None
+    if g.jump is .Some(s) {
+        let new = g.lines[0].clone()
+        let was = a.word_was.clone()
+        let line = s.from().line
+        // An earlier edit on the remembered line moves the remembered word.
+        a.docs[ix].buf.replace(s.from(), s.to(), new)
+        a.edited(ix)
+        a.word_was = was
+        a.show_near(ix, line)
+        a.lay_out(ix)
+        a.timers.ghost = a.after(10)
+        return true
+    }
+    a.docs[ix].buf.replace(g.at, g.at, std.text.join(g.lines, "\n"))
+    a.edited(ix)
+    a.reveal = true
+    true
+}
+
+/// Scrolls only when the line is out of sight.
+pub fn App.show_near(mut a: App, ix: u64, line: u64) {
+    let e = a.frame().editor
+    a.lay_out(ix)
+    let y = a.row_y(ix, row_of(a.docs[ix].rows, Pos.at(line, 0)))
+    if y < a.docs[ix].scroll_y || y + a.line_h() * 2.0 > a.docs[ix].scroll_y + e.h { a.show_line(ix, line) }
+}

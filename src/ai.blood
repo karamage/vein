@@ -1,0 +1,760 @@
+/// The agent, the inline prompt and AI suggestions.
+///
+/// Two backends say the same things in different words: Claude Code, which brings its own tools, and
+/// the Messages API through `curl`, for which Vein runs the tool loop itself (`agent.blood`).
+/// Whatever wrote the code, the compiler has the last word: after an agent edits files Vein runs
+/// `blood check` and the tests, and sends it back with the refusals until they pass.
+namespace vein
+
+/// What a line of either stream amounts to.
+pub enum AiEvent {
+    Text(str)
+    /// A new block of prose starts, so the last one is a paragraph of its own.
+    Break
+    Tool { id: str, name: str, input: std.json.Value }
+    ToolEnd { id: str, ok: bool, output: str }
+    Session(str)
+    /// The API's turn is complete: its content, to be sent back as it came, and why it stopped.
+    Message { content: Vec<std.json.Value>, stop: str }
+    Done
+    Failed(str)
+}
+
+/// A content block still being streamed by the API.
+pub struct Block {
+    pub start: std.json.Value
+    pub text: str = ""
+    pub signature: str = ""
+}
+
+pub struct Stream {
+    pub tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub blocks: Vec<Block> = []
+    pub stop: str = ""
+    /// Text of the current message already arrived in pieces.
+    pub partial: bool = false
+    pub ended: bool = false
+}
+
+pub fn obj(pairs: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in pairs { o.push(k, v) }
+    o.finish()
+}
+
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+pub fn jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let text = "["
+    for i in 0..items.len() {
+        if i > 0 { text.push(",") }
+        text.push(items[i].encode())
+    }
+    text.push("]")
+    parse_json(text)
+}
+
+/// Reads one line from Claude Code's `stream-json` or the API's server-sent events.
+pub fn Stream.read(mut st: Stream, line: str) -> Vec<AiEvent> {
+    let out: Vec<AiEvent> = []
+    let body = if line.starts_with("data:") { line[5..].trim() } else { line.trim() }
+    if !body.starts_with("{") { return out }
+    let v = parse_json(body)
+    match sub_str(v, "type") {
+        "stream_event" => st.on_wire(sub(v, "event"), mut out)
+        "system" => if sub_str(v, "subtype") == "init" { out.push(.Session(sub_str(v, "session_id"))) }
+        "assistant" => {
+            for part in list_of(sub(sub(v, "message"), "content")) {
+                match sub_str(part, "type") {
+                    "text" => if !st.partial { out.push(.Break); out.push(.Text(sub_str(part, "text"))) }
+                    "tool_use" => out.push(.Tool { id: sub_str(part, "id"), name: sub_str(part, "name"), input: sub(part, "input") })
+                    _ => ()
+                }
+            }
+        }
+        "user" => {
+            for part in list_of(sub(sub(v, "message"), "content")) {
+                if sub_str(part, "type") == "tool_result" {
+                    out.push(.ToolEnd { id: sub_str(part, "tool_use_id"), ok: !sub_bool(part, "is_error"), output: plain_of(sub(part, "content")) })
+                }
+            }
+        }
+        "result" => {
+            st.ended = true
+            if sub_bool(v, "is_error") { out.push(.Failed(sub_str(v, "result"))) } else { out.push(.Done) }
+        }
+        "error" => { st.ended = true; out.push(.Failed(sub_str(sub(v, "error"), "message"))) }
+        _ => st.on_wire(v, mut out)
+    }
+    out
+}
+
+/// Tool output is either a string or a list of blocks.
+priv fn plain_of(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    let out = ""
+    for b in list_of(v) { out.push(sub_str(b, "text")) }
+    out
+}
+
+/// One Messages API streaming event.
+priv fn Stream.on_wire(mut st: Stream, e: std.json.Value, mut out: Vec<AiEvent>) {
+    match sub_str(e, "type") {
+        "message_start" => { st.blocks.clear(); st.stop = ""; st.partial = true }
+        "content_block_start" => {
+            let b = sub(e, "content_block")
+            st.partial = true
+            if sub_str(b, "type") == "text" { out.push(.Break) }
+            st.blocks.push(Block { start: b })
+        }
+        "content_block_delta" => {
+            let n = st.blocks.len()
+            if n == 0 { return }
+            let d = sub(e, "delta")
+            match sub_str(d, "type") {
+                "text_delta" => { st.blocks[n - 1].text.push(sub_str(d, "text")); out.push(.Text(sub_str(d, "text"))) }
+                "input_json_delta" => st.blocks[n - 1].text.push(sub_str(d, "partial_json"))
+                "thinking_delta" => st.blocks[n - 1].text.push(sub_str(d, "thinking"))
+                "signature_delta" => st.blocks[n - 1].signature.push(sub_str(d, "signature"))
+                _ => ()
+            }
+        }
+        "message_delta" => {
+            let stop = sub_str(sub(e, "delta"), "stop_reason")
+            if !stop.is_empty() { st.stop = stop }
+        }
+        "message_stop" => {
+            st.ended = true
+            let content: Vec<std.json.Value> = []
+            for b in st.blocks { content.push(b.whole()) }
+            out.push(.Message { content, stop: st.stop.clone() })
+        }
+        _ => ()
+    }
+}
+
+/// The finished block, in the form it has to be sent back in.
+priv fn Block.whole(b: Block) -> std.json.Value {
+    match sub_str(b.start, "type") {
+        "text" => obj([("type", jstr("text")), ("text", jstr("${sub_str(b.start, "text")}${b.text}"))])
+        "thinking" => obj([("type", jstr("thinking")), ("thinking", jstr(b.text)), ("signature", jstr("${sub_str(b.start, "signature")}${b.signature}"))])
+        "tool_use" => obj([("type", jstr("tool_use")), ("id", sub(b.start, "id")), ("name", sub(b.start, "name")), ("input", if b.text.is_empty() { sub(b.start, "input") } else { parse_json(b.text) })])
+        _ => b.start.clone()
+    }
+}
+
+// --- prompts ------------------------------------------------------------------------------------------
+
+pub const PRIMER: str = "Blood is a new, statically typed, self-hosted systems language with ownership and no garbage collector. It is not in your training data and looks deceptively like Rust or Swift. Do not guess: when unsure run `blood guide language`, `blood guide ownership`, `blood guide effects`, `blood guide std`, `blood guide traps`, `blood map --sig 'std.Vec.*'` or `blood show --docs NAME`.
+
+Rules that trip people up:
+- `namespace name` comes first in every file. There are no imports; packages are listed in package.blood.
+- One statement per line, no semicolons. Comments are `//` and `///`; there are no block comments.
+- `let x = 1` is already mutable; `let mut` does not exist. Loop variables and parameters without `mut`/`move` are read-only borrows.
+- Parameters: `x: T` borrows, `mut x: T` changes the caller's value, `move x: T` takes it. The call site repeats `mut` and `move` for free arguments; the method receiver needs neither.
+- Copying a `str`, `Vec` or other heap value takes `.clone()`. `s[a..b]` is a view; keep it with `.clone()`.
+- No `as`: convert with `.to_u64()`, `.to_f32()`. Integers trap on overflow and on a negative unsigned result.
+- No `+` on strings: use `\"$$a $${b.len()}\"` interpolation or `s.push(t)`.
+- Effects are in the signature: `needs { std.sys.Stdio }`, `fails { std.NotFound }`. Call failing functions with `?`, or `try f()` for a `Result`. `main` is `pub fn main() -> u8`.
+- Closures are braces: `{ x => x + 1 }`, `{ move x => .. }`. A closure passed last can follow the call: `v.sort_by { a, b => .. }`.
+- `if`, `match` and blocks are expressions. Patterns use `is`: `if m.get_view(k) is .Some(v) { .. }`; enum values are written `.Variant`.
+- Print with `std.sys.Stdio.write_out(\"..\\n\")?`; there is no println.
+- Tests are `test \"name\" { assert x == y }` next to the code. `test`, `region` and `recur` are keywords.
+- Check with `blood check`, test with `blood test`, never invent other commands. There is no `blood fmt`."
+
+pub fn agent_rules(edits: bool) -> str {
+    let mode = if edits {
+        "You are the agent inside Vein, an editor for Blood. Make the change the user asks for directly in the project's files, keeping to its style, and touch nothing unrelated. Run `blood check` before you finish; Vein will also run it and the tests, and come back to you with anything the compiler refuses."
+    } else {
+        "You answer questions inside Vein, an editor for Blood. You can read the project but not change it. Show code in ```blood fences; the user can insert it with one click."
+    }
+    "$mode Be brief: the user watches the diff, so say what changed and why in a few sentences, not a file-by-file report.\n\n$PRIMER"
+}
+
+const INLINE_RULES: str = "You rewrite code inside an editor. The user marks a region of a Blood file and says what to do. Reply with the replacement for the marked region only: no explanation, no markdown fences, nothing before or after. Keep the indentation of the surrounding code. If the region is empty, reply with the code to insert there."
+
+const TAB_RULES: str = "You are the autocomplete of a Blood editor. The file has <CURSOR> where the caret is. Reply with exactly the text to insert there, at most six lines, no explanation, no fences, never repeating text that already surrounds the caret. If nothing is worth inserting, reply with nothing."
+
+const COMMIT_RULES: str = "Write a git commit message for the diff on stdin: a subject of at most 65 characters in the imperative, and only when the reason isn't obvious from it, a blank line and one or two short sentences. Reply with the message alone."
+
+// --- starting a request ---------------------------------------------------------------------------------
+
+pub fn App.ai_ready(a: App) -> bool {
+    match a.settings.backend { .Claude => !a.tools.claude.is_empty(), .Api => a.tools.has_key }
+}
+
+pub fn App.model_name(a: App) -> str {
+    if !a.settings.model.is_empty() { return a.settings.model.clone() }
+    match a.settings.backend { .Claude => "", .Api => "claude-opus-5-6" }
+}
+
+/// The model as a person would say it.
+pub fn App.model_label(a: App) -> str {
+    let m = a.model_name()
+    if m.is_empty() { return "Claude Code" }
+    let p = m.split("-")
+    if p.len() < 3 || p[0] != "claude" { return m }
+    "${std.text.upper(p[1][0..1])}${p[1][1..]} ${std.text.join(Vec.from_fn<str>(p.len() - 2, { i => p[i + 2].clone() }), ".")}"
+}
+
+/// A single question with no tools: the inline prompt, Tab, and commit messages.
+priv fn App.ask_once(mut a: App, job: Job, rules: str, prompt: str, model: str) {
+    a.streams.retain({ s => s.0 != job })
+    a.streams.push((job, Stream {}))
+    match a.settings.backend {
+        .Claude => {
+            let argv: Vec<str> = [
+                a.tools.claude.clone(), "-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                "--no-session-persistence", "--tools", "", "--system-prompt", "$rules\n\n$PRIMER",
+            ]
+            if !model.is_empty() { argv.push("--model"); argv.push(model.clone()) }
+            a.ask_for(.Start { job, argv, cwd: a.root.clone(), input: prompt.clone(), keep_open: false })
+        }
+        .Api => {
+            let user = obj([("role", jstr("user")), ("content", jstr(prompt))])
+            a.call_api(job, if model.is_empty() { "claude-opus-5-6" } else { model.clone() }, "$rules\n\n$PRIMER", [user], false)
+        }
+    }
+}
+
+/// Posts to the Messages API. curl reads the key from the environment itself, so it is never on a
+/// command line, where any process could see it.
+pub fn App.call_api(mut a: App, job: Job, model: str, system: str, messages: Vec<std.json.Value>, tools: bool) {
+    let body = "{\"model\":${q(model)},\"max_tokens\":${if job is .Tab { 400u64 } else { 64000u64 }},\"stream\":true"
+    // Haiku has no server-side fallback for refusals.
+    let fallback = !model.starts_with("claude-haiku")
+    if fallback { body.push(",\"fallbacks\":\"default\"") }
+    if job is .Tab { body.push(",\"output_config\":{\"effort\":\"low\"}") }
+    body.push(",\"cache_control\":{\"type\":\"ephemeral\"}")
+    body.push(",\"system\":[{\"type\":\"text\",\"text\":${q(system)},\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    if tools { body.push(",\"tools\":${tool_list(a.chat.edits)}") }
+    body.push(",\"messages\":[")
+    for i in 0..messages.len() {
+        if i > 0 { body.push(",") }
+        body.push(messages[i].encode())
+    }
+    body.push("]}")
+    let argv: Vec<str> = [
+        a.tools.curl.clone(), "-sS", "-N", "--max-time", "900", "https://api.anthropic.com/v1/messages",
+        "--variable", "%ANTHROPIC_API_KEY", "--expand-header", "x-api-key: {{ANTHROPIC_API_KEY}}",
+        "-H", "content-type: application/json", "-H", "anthropic-version: 2026-10-21",
+    ]
+    if fallback { argv.push("-H"); argv.push("anthropic-beta: server-side-fallback-2026-07-01") }
+    argv.push("--data-binary")
+    argv.push("@-")
+    a.ask_for(.Start { job, argv, cwd: a.root.clone(), input: body, keep_open: false })
+}
+
+/// Sends what is in the chat box.
+pub fn App.send_chat(mut a: App) {
+    let text = a.chat.input.text().trim()
+    if text.is_empty() || a.chat.busy { return }
+    if a.root.is_empty() { a.say("Open a folder first, so the agent has something to work on"); return }
+    if !a.ai_ready() { a.say("No AI backend yet: see the note in the agent panel"); return }
+    a.save_all()
+    a.chat.input = Buffer.new("")
+    a.chat.turns.push(Turn { mine: true, parts: [.Text(text.clone())] })
+    let prompt = ""
+    for m in a.chat.mentions {
+        let span = match m.lines { .Some((x, y)) => " lines ${x + 1}-${y + 1}", .None => "" }
+        prompt.push("<file path=\"${a.short(m.path)}\"$span>\n${m.text}\n</file>\n\n")
+    }
+    if a.here() is .Some(ix) && a.docs[ix].kind is .File {
+        let p = a.docs[ix].buf.caret()
+        prompt.push("The user has ${a.short(a.docs[ix].path)} open, caret on line ${p.line + 1}.\n\n")
+    }
+    prompt.push(text)
+    a.chat.mentions.clear()
+    a.chat.rounds = 0
+    a.chat.changed.clear()
+    a.chat.before.clear()
+    if a.chat.edits { a.ask_for(.Snapshot { first: true }) }
+    a.run_agent(prompt)
+}
+
+/// One run of the agent with a prompt, whoever wrote it.
+pub fn App.run_agent(mut a: App, prompt: str) {
+    a.chat.busy = true
+    a.chat.started = a.now
+    a.chat.follow = true
+    a.chat.status = "Thinking"
+    a.chat.turns.push(Turn { mine: false, parts: [] })
+    a.stale = true
+    let model = a.model_name()
+    match a.settings.backend {
+        .Claude => {
+            a.streams.retain({ s => s.0 != .Agent })
+            a.streams.push((.Agent, Stream {}))
+            let argv: Vec<str> = [
+                a.tools.claude.clone(), "-p", "--safe-mode", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                "--append-system-prompt", agent_rules(a.chat.edits),
+            ]
+            if a.chat.edits {
+                for s in ["--permission-mode", "acceptEdits", "--tools", "Read,Edit,Write,Glob,Grep,Bash", "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(blood check:*),Bash(blood test:*),Bash(blood lint:*),Bash(blood map:*),Bash(blood show:*),Bash(blood guide:*)"] { argv.push(s.clone()) }
+            } else {
+                for s in ["--tools", "Read,Glob,Grep,Bash", "--allowedTools", "Read,Glob,Grep,Bash(blood map:*),Bash(blood show:*),Bash(blood guide:*)"] { argv.push(s.clone()) }
+            }
+            if !model.is_empty() { argv.push("--model"); argv.push(model) }
+            if !a.chat.session.is_empty() { argv.push("--resume"); argv.push(a.chat.session.clone()) }
+            a.ask_for(.Start { job: .Agent, argv, cwd: a.root.clone(), input: prompt.clone(), keep_open: false })
+        }
+        .Api => {
+            a.chat.wire.push(obj([("role", jstr("user")), ("content", jstr(prompt))]))
+            a.call_agent()
+        }
+    }
+}
+
+/// The next request of the API's tool loop.
+pub fn App.call_agent(mut a: App) {
+    a.streams.retain({ s => s.0 != .Agent })
+    a.streams.push((.Agent, Stream {}))
+    let system = "${agent_rules(a.chat.edits)}\n\nThe project is at ${a.root}. Paths are relative to it.\n\n${a.guide}"
+    let wire = a.chat.wire.clone()
+    a.call_api(.Agent, a.model_name(), system, wire, true)
+}
+
+// --- hearing back -----------------------------------------------------------------------------------------
+
+/// Bytes from a job that streams AI output.
+pub fn App.on_ai(mut a: App, job: Job, bytes: std.bytes.Bytes) {
+    let .Some(k) = a.streams.find_index({ s => s.0 == job }) else { return }
+    a.streams[k].1.tail.push_bytes(bytes.view_of())
+    let lines = take_lines(mut a.streams[k].1.tail)
+    let events: Vec<AiEvent> = []
+    for l in lines { for e in move a.streams[k].1.read(l) { events.push(e) } }
+    for e in move events {
+        match job {
+            .Agent => a.on_agent(e)
+            .Inline => a.on_inline(e)
+            .Tab => a.on_tab(e)
+            _ => a.on_message(e)
+        }
+    }
+    a.stale = true
+}
+
+/// The process behind a stream is gone. Says so if it never got to the end.
+pub fn App.on_ai_exit(mut a: App, job: Job, code: i64, err: str) {
+    let k = match a.streams.find_index({ s => s.0 == job }) { .Some(i) => i, .None => return }
+    // An API error arrives as one JSON object without a newline.
+    if a.streams[k].1.tail.len() > 0 { a.on_ai(job, bytes_of("\n")) }
+    let k = match a.streams.find_index({ s => s.0 == job }) { .Some(i) => i, .None => return }
+    if a.streams[k].1.ended { return }
+    a.streams[k].1.ended = true
+    let why = if !err.trim().is_empty() { err.trim() } else { "The AI process ended early (exit $code)." }
+    match job {
+        .Agent => if a.chat.busy { a.on_agent(.Failed(why)) }
+        .Inline => a.on_inline(.Failed(why))
+        _ => ()
+    }
+    a.stale = true
+}
+
+pub fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+pub fn App.add_part(mut a: App, move p: Part) {
+    let n = a.chat.turns.len()
+    if n > 0 { a.chat.turns[n - 1].parts.push(p) }
+}
+
+pub fn App.on_agent(mut a: App, move e: AiEvent) {
+    let n = a.chat.turns.len()
+    if n == 0 { return }
+    match move e {
+        .Session(id) => a.chat.session = id
+        .Break => a.add_part(.Text(""))
+        .Text(t) => {
+            a.chat.status = "Writing"
+            let parts = a.chat.turns[n - 1].parts.len()
+            if parts > 0 && a.chat.turns[n - 1].parts[parts - 1] is .Text(sofar) {
+                let whole = sofar.clone()
+                whole.push(t)
+                a.chat.turns[n - 1].parts[parts - 1] = .Text(whole)
+            } else { a.add_part(.Text(t)) }
+        }
+        .Tool { id, name, input } => {
+            let (detail, path) = describe_tool(name, input, a.root)
+            a.chat.status = tool_verb(name)
+            a.add_part(.Tool { id, name, detail, path, state: .Running, output: "" })
+        }
+        .ToolEnd { id, ok, output } => a.end_tool(id, ok, output)
+        .Message { content, stop } => if a.settings.backend is .Api { a.on_api_turn(content, stop) }
+        .Done => if a.settings.backend is .Claude { a.finish_agent() }
+        .Failed(why) => {
+            a.add_part(.Error(if why.is_empty() { "The request failed." } else { why }))
+            a.chat.busy = false
+            a.chat.status = ""
+            if a.chat.edits { a.ask_for(.Snapshot { first: false }) }
+        }
+    }
+}
+
+pub fn App.end_tool(mut a: App, id: str, ok: bool, output: str) {
+    let touched = ""
+    for t in 0..a.chat.turns.len() {
+        for p in 0..a.chat.turns[t].parts.len() {
+            if a.chat.turns[t].parts[p] is .Tool { id: was, name, detail, path, .. } && was == id {
+                if name == "Edit" || name == "Write" || name == "edit_file" || name == "write_file" { touched = path.clone() }
+                let shown = if output.len() > 4000 { "${output[0..output.floor_char_boundary(4000)]}…" } else { output.clone() }
+                let next: Part = .Tool { id: was.clone(), name: name.clone(), detail: detail.clone(), path: path.clone(), state: if ok { .Done } else { .Failed }, output: shown }
+                a.chat.turns[t].parts[p] = next
+            }
+        }
+    }
+    a.chat.status = "Thinking"
+    if !touched.is_empty() { a.ask_for(.Snapshot { first: false }) }
+}
+
+/// What the row for a tool call says, and the file it is about.
+pub fn describe_tool(name: str, input: std.json.Value, root: str) -> (str, str) {
+    let path = sub_str(input, "file_path")
+    if path.is_empty() { path = sub_str(input, "path") }
+    let full = if path.is_empty() || path.starts_with("/") { path.clone() } else { "$root/$path" }
+    let short = if full.starts_with("$root/") { full[root.len() + 1..].clone() } else { path }
+    let detail = match name {
+        "Bash" => sub_str(input, "command")
+        "blood" => "blood ${sub_str(input, "args")}"
+        "Grep" | "Glob" => sub_str(input, "pattern")
+        "search" => sub_str(input, "query")
+        _ => short
+    }
+    (detail, full)
+}
+
+pub fn tool_verb(name: str) -> str {
+    match name {
+        "Read" | "read_file" => "Reading"
+        "Edit" | "edit_file" => "Editing"
+        "Write" | "write_file" => "Writing"
+        "Grep" | "Glob" | "search" | "list_files" => "Searching"
+        "Bash" | "blood" => "Running"
+        _ => "Working"
+    }
+}
+
+/// The agent says it is done. Now ask the compiler.
+pub fn App.finish_agent(mut a: App) {
+    if !a.chat.edits { a.chat.busy = false; a.chat.status = ""; return }
+    a.ask_for(.Snapshot { first: false })
+    a.chat.status = "Checking"
+    a.chat.verify_due = true
+}
+
+/// After the last snapshot: verify if anything changed.
+pub fn App.maybe_verify(mut a: App) {
+    if !a.chat.verify_due { return }
+    a.chat.verify_due = false
+    if a.chat.changed.is_empty() || !a.settings.verify || a.tools.blood.is_empty() { a.chat.busy = false; a.chat.status = ""; return }
+    a.ask_for(.Start { job: .Verify, argv: [a.tools.blood.clone(), "--json", "check"], cwd: a.root.clone(), input: "", keep_open: false })
+}
+
+pub fn App.on_verify(mut a: App, out: str, err: str) {
+    if !a.chat.busy { return }
+    let v = parse_json(out)
+    if v.get_view("choices") is .Some(_) { a.on_verify_tests(out); return }
+    let bad = parse_check(out, a.root)
+    a.put_check(bad)
+    if sub_bool(v, "ok") {
+        a.chat.status = "Testing"
+        a.ask_for(.Start { job: .Verify, argv: [a.tools.blood.clone(), "--json", "test"], cwd: a.root.clone(), input: "", keep_open: false })
+        return
+    }
+    let said = ""
+    for d in list_of(sub(v, "diagnostics")) { said.push(d.as_str() ?? ""); said.push("\n\n") }
+    if said.is_empty() { said = if err.is_empty() { out.clone() } else { err.clone() } }
+    let count = if bad.is_empty() { 1 } else { bad.len() }
+    a.send_back("The compiler refused $count ${if count == 1 { "definition" } else { "definitions" }}", "`blood check` refuses the project after your change:\n\n$said\nFix it. Look things up with `blood guide` or `blood show` instead of guessing.")
+}
+
+priv fn App.on_verify_tests(mut a: App, out: str) {
+    let rows = parse_tests(out)
+    a.put_tests(rows)
+    let failed: Vec<TestRow> = []
+    for r in rows { if r.state != "pass" { failed.push(r.clone()) } }
+    if failed.is_empty() {
+        a.add_part(.Verdict { ok: true, text: if rows.is_empty() { "Checks pass" } else { "Checks pass, ${rows.len()} ${if rows.len() == 1 { "test passes" } else { "tests pass" }}" } })
+        a.chat.busy = false
+        a.chat.status = ""
+        return
+    }
+    let said = ""
+    for f in failed { said.push("${f.name} (${f.path}):\n${f.note}\n\n") }
+    a.send_back("${failed.len()} of ${rows.len()} tests fail", "It compiles, but these tests fail after your change:\n\n${said}Fix the code, or the test if the test is what's wrong.")
+}
+
+/// Shows the verdict and gives the agent another go, a few times at most.
+priv fn App.send_back(mut a: App, verdict: str, prompt: str) {
+    a.add_part(.Verdict { ok: false, text: verdict.clone() })
+    if a.chat.rounds >= 3 {
+        a.add_part(.Error("Still failing after three attempts. The changes are in your files for review."))
+        a.chat.busy = false
+        a.chat.status = ""
+        return
+    }
+    a.chat.rounds += 1
+    a.run_agent(prompt)
+}
+
+pub fn App.stop_agent(mut a: App) {
+    if !a.chat.busy { return }
+    a.ask_for(.Stop { job: .Agent })
+    a.ask_for(.Stop { job: .Verify })
+    a.ask_for(.Stop { job: .Tool })
+    a.streams.retain({ s => s.0 != .Agent })
+    a.chat.busy = false
+    a.chat.verify_due = false
+    a.chat.status = ""
+    // The API refuses a tool call that never got its result, so the unfinished turn is dropped.
+    while a.chat.wire.len() > 0 && sub_str(a.chat.wire[a.chat.wire.len() - 1], "role") == "assistant" { let _ = try a.chat.wire.pop() }
+    a.add_part(.Error("Stopped."))
+    if a.chat.edits { a.ask_for(.Snapshot { first: false }) }
+    a.stale = true
+}
+
+// --- changes waiting for a verdict ---------------------------------------------------------------------------
+
+/// Files that differ from the snapshot taken before the agent started.
+pub fn App.on_changed(mut a: App, files: Vec<Saved>) {
+    for f in files {
+        let was = a.chat.before.find_index({ s => s.path == f.path })
+        let same = match was { .Some(i) => a.chat.before[i].text == f.text, .None => false }
+        a.chat.changed.retain({ p => p != f.path })
+        if !same { a.chat.changed.push(f.path.clone()) }
+        if a.doc_at(f.path) is .Some(ix) {
+            if a.docs[ix].buf.text() != f.text {
+                let old = a.docs[ix].buf.lines.clone()
+                if a.docs[ix].before is .None { a.docs[ix].before = .Some(match was { .Some(i) => split_lines(a.chat.before[i].text), .None => old }) }
+                a.docs[ix].buf.set_text(f.text)
+                a.docs[ix].buf.mark_saved()
+                a.edited(ix)
+                // Bring the first change into view if this is what's being looked at.
+                if a.cur == Option<u64>.Some(a.docs[ix].id) && !a.docs[ix].hunks.is_empty() && a.now > a.typed_at + 3000 * MS {
+                    let l = a.docs[ix].hunks[a.docs[ix].hunks.len() - 1].at
+                    a.show_line(ix, l)
+                }
+            }
+        }
+    }
+    a.stale = true
+}
+
+/// The text a changed file had before the agent, for a tab opened afterwards.
+pub fn App.text_before(a: App, path: str) -> Option<Vec<str>> {
+    if !a.chat.changed.contains(path) { return .None }
+    match a.chat.before.find_index({ s => s.path == path }) { .Some(i) => .Some(split_lines(a.chat.before[i].text)), .None => .Some([""]) }
+}
+
+pub fn App.settle_hunk(mut a: App, ix: u64, k: u64, keep: bool) {
+    let .Some(before) = a.docs[ix].before.clone() else { return }
+    if k >= a.docs[ix].hunks.len() { return }
+    if keep {
+        let next = with_hunk(before, a.docs[ix].buf.lines, a.docs[ix].hunks, k)
+        a.docs[ix].before = .Some(next)
+    } else {
+        let next = without_hunk(a.docs[ix].buf.lines, a.docs[ix].hunks[k])
+        a.docs[ix].buf.set_text(std.text.join(next, "\n"))
+    }
+    a.edited(ix)
+    if a.docs[ix].hunks.is_empty() { a.end_review(ix) }
+    if !keep && a.docs[ix].kind is .File && !a.docs[ix].path.is_empty() && a.ask is .None { a.save(ix) }
+}
+
+pub fn App.settle_all(mut a: App, ix: u64, keep: bool) {
+    let .Some(before) = a.docs[ix].before.clone() else { return }
+    if !keep {
+        a.docs[ix].buf.set_text(std.text.join(before, "\n"))
+        a.end_review(ix)
+        a.edited(ix)
+        if !a.docs[ix].path.is_empty() { a.save(ix) }
+        return
+    }
+    a.end_review(ix)
+    a.edited(ix)
+}
+
+priv fn App.end_review(mut a: App, ix: u64) {
+    a.docs[ix].before = .None
+    a.docs[ix].hunks = []
+    let path = a.docs[ix].path.clone()
+    a.chat.changed.retain({ p => p != path })
+    if a.ask is .Some(box) && box.doc == a.docs[ix].id && !box.busy { a.ask = .None; a.focus = .Editor }
+}
+
+/// Puts one file, or all of them, back to before the agent ran.
+pub fn App.restore(mut a: App, only: str) {
+    let paths: Vec<str> = [only.clone()]
+    if only.is_empty() { paths = a.chat.changed.clone() }
+    for p in paths {
+        match a.chat.before.find_index({ s => s.path == p }) {
+            .Some(i) => {
+                let text = a.chat.before[i].text.clone()
+                a.ask_for(.Write { path: p.clone(), text: text.clone() })
+                if a.doc_at(p) is .Some(ix) { a.docs[ix].buf.set_text(text); a.docs[ix].buf.mark_saved(); a.end_review(ix); a.edited(ix) }
+            }
+            .None => {
+                a.ask_for(.Remove { path: p.clone() })
+                if a.doc_at(p) is .Some(ix) { a.end_review(ix); a.drop_doc(ix) }
+            }
+        }
+        a.chat.changed.retain({ x => x != p })
+    }
+    a.timers.tree = a.after(100)
+}
+
+// --- the inline prompt -------------------------------------------------------------------------------------------
+
+pub fn App.open_ask(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if a.docs[ix].kind is .Compare { return }
+    if a.ask is .Some(_) { a.focus = .Ask; return }
+    let b = a.docs[ix].buf.clone()
+    let s = b.main()
+    let from = Pos.at(s.from().line, 0)
+    let last = if s.to().line > from.line && s.to().col == 0 { s.to().line - 1 } else { s.to().line }
+    let to = Pos.at(last, b.lines[last].len())
+    a.suggest = .None
+    a.docs[ix].ghost = .None
+    a.ask = .Some(AskBox { doc: a.docs[ix].id, from, to, original: b.slice(from, to), input: Buffer.new(""), end: to })
+    a.focus = .Ask
+    a.docs[ix].laid_rev = 0
+    a.stale = true
+}
+
+pub fn App.send_ask(mut a: App) {
+    let .Some(box) = a.ask.clone() else { return }
+    let want = box.input.text().trim()
+    if want.is_empty() || box.busy { return }
+    if !a.ai_ready() { box.error = "No AI backend: install Claude Code or set ANTHROPIC_API_KEY."; a.ask = .Some(box); return }
+    let .Some(ix) = a.doc_ix(box.doc) else { return }
+    let b = a.docs[ix].buf.clone()
+    let whole = b.text()
+    let head = if whole.len() < 60000 { b.slice(Pos {}, box.from) } else { b.slice(Pos.at(if box.from.line > 200 { box.from.line - 200 } else { 0 }, 0), box.from) }
+    let tail_to = if whole.len() < 60000 { b.end() } else { b.clamp(Pos.at(box.end.line + 200, 0)) }
+    let tail = b.slice(box.end, tail_to)
+    let region_text = b.slice(box.from, box.end)
+    let prompt = "File ${a.short(a.docs[ix].path)}:\n\n$head<REGION>$region_text</REGION>$tail\n\n"
+    let faults = ""
+    for d in a.docs[ix].diags { if d.from.line >= box.from.line && d.from.line <= box.end.line { faults.push("line ${d.from.line + 1}: ${d.text}\n") } }
+    if !faults.is_empty() { prompt.push("The compiler says about the region:\n$faults\n") }
+    prompt.push("Instruction: $want")
+    if a.docs[ix].before is .None { a.docs[ix].before = .Some(b.lines.clone()) }
+    box.busy = true
+    box.error = ""
+    box.answer = ""
+    box.original = region_text
+    box.applied = false
+    a.ask = .Some(box)
+    a.ask_once(.Inline, INLINE_RULES, prompt, a.model_name())
+    a.stale = true
+}
+
+/// Drops a markdown fence the model added anyway.
+pub fn strip_fence(s: str) -> str {
+    let t = s.trim_matches("\n")
+    if !t.starts_with("```") { return t }
+    let first = (try t.find("\n")).ok() ?? t.len()
+    let body = if first < t.len() { t[first + 1..].clone() } else { "" }
+    match try body.rfind("```") { .Ok(i) => body[0..i].clone().trim_matches("\n").clone(), .Err(_) => body }
+}
+
+priv fn App.on_inline(mut a: App, move e: AiEvent) {
+    let .Some(box) = a.ask.clone() else { return }
+    let .Some(ix) = a.doc_ix(box.doc) else { return }
+    match move e {
+        .Text(t) => {
+            box.answer.push(t)
+            // Only whole lines, so the diff doesn't flicker on half a word.
+            let upto = (try box.answer.rfind("\n")).ok()
+            if upto is .Some(n) && n > 0 { a.write_answer(ix, mut box, strip_fence(box.answer[0..n].clone())) }
+        }
+        .Done | .Message { .. } => {
+            if box.busy {
+                a.write_answer(ix, mut box, strip_fence(box.answer))
+                box.busy = false
+                box.input = Buffer.new("")
+                if a.docs[ix].hunks.is_empty() { box.error = "No change was needed." }
+            }
+        }
+        .Failed(why) => { box.busy = false; box.error = if why.is_empty() { "The request failed." } else { why } }
+        _ => ()
+    }
+    a.ask = .Some(box)
+}
+
+/// Replaces the region with the answer so far, as one undo step however often it runs.
+priv fn App.write_answer(mut a: App, ix: u64, mut box: AskBox, text: str) {
+    if box.applied { let _ = a.docs[ix].buf.undo() }
+    let before = a.docs[ix].buf.sels.clone()
+    let to = end_of(box.from, box.original)
+    box.end = a.docs[ix].buf.splice(box.from, to, text)
+    a.docs[ix].buf.commit(before, .Other)
+    box.applied = true
+    a.edited(ix)
+}
+
+pub fn App.close_ask(mut a: App, keep: bool) {
+    let .Some(box) = a.ask.clone() else { return }
+    if box.busy { a.ask_for(.Stop { job: .Inline }); a.streams.retain({ s => s.0 != .Inline }) }
+    a.ask = .None
+    a.focus = .Editor
+    if a.doc_ix(box.doc) is .Some(ix) {
+        if a.docs[ix].before is .Some(_) && !a.docs[ix].hunks.is_empty() {
+            if keep { a.settle_all(ix, true) } else if box.applied { let _ = a.docs[ix].buf.undo(); a.docs[ix].before = .None }
+        } else { a.docs[ix].before = .None }
+        a.docs[ix].laid_rev = 0
+        a.edited(ix)
+    }
+    a.stale = true
+}
+
+// --- Tab and commit messages ---------------------------------------------------------------------------------------
+
+pub fn App.ask_tab(mut a: App, ix: u64) {
+    if !a.settings.ai_tab || !a.ai_ready() { return }
+    let b = a.docs[ix].buf.clone()
+    let p = b.caret()
+    let from = Pos.at(if p.line > 120 { p.line - 120 } else { 0 }, 0)
+    let to = b.clamp(Pos.at(p.line + 60, 0))
+    a.tab_at = p
+    a.tab_rev = b.rev
+    a.tab_text = ""
+    a.ask_once(.Tab, TAB_RULES, "File ${a.short(a.docs[ix].path)}:\n\n${b.slice(from, p)}<CURSOR>${b.slice(p, to)}", a.settings.tab_model.clone())
+}
+
+priv fn App.on_tab(mut a: App, move e: AiEvent) {
+    match move e {
+        .Text(t) => a.tab_text.push(t)
+        .Done | .Message { .. } => {
+            let .Some(ix) = a.here() else { return }
+            let text = strip_fence(a.tab_text).trim_end()
+            // Anything typed meanwhile makes it an answer to another question.
+            if text.is_empty() || a.docs[ix].buf.rev != a.tab_rev || a.docs[ix].buf.caret() != a.tab_at || a.suggest is .Some(_) { return }
+            a.docs[ix].ghost = .Some(Ghost { at: a.tab_at, lines: split_lines(text), jump: .None })
+            a.docs[ix].laid_rev = 0
+            a.stale = true
+        }
+        _ => ()
+    }
+}
+
+pub fn App.ask_message(mut a: App, diff: str) {
+    if !a.ai_ready() { a.say("No AI backend yet: see the note in the agent panel"); return }
+    a.message = Buffer.new("")
+    let cut = diff.floor_char_boundary(80000)
+    a.ask_once(.Message, COMMIT_RULES, diff[0..cut], a.model_name())
+    a.say("Writing a commit message…")
+}
+
+priv fn App.on_message(mut a: App, move e: AiEvent) {
+    if move e is .Text(t) {
+        let all = a.message.text()
+        all.push(t)
+        a.message = Buffer.new(all)
+        a.message.travel(.Bottom, false)
+    }
+}

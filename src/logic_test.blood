@@ -1,0 +1,174 @@
+namespace vein
+
+priv fn ls(s: str) -> Vec<str> { split_lines(s) }
+
+/// An app with one Blood file open and no host behind it.
+priv fn app_with(text: str) -> App {
+    let a = App.new("/p", "/h", Tools { blood: "/bin/blood", claude: "/bin/claude", has_key: false })
+    a.w = 1200.0
+    a.h = 800.0
+    let ix = a.add_doc("/p/src/a.blood", text, 1)
+    a.activate(ix)
+    a.focus = .Editor
+    a.known.push(Known { name: "app.greet", kind: "fn", path: "/p/src/a.blood", sig: "pub fn app.greet(name: str, loud: bool) -> str" })
+    a
+}
+
+test "hunks can be kept or undone one at a time" {
+    let old = ls("a\nb\nc\nd\ne")
+    let new = ls("a\nB\nc\nd\ne\nf")
+    let hunks = hunks_between(old, new)
+    assert hunks.len() == 2
+    assert std.text.join(without_hunk(new, hunks[0]), "\n") == "a\nb\nc\nd\ne\nf"
+    assert std.text.join(with_hunk(old, new, hunks, 1), "\n") == "a\nb\nc\nd\ne\nf"
+}
+
+test "a removed block is a hunk of no lines" {
+    let hunks = hunks_between(ls("a\nb\nc"), ls("a\nc"))
+    assert hunks.len() == 1
+    assert hunks[0].len == 0
+    assert hunks[0].old.len() == 1
+}
+
+test "an added block starts at its own first line" {
+    let old = ls("test a {\n    x\n}\n\ntest c {\n    z\n}")
+    let new = ls("test a {\n    x\n}\n\ntest b {\n    y\n}\n\ntest c {\n    z\n}")
+    let hunks = hunks_between(old, new)
+    assert hunks.len() == 1
+    assert hunks[0].at == 4
+    assert hunks[0].len == 4
+    assert std.text.join(without_hunk(new, hunks[0]), "\n") == std.text.join(old, "\n")
+}
+
+test "long lines wrap without losing text" {
+    let line = "let total = first + second + third + fourth"
+    let rows = wrap_rows([line.clone()], 16)
+    assert rows.len() > 2
+    let back = ""
+    for r in rows { back.push(line[r.from..r.to]) }
+    assert back == line
+}
+
+test "git status is read with branch, renames and spaces" {
+    let (branch, files) = parse_status("## main...origin/main\0 M src/a b.blood\0R  new.blood\0old.blood\0?? x\0")
+    assert branch == "main"
+    assert files.len() == 3
+    assert files[0].path == "src/a b.blood"
+    assert files[1].path == "new.blood"
+    assert files[2].path == "x"
+}
+
+test "grep hits keep colons in the text" {
+    let hits = parse_grep("./src/a.blood\012:let x: u64 = 1\n", "x:", true, "/p")
+    assert hits.len() == 1
+    assert hits[0].path == "/p/src/a.blood"
+    assert hits[0].line == 11
+    assert hits[0].col == 4
+}
+
+test "a refusal becomes a place, a code and words" {
+    let d = parse_refusal("[check] rejected unknown_field: no `q` field at src/a.blood:7:26 (expr 3)\n  --> src/a.blood:7:26\n   |\n  hint: did you mean `p`", "/p")
+    assert d is .Some(_)
+    if d is .Some(x) {
+        assert x.path == "/p/src/a.blood"
+        assert x.from == Pos.at(6, 25)
+        assert x.code == "unknown_field"
+        assert x.text.contains("did you mean")
+    }
+}
+
+test "signatures come apart" {
+    let sig = "pub fn std.Map.insert<K, V>(mut self, key: K, f: |K, V| -> (u64, str)) -> Option<V> needs { std.sys.Fs }"
+    assert params_of(sig).len() == 3
+    assert result_of(sig) == "Option<V>"
+    assert short_sig("pub fn orbit.Vec2.plus(a: Vec2) -> Vec2") == "Vec2.plus(a: Vec2) -> Vec2"
+    assert short_sig("pub fn orbit.area(s: Shape) -> f64") == "area(s: Shape) -> f64"
+    assert split_top("a, (b, c), Vec<d, e>").len() == 3
+}
+
+test "types of locals, fields and elements are worked out" {
+    let text = "namespace app\n\npub struct Body { pub name: str, pub mass: f64 }\n\nfn f(all: Vec<Body>) {\n    let first = all[0]\n    let n = first.mass\n    \n}"
+    let a = app_with(text)
+    a.shapes = scan_shapes(ls(text))
+    assert a.type_of(0, Pos.at(7, 4), "all") == "Vec<Body>"
+    assert a.type_of(0, Pos.at(7, 4), "all[0].name") == "str"
+    assert a.type_of(0, Pos.at(7, 4), "first") == "Body"
+}
+
+test "inside a call its signature shows, on its declaration it doesn't" {
+    let a = app_with("namespace app\nfn g() { greet(\"x\", }\nfn greet(")
+    a.docs[0].buf.select(Sel.point(Pos.at(1, 19)))
+    assert a.signature(0) == Option<(str, u64)>.Some(("pub fn app.greet(name: str, loud: bool) -> str", 1))
+    a.docs[0].buf.select(Sel.point(Pos.at(2, 9)))
+    assert a.signature(0) is .None
+}
+
+test "tidying fixes depth and leaves strings alone" {
+    let tidy = std.text.join(reindent(ls("fn f() {\nlet a = \"{\"\n  if a.is_empty() {\nreturn\n      }\n}")), "\n")
+    assert tidy == "fn f() {\n    let a = \"{\"\n    if a.is_empty() {\n        return\n    }\n}"
+}
+
+test "renaming replaces whole words only" {
+    let (text, n) = replace_word("at + attr + x.at + _at", "at", "place")
+    assert n == 2
+    assert text == "place + attr + x.place + _at"
+}
+
+test "the space bar types, and a shortcut doesn't swallow the next letter" {
+    let a = app_with("")
+    a.type_text("a")
+    a.key(.Space, ui.Mods {})
+    a.key(.Char { ch: 'f' }, ui.Mods { cmd: true })
+    a.type_text("q")
+    assert a.docs[0].buf.text() == "a "
+    assert a.find.what.text() == "q"
+}
+
+test "a rename in one place is offered in the next" {
+    let a = app_with("let count = 1\nlet b = count + count\n")
+    a.lay_out(0)
+    a.docs[0].buf.select(Sel.point(Pos.at(0, 9)))
+    a.type_text("s")
+    a.predict(0)
+    assert a.docs[0].ghost is .Some(_)
+    assert a.take_ghost(0)
+    assert a.docs[0].buf.text().starts_with("let counts = 1\nlet b = counts + count")
+}
+
+test "clicks land on what is painted there" {
+    let a = app_with("one\ntwo\nthree")
+    a.paint()
+    let f = a.frame()
+    a.pointer_down(f.editor.x + a.gutter_w(0) + a.cell * 2.0 + 1.0, f.editor.y + a.line_h() * 1.5, ui.Mods {}, 1, false)
+    a.pointer_up()
+    assert a.docs[0].buf.caret() == Pos.at(1, 2)
+}
+
+test "every shortcut names one command" {
+    let seen: Vec<str> = []
+    for c in all_cmds() {
+        if c.keys.is_empty() { continue }
+        assert !seen.contains(c.keys)
+        // Option alone is how input methods type symbols, so letters can't use it.
+        assert !(c.keys.starts_with("⌥") && !c.keys.contains("⌘") && !c.keys.contains("↑") && !c.keys.contains("↓"))
+        seen.push(c.keys.clone())
+    }
+}
+
+test "streamed text isn't repeated by the full message that follows" {
+    let st = Stream {}
+    let n: u64 = 0
+    for l in [
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}}",
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}}",
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}",
+    ] { for e in st.read(l) { if e is .Text(_) { n += 1 } } }
+    assert n == 1
+}
+
+test "a refused request says so instead of looking finished" {
+    let st = Stream {}
+    let ok = false
+    for e in st.read("{\"type\":\"result\",\"is_error\":true,\"result\":\"Credit balance is too low\"}") { if e is .Failed(why) { ok = why.contains("Credit") } }
+    assert ok
+}

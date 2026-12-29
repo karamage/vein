@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Stands in for the `claude` CLI in Vein's tests: same arguments, same stream-json, no network.
+Edits the sample project the way an agent would, wrongly the first time."""
+import json, sys, time, os
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+def out(o): print(json.dumps(o, ensure_ascii=False), flush=True)
+def ev(e): out({"type": "stream_event", "event": e})
+def say(text, pace=0.012):
+    ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    for i in range(0, len(text), 9):
+        ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text[i:i+9]}}); time.sleep(pace)
+    ev({"type": "content_block_stop", "index": 0})
+    out({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+n = 0
+def tool(name, inp, result, ok=True, do=None):
+    global n; n += 1
+    tid = f"toolu_{os.getpid()}_{n}"
+    ev({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": tid, "name": name, "input": {}}})
+    ev({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": json.dumps(inp)}})
+    ev({"type": "content_block_stop", "index": 1})
+    out({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
+    time.sleep(0.1)
+    if do: do()
+    out({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": result, "is_error": not ok}]}})
+def edit(path, old, new):
+    def go():
+        s = open(path).read(); assert old in s, old; open(path, "w").write(s.replace(old, new, 1))
+    tool("Edit", {"file_path": os.path.abspath(path), "old_string": old, "new_string": new}, "The file has been updated.", do=go)
+def end(text="", err=False): out({"type": "result", "subtype": "success" if not err else "error_during_execution", "is_error": err, "result": text, "session_id": "stub-session"})
+out({"type": "system", "subtype": "init", "session_id": "stub-session", "tools": [], "model": "stub"})
+if "--system-prompt" in args:                       # inline prompt, Tab, commit message
+    if "<REGION>" in prompt:
+        region = prompt.split("<REGION>")[1].split("</REGION>")[0]
+        say(region.replace("3.14159", "std.f64.PI").replace("side * side", "std.f64.abs(side) * std.f64.abs(side)") + "\n")
+    elif "diff --git" in prompt or "commit" in prompt.lower(): say("Weigh the pull of every body by its mass")
+    else: say("// from the stub")
+    end()
+elif "FAILHARD" in prompt: end("Credit balance is too low", True)
+elif "refuses the project" in prompt:               # second round
+    say("The method is called `length`, not `len`. Fixing that.\n")
+    edit("src/vec2.blood", "a.len()", "a.length()")
+    say("Fixed. `Vec2.unit` now divides by `length`, and returns the zero vector for a zero input.")
+    end()
+else:
+    say("I'll look at how `Vec2` is built, then add the method next to the others.\n")
+    tool("Read", {"file_path": os.path.abspath("src/vec2.blood")}, open("src/vec2.blood").read())
+    tool("Grep", {"pattern": "Vec2\\."}, "src/vec2.blood\nsrc/main.blood")
+    edit("src/vec2.blood", 'test "plus adds both sides" {', '''/// The same direction with length one. Zero stays zero.
+pub fn Vec2.unit(a: Vec2) -> Vec2 {
+    let n = a.len()
+    if n == 0.0 { a } else { a.times(1.0 / n) }
+}
+
+test "unit has length one" {
+    assert Vec2 { x: 3.0, y: 4.0 }.unit().length() == 1.0
+}
+
+test "plus adds both sides" {''')
+    say("""## What changed
+
+- Added `Vec2.unit` in `src/vec2.blood`
+- Added a **test** for it
+
+```blood
+let n = a.length()
+if n == 0.0 { a } else { a.times(1.0 / n) }
+```
+""")
+    end()

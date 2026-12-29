@@ -1,0 +1,95 @@
+/// Vein's own agent loop, for the Messages API: the tools it offers and what running one does.
+namespace vein
+
+pub fn tool_list(edits: bool) -> str {
+    let tools = "[${tool("read_file", "Read a text file of the project. Lines come back numbered.", "\"path\":{\"type\":\"string\",\"description\":\"Relative to the project\"}", "\"path\"")},${tool("list_files", "List every file in the project.", "", "")},${tool("search", "Find a literal string in the project's files.", "\"query\":{\"type\":\"string\"}", "\"query\"")},${tool("blood", "Run the Blood command line and get its output. Allowed verbs: check, test, lint, map, show, guide.", "\"args\":{\"type\":\"string\",\"description\":\"For example: show --docs std.Vec.push\"}", "\"args\"")}"
+    if edits {
+        tools.push(",${tool("edit_file", "Replace one exact occurrence of old_text in a file with new_text. old_text must appear exactly once, so include enough around it.", "\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}", "\"path\",\"old_text\",\"new_text\"")}")
+        tools.push(",${tool("write_file", "Create a file, or replace all of it.", "\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}", "\"path\",\"text\"")}")
+    }
+    tools.push("]")
+    tools
+}
+
+priv fn tool(name: str, what: str, props: str, need: str) -> str {
+    "{\"name\":${q(name)},\"description\":${q(what)},\"eager_input_streaming\":true,\"input_schema\":{\"type\":\"object\",\"properties\":{$props},\"required\":[$need]}}"
+}
+
+/// A finished reply from the API: keep it, and run whatever it asked for.
+pub fn App.on_api_turn(mut a: App, content: Vec<std.json.Value>, stop: str) {
+    if stop == "refusal" {
+        a.on_agent(.Failed("Claude declined this request."))
+        return
+    }
+    a.chat.wire.push(obj([("role", jstr("assistant")), ("content", jlist(content))]))
+    if stop != "tool_use" {
+        if stop == "max_tokens" { a.add_part(.Error("The answer was cut off at its length limit.")) }
+        a.finish_agent()
+        return
+    }
+    a.chat.calls = []
+    a.chat.results = []
+    for b in content {
+        if sub_str(b, "type") != "tool_use" { continue }
+        let call = ToolCall { id: sub_str(b, "id"), name: sub_str(b, "name"), input: sub(b, "input") }
+        let (detail, path) = describe_tool(call.name, call.input, a.root)
+        a.add_part(.Tool { id: call.id.clone(), name: call.name.clone(), detail, path, state: .Running, output: "" })
+        a.chat.calls.push(call)
+    }
+    a.next_tool()
+}
+
+/// Runs tool calls one after another; when none are left, sends all the results back together.
+pub fn App.next_tool(mut a: App) {
+    if a.chat.calls.is_empty() {
+        let results = a.chat.results.clone()
+        a.chat.results = []
+        a.chat.wire.push(obj([("role", jstr("user")), ("content", jlist(results))]))
+        a.call_agent()
+        return
+    }
+    let c = a.chat.calls[0].clone()
+    a.chat.status = tool_verb(c.name)
+    if c.name == "blood" {
+        let args = sub_str(c.input, "args").split_whitespace()
+        let verb = if args.is_empty() { "" } else { args[0].clone() }
+        if !has(["check", "test", "lint", "map", "show", "guide"], verb) { a.tool_done(false, "Only check, test, lint, map, show and guide are allowed."); return }
+        let argv: Vec<str> = [a.tools.blood.clone()]
+        for x in args { argv.push(x.trim_matches("'\"")) }
+        a.ask_for(.Start { job: .Tool, argv, cwd: a.root.clone(), input: "", keep_open: false })
+        return
+    }
+    if c.name == "list_files" {
+        let out = ""
+        for e in a.tree { if !e.is_dir { out.push("${e.path}\n") } }
+        a.tool_done(true, out)
+        return
+    }
+    if (c.name == "edit_file" || c.name == "write_file") && !a.chat.edits { a.tool_done(false, "This conversation is read-only."); return }
+    a.ask_for(.Tool { name: c.name.clone(), input: c.input.clone() })
+}
+
+/// The first waiting call finished.
+pub fn App.tool_done(mut a: App, ok: bool, output: str) {
+    if !a.chat.busy || a.chat.calls.is_empty() { return }
+    let c = a.chat.calls[0].clone()
+    a.chat.calls.drop_front(1)
+    let cut = output.floor_char_boundary(60000)
+    a.chat.results.push(parse_json("{\"type\":\"tool_result\",\"tool_use_id\":${q(c.id)},\"is_error\":${!ok},\"content\":${q(if output.is_empty() { "(no output)" } else { output[0..cut].clone() })}}"))
+    a.end_tool(c.id, ok, output)
+    a.next_tool()
+}
+
+/// Where a tool may look: inside the project, whatever the path tries.
+pub fn inside_root(root: str, path: str) -> Option<str> {
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { "$root/$path" })
+    if full.starts_with("$root/") { .Some(full) } else { .None }
+}
+
+/// The edit itself, apart from the file: exactly one match or a reason why not.
+pub fn edit_once(text: str, old: str, new: str) -> Result<str, str> {
+    if old.is_empty() { return .Err("old_text is empty") }
+    let at = match try text.find(old) { .Ok(i) => i, .Err(_) => return .Err("old_text was not found; read the file again and copy it exactly") }
+    if (try text.find_from(old, at + 1)) is .Ok(_) { return .Err("old_text appears more than once; include more of what surrounds it") }
+    .Ok("${text[0..at]}$new${text[at + old.len()..]}")
+}

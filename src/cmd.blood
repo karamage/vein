@@ -1,0 +1,150 @@
+/// Everything Vein can be told to do, with its name in the palette and its keys.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum Cmd {
+    Palette, QuickOpen, GotoLine, GotoSymbol, ProjectSymbol
+    NewFile, OpenFolder, Save, SaveAll, CloseTab, ReopenTab, NextTab, PrevTab
+    Undo, Redo, Cut, Copy, Paste, SelectAll, SelectLine, Find, FindReplace, FindNext, FindPrev, ReplaceAll
+    ToggleComment, LineUp, LineDown, DuplicateLine, DeleteLine, JoinLines
+    CaretUp, CaretDown, NextMatch, AllMatches, Format, Rename, FoldHere, UnfoldAll, FoldAll, Complete
+    Definition, References, Hover, Back, Forward, NextProblem, PrevProblem, Bracket
+    Files, Search, Git, Outline, Sidebar, Chat, Panel, Problems, Output, Terminal, NewTerminal, Tests
+    ZoomIn, ZoomOut, ZoomReset, Theme, Wrap
+    Run, Build, Check, Test, TestHere, Lint, Stop
+    Ask, NewChat, AddToChat, FixProblem, Explain, WriteTests, AcceptAll, RejectAll, StopAi, Restore, Backend, Model
+    Commit, StageAll, GitRefresh, OpenChanges, CommitMessage
+    Settings
+}
+
+pub struct CmdInfo {
+    pub cmd: Cmd
+    pub title: str
+    /// Keys as macOS writes them: `⌃⇧⌥⌘` in that order, then the key.
+    pub keys: str
+}
+
+priv fn ci(cmd: Cmd, title: str, keys: str) -> CmdInfo { CmdInfo { cmd, title: title.clone(), keys: keys.clone() } }
+
+pub fn all_cmds() -> Vec<CmdInfo> {
+    [
+        ci(.Palette, "Show All Commands", "⇧⌘P"),
+        ci(.QuickOpen, "Go to File", "⌘P"),
+        ci(.GotoLine, "Go to Line", "⌃G"),
+        ci(.GotoSymbol, "Go to Symbol in File", "⇧⌘O"),
+        ci(.ProjectSymbol, "Go to Symbol in Project", "⌘T"),
+        ci(.NewFile, "New File", "⌘N"),
+        ci(.OpenFolder, "Open Folder…", "⌘O"),
+        ci(.Save, "Save", "⌘S"),
+        ci(.SaveAll, "Save All", "⌥⌘S"),
+        ci(.CloseTab, "Close Tab", "⌘W"),
+        ci(.ReopenTab, "Reopen Closed Tab", "⇧⌘T"),
+        ci(.NextTab, "Next Tab", "⇧⌘]"),
+        ci(.PrevTab, "Previous Tab", "⇧⌘["),
+        ci(.Undo, "Undo", "⌘Z"),
+        ci(.Redo, "Redo", "⇧⌘Z"),
+        ci(.Cut, "Cut", "⌘X"),
+        ci(.Copy, "Copy", "⌘C"),
+        ci(.Paste, "Paste", "⌘V"),
+        ci(.SelectAll, "Select All", "⌘A"),
+        ci(.SelectLine, "Select Line", "⌃L"),
+        ci(.Find, "Find", "⌘F"),
+        ci(.FindReplace, "Find and Replace", "⌥⌘F"),
+        ci(.FindNext, "Find Next", "⌘G"),
+        ci(.FindPrev, "Find Previous", "⇧⌘G"),
+        ci(.ReplaceAll, "Replace All in File", ""),
+        ci(.ToggleComment, "Toggle Line Comment", "⌘/"),
+        ci(.LineUp, "Move Line Up", "⌥↑"),
+        ci(.LineDown, "Move Line Down", "⌥↓"),
+        ci(.DuplicateLine, "Duplicate Line", "⇧⌥↓"),
+        ci(.DeleteLine, "Delete Line", "⇧⌘K"),
+        ci(.JoinLines, "Join Lines", "⌃J"),
+        ci(.CaretUp, "Add Caret Above", "⌥⌘↑"),
+        ci(.CaretDown, "Add Caret Below", "⌥⌘↓"),
+        ci(.NextMatch, "Add Next Occurrence", "⌘D"),
+        ci(.AllMatches, "Select All Occurrences", "⇧⌘L"),
+        ci(.Format, "Tidy Indentation", "⇧⌘I"),
+        ci(.Rename, "Rename Symbol", "F2"),
+        ci(.FoldHere, "Toggle Fold", "⌥⌘["),
+        ci(.FoldAll, "Fold All", ""),
+        ci(.UnfoldAll, "Unfold All", "⌥⌘]"),
+        ci(.Complete, "Suggest", "⌃Space"),
+        ci(.Definition, "Go to Definition", "F12"),
+        ci(.References, "Find Callers", "⇧F12"),
+        ci(.Hover, "Show Type and Docs", "⌃K"),
+        ci(.Back, "Go Back", "⌃-"),
+        ci(.Forward, "Go Forward", "⌃⇧-"),
+        ci(.NextProblem, "Next Problem", "F8"),
+        ci(.PrevProblem, "Previous Problem", "⇧F8"),
+        ci(.Bracket, "Go to Matching Bracket", "⇧⌘\\"),
+        ci(.Files, "Show Files", "⇧⌘E"),
+        ci(.Search, "Search in Project", "⇧⌘F"),
+        ci(.Git, "Show Changes", "⌃⇧G"),
+        ci(.Outline, "Show Outline", ""),
+        ci(.Sidebar, "Toggle Sidebar", "⌘B"),
+        ci(.Chat, "Toggle Agent", "⌘L"),
+        ci(.Panel, "Toggle Panel", "⌘J"),
+        ci(.Problems, "Show Problems", "⇧⌘M"),
+        ci(.Output, "Show Output", "⇧⌘U"),
+        ci(.Terminal, "Toggle Terminal", "⌃`"),
+        ci(.NewTerminal, "Restart Terminal", ""),
+        ci(.Tests, "Show Tests", ""),
+        ci(.ZoomIn, "Larger Text", "⌘="),
+        ci(.ZoomOut, "Smaller Text", "⌘-"),
+        ci(.ZoomReset, "Reset Text Size", "⌘0"),
+        ci(.Theme, "Switch Between Dark and Light", ""),
+        ci(.Wrap, "Toggle Word Wrap", "⌥⌘Z"),
+        ci(.Run, "Run Program", "⌘R"),
+        ci(.Build, "Build Release", "⇧⌘B"),
+        ci(.Check, "Check Project", "⇧⌘C"),
+        ci(.Test, "Run All Tests", "⌘U"),
+        ci(.TestHere, "Run Test at Caret", "⌥⌘U"),
+        ci(.Lint, "Lint Project", ""),
+        ci(.Stop, "Stop Running Task", "⌘."),
+        ci(.Ask, "Edit with AI", "⌘K"),
+        ci(.NewChat, "New Agent Chat", "⇧⌘N"),
+        ci(.AddToChat, "Add Selection to Chat", "⇧⌘A"),
+        ci(.FixProblem, "Fix Problem with AI", "⇧⌘."),
+        ci(.Explain, "Explain Selection", ""),
+        ci(.WriteTests, "Write Tests for Selection", ""),
+        ci(.AcceptAll, "Accept All AI Changes", "⌘⏎"),
+        ci(.RejectAll, "Reject All AI Changes", "⌘⌫"),
+        ci(.StopAi, "Stop the Agent", ""),
+        ci(.Restore, "Restore Files from Before the Last Agent Run", ""),
+        ci(.Backend, "Switch AI Backend (Claude Code or API)", ""),
+        ci(.Model, "Switch AI Model", ""),
+        ci(.Commit, "Commit", ""),
+        ci(.StageAll, "Stage All Changes", ""),
+        ci(.GitRefresh, "Refresh Changes", ""),
+        ci(.OpenChanges, "Compare File with Last Commit", ""),
+        ci(.CommitMessage, "Write Commit Message with AI", ""),
+        ci(.Settings, "Open Settings File", "⌘,"),
+    ]
+}
+
+/// The key press written the way `CmdInfo.keys` writes it.
+pub fn chord(key: ui.KeyIn, mods: ui.Mods) -> str {
+    let name = match key {
+        .Char { ch } => std.text.from_scalar(if ch >= 'a' && ch <= 'z' { ch - 32 } else { base_key(ch) })
+        .Up => "↑", .Down => "↓", .Left => "←", .Right => "→"
+        .Enter => "⏎", .Backspace => "⌫", .Space => "Space", .Tab => "⇥", .Escape => "⎋", .Delete => "⌦"
+        .F { n } => "F$n"
+        _ => ""
+    }
+    if name.is_empty() { return name }
+    let out = ""
+    if mods.ctrl { out.push("⌃") }
+    if mods.shift { out.push("⇧") }
+    if mods.opt { out.push("⌥") }
+    if mods.cmd { out.push("⌘") }
+    out.push(name)
+    out
+}
+
+/// Undoes shift on the US punctuation keys, since hosts may report either character.
+priv fn base_key(ch: u32) -> u32 {
+    match ch {
+        '{' => '[', '}' => ']', '|' => '\\', '<' => ',', '>' => '.', '?' => '/', '+' => '=', '_' => '-', '~' => '`', ')' => '0'
+        _ => ch
+    }
+}

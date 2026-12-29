@@ -1,0 +1,45 @@
+/// Simulates a few bodies pulling on each other.
+namespace orbit
+
+pub struct Body {
+    pub name: str
+    pub mass: f64
+    pub at: Vec2
+    pub speed: Vec2
+}
+
+pub enum Shape { Circle { radius: f64 }, Square(f64), Empty }
+
+/// The surface a shape covers.
+pub fn area(s: Shape) -> f64 {
+    match s {
+        .Circle { radius } => 3.14159 * radius * radius
+        .Square(side) => side * side
+        .Empty => 0.0
+    }
+}
+
+/// Moves every body one step forward.
+pub fn advance(mut bodies: Vec<Body>, dt: f64) {
+    for i in 0..bodies.len() {
+        let pull = Vec2 { x: 0.0, y: 0.0 }
+        for j in 0..bodies.len() {
+            if i == j { continue }
+            let d = bodies[j].at.minus(bodies[i].at)
+            pull = pull.plus(d.times(bodies[j].mass / (d.length() + 0.01)))
+        }
+        bodies[i].speed = bodies[i].speed.plus(pull.times(dt))
+        bodies[i].at = bodies[i].at.plus(bodies[i].speed.times(dt))
+    }
+}
+
+pub fn main() -> u8 {
+    let bodies: Vec<Body> = [
+        Body { name: "Sun", mass: 10.0, at: Vec2 { x: 0.0, y: 0.0 }, speed: Vec2 { x: 0.0, y: 0.0 } },
+        Body { name: "Earth", mass: 1.0, at: Vec2 { x: 5.0, y: 0.0 }, speed: Vec2 { x: 0.0, y: 1.2 } },
+    ]
+    for _ in 0..10 { advance(mut bodies, 0.1) }
+    // 日本語のコメントも崩れない
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("${bodies[1].name} is at ${bodies[1].at.x}") }
+    0
+}

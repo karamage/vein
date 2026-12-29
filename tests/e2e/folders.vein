@@ -1,0 +1,37 @@
+# Opening another project: found by typing, refused once over unsaved work, and remembered.
+wait 900
+open src/vec2.blood 1 1
+type x
+key ⌘O
+expect Choose in Finder
+type @OUT/folders/orb
+wait 300
+expect Blood project
+key ⏎
+expect is already open
+key ⌘O
+type @OUT/fold
+wait 300
+key ⇥
+wait 300
+expect home
+key ↓
+key ⏎
+expect has unsaved changes
+key ⌘Z
+key ⌘S
+wait 300
+key ⌘O
+type @OUT/folders/home
+wait 300
+key ⏎
+wait 1200
+absent vec2.blood
+key ⌘O
+expect Recent
+key ↓
+key ⏎
+wait 1200
+expect vec2.blood
+absent has unsaved changes
+wait 10

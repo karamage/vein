@@ -1,0 +1,598 @@
+/// The whole state of the editor, as plain values. Nothing in here owns a process or a file:
+/// `App` asks for those through `Req` and hears back through `Ev`.
+namespace vein
+
+// --- the outside world ---------------------------------------------------------------------------
+
+/// Which conversation with a child process something belongs to.
+@derive(Copy, Eq)
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose }
+
+/// Why a file was read.
+@derive(Copy, Eq)
+pub enum ReadFor { Open, Reload, Settings, Session, Tool }
+
+pub enum Req {
+    Read { path: str, why: ReadFor }
+    Write { path: str, text: str }
+    /// Lists the project's files.
+    Tree
+    /// Reads the project's Blood files that changed since the last time.
+    Sources
+    /// Reads every source file, so a run of the agent can be undone; later, only what changed since.
+    Snapshot { first: bool }
+    /// A file tool of Vein's own agent.
+    Tool { name: str, input: std.json.Value }
+    Start { job: Job, argv: Vec<str>, cwd: str, input: str, keep_open: bool }
+    Send { job: Job, text: str }
+    Stop { job: Job }
+    TermStart { rows: u64, cols: u64 }
+    TermSend { bytes: str }
+    TermSize { rows: u64, cols: u64 }
+    TermStop
+    ClipSet { text: str }
+    ClipGet
+    Remove { path: str }
+    Move { from: str, to: str }
+    MakeDir { path: str }
+    /// Folders that could finish a path being typed.
+    Folders { typed: str }
+    /// Hands a path or URL to macOS.
+    Reveal { path: str }
+    Quit
+}
+
+pub enum Ev {
+    File { path: str, text: str, stamp: u64, why: ReadFor }
+    NoFile { path: str, error: str, why: ReadFor }
+    Wrote { path: str, stamp: u64, error: str }
+    Tree { entries: Vec<Entry> }
+    Sources { files: Vec<Saved> }
+    Snapshot { files: Vec<Saved>, first: bool }
+    ToolDone { ok: bool, output: str }
+    /// Bytes from a job that is still running.
+    Out { job: Job, bytes: std.bytes.Bytes }
+    /// What the running task prints to its error output, as it comes.
+    Errs { bytes: std.bytes.Bytes }
+    /// A job finished. Jobs that don't stream hand over everything they wrote here.
+    Done { job: Job, code: i64, out: str, err: str }
+    Term { bytes: std.bytes.Bytes }
+    TermGone
+    Clip { text: str }
+    /// Each with whether it holds a Blood project.
+    Folders { typed: str, found: Vec<(str, bool)> }
+    /// A file changed under an open tab.
+    Touched { path: str, stamp: u64 }
+}
+
+pub struct Entry {
+    /// Path below the project root, `/`-separated.
+    pub path: str
+    pub is_dir: bool
+}
+
+pub struct Saved {
+    pub path: str
+    pub text: str
+}
+
+// --- documents -----------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Severity { Error, Warning, Note }
+
+pub struct Diag {
+    pub path: str
+    pub from: Pos
+    pub to: Pos
+    pub severity: Severity
+    pub code: str
+    pub text: str
+}
+
+pub struct Symbol {
+    pub name: str
+    pub detail: str
+    pub kind: str
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub depth: u64
+}
+
+@derive(Copy, Eq)
+pub struct Fold {
+    pub from: u64
+    pub to: u64
+}
+
+/// Text offered at the caret and not yet part of the file.
+pub struct Ghost {
+    pub at: Pos
+    pub lines: Vec<str>
+    /// Set when accepting it also replaces `Sel` somewhere else in the file.
+    pub jump: Option<Sel>
+}
+
+@derive(Copy, Eq)
+pub enum DocKind { File, Scratch, Compare }
+
+pub struct Doc {
+    pub id: u64
+    pub kind: DocKind
+    pub path: str
+    pub name: str
+    pub buf: Buffer
+    pub hl: Highlight
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    pub stamp: u64 = 0
+    /// The file as last committed, and how the text differs from it.
+    pub head: Option<Vec<str>> = .None
+    pub marks: Vec<Hunk> = []
+    /// The text before the AI touched it. While this is set the changes wait for a verdict.
+    pub before: Option<Vec<str>> = .None
+    pub hunks: Vec<Hunk> = []
+    pub diags: Vec<Diag> = []
+    pub symbols: Vec<Symbol> = []
+    pub foldable: Vec<Fold> = []
+    pub folded: Vec<u64> = []
+    pub rows: Vec<Row> = []
+    pub ghost: Option<Ghost> = .None
+    /// Text revision last laid out and last told to the language server.
+    pub laid_rev: u64 = 0
+    pub lsp_rev: Option<u64> = .None
+    /// Changed on disk while it had unsaved edits here.
+    pub conflict: bool = false
+    /// Set until the first click or key: a single click in the tree reuses the tab.
+    pub preview: bool = false
+}
+
+pub fn Doc.new(id: u64, path: str, name: str, text: str) -> Doc {
+    Doc { id, kind: .File, path: path.clone(), name: name.clone(), buf: Buffer.new(text), hl: Highlight.new(lang_of(path)) }
+}
+
+// --- panes, focus, fields --------------------------------------------------------------------------
+
+/// Who gets the keys.
+@derive(Copy, Eq)
+pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree }
+
+@derive(Copy, Eq)
+pub enum Side { Files, Search, Git, Outline }
+
+@derive(Copy, Eq)
+pub enum Tab { Problems, Output, Tests, Terminal }
+
+/// Scrolling areas that are not the editor.
+@derive(Copy, Eq)
+pub enum Region { Editor, Side, Panel, Chat, Palette, Suggest, Hover, ChatInput, Tabs }
+
+pub const REGIONS: u64 = 9
+
+pub fn Region.index(r: Region) -> u64 {
+    match r { .Editor => 0, .Side => 1, .Panel => 2, .Chat => 3, .Palette => 4, .Suggest => 5, .Hover => 6, .ChatInput => 7, .Tabs => 8 }
+}
+
+@derive(Copy, Eq)
+pub enum Grab { Text, Lines, Words, Column, Sidebar, Chat, Panel, Scrollbar(Region), Term, Field(Focus) }
+
+/// What a click means.
+pub enum Act {
+    Nothing
+    Do(Cmd)
+    Focus(Focus)
+    Editor
+    Gutter
+    Fold(u64)
+    Open { path: str, pin: bool }
+    At { path: str, line: u64, col: u64 }
+    Dir(str)
+    Tab(u64)
+    CloseTab(u64)
+    Side(Side)
+    Panel(Tab)
+    Grab(Grab)
+    Pick(u64)
+    Suggest(u64)
+    Keep(u64)
+    Drop(u64)
+    KeepFile(str)
+    DropFile(str)
+    RunTest(str)
+    Stage(str)
+    Unstage(str)
+    Discard(str)
+    Compare(str)
+    ChatMode
+    /// Opens the list of files to send along.
+    Attach
+    DropContext(u64)
+    Say(str)
+    CopyText(str)
+    Insert(str)
+    Toggle(u64)
+    Case
+    Word
+    Regex
+    Dismiss
+    Link(str)
+}
+
+// --- palette and suggestions -----------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum PaletteKind { Files, Commands, Symbols, ProjectSymbols, Line, Mention, Folder, NewFile }
+
+pub enum PickAct { Run(Cmd), Go { path: str, line: u64, col: u64 }, Mention(str), Folder(str), Finder }
+
+pub struct Pick {
+    pub title: str
+    pub detail: str
+    pub note: str
+    pub icon: str
+    pub spans: Vec<u64>
+    pub act: PickAct
+}
+
+pub struct Palette {
+    pub kind: PaletteKind
+    pub input: Buffer
+    pub picks: Vec<Pick> = []
+    pub at: u64 = 0
+}
+
+/// One entry of the compiler's symbol map: `std.Vec.push`, `fn`, and its signature.
+pub struct Known {
+    pub name: str
+    pub kind: str
+    pub sig: str
+    pub path: str
+}
+
+pub struct Suggestion {
+    pub label: str
+    pub detail: str
+    pub kind: str
+    /// What gets typed; `$0` marks where the caret lands.
+    pub insert: str
+    pub score: i64
+}
+
+pub struct Suggest {
+    pub from: Pos
+    pub items: Vec<Suggestion>
+    pub at: u64 = 0
+}
+
+pub struct HoverCard {
+    pub at: Pos
+    pub text: str
+    pub diags: Vec<Diag> = []
+}
+
+// --- project ------------------------------------------------------------------------------------------
+
+pub struct FileState {
+    pub path: str
+    /// Porcelain letters: what is staged, then what is not.
+    pub staged: u8
+    pub work: u8
+}
+
+pub struct Found {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub text: str
+}
+
+pub struct TestRow {
+    pub name: str
+    pub path: str
+    pub line: u64
+    /// `""` not run yet, else `pass`, `fail`, `run`.
+    pub state: str
+    pub note: str
+}
+
+@derive(Copy, Eq)
+pub enum TaskKind { Run, Build, Check, Test, Lint }
+
+pub struct Task {
+    pub kind: TaskKind
+    pub title: str
+    pub started: u64
+    pub took: u64 = 0
+    pub code: Option<i64> = .None
+    pub lines: Vec<str> = []
+    pub tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub err_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// --- the agent -------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Backend { Claude, Api }
+
+@derive(Copy, Eq)
+pub enum ToolState { Running, Done, Failed }
+
+pub enum Part {
+    Text(str)
+    Tool { id: str, name: str, detail: str, path: str, state: ToolState, output: str }
+    /// The compiler's verdict on what the agent just did.
+    Verdict { ok: bool, text: str }
+    Error(str)
+}
+
+pub struct Turn {
+    pub mine: bool
+    pub parts: Vec<Part>
+}
+
+pub struct Mention {
+    pub path: str
+    /// Zero-based lines; whole file when `.None`.
+    pub lines: Option<(u64, u64)>
+    pub text: str
+}
+
+pub struct Chat {
+    pub turns: Vec<Turn> = []
+    pub input: Buffer = Buffer.new("")
+    pub mentions: Vec<Mention> = []
+    /// Whether it may edit files, or only read and answer.
+    pub edits: bool = true
+    pub busy: bool = false
+    pub started: u64 = 0
+    pub session: str = ""
+    pub follow: bool = true
+    /// How often the compiler has sent the agent back since the last message.
+    pub rounds: u64 = 0
+    pub before: Vec<Saved> = []
+    pub changed: Vec<str> = []
+    pub open: Vec<u64> = []
+    pub status: str = ""
+    /// Messages in the API's own form, when talking to it directly.
+    pub wire: Vec<std.json.Value> = []
+    pub calls: Vec<ToolCall> = []
+    pub results: Vec<std.json.Value> = []
+    /// Verify once the snapshot that was asked for arrives.
+    pub verify_due: bool = false
+}
+
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub input: std.json.Value
+}
+
+/// The prompt over a selection.
+pub struct AskBox {
+    pub doc: u64
+    pub from: Pos
+    pub to: Pos
+    pub original: str
+    pub input: Buffer
+    pub busy: bool = false
+    pub error: str = ""
+    pub answer: str = ""
+    /// End of what has been written into the file so far.
+    pub end: Pos
+    pub applied: bool = false
+}
+
+pub struct Settings {
+    pub dark: bool = true
+    pub code_pt: f32 = 13.0
+    pub backend: Backend = .Claude
+    pub model: str = ""
+    pub tab_model: str = "claude-haiku-5-5"
+    pub ai_tab: bool = false
+    pub verify: bool = true
+    pub wrap: bool = false
+}
+
+pub struct Find {
+    pub open: bool = false
+    pub replacing: bool = false
+    pub what: Buffer = Buffer.new("")
+    pub with: Buffer = Buffer.new("")
+    pub hits: Vec<Sel> = []
+    pub at: u64 = 0
+    pub exact: bool = false
+}
+
+pub struct ProjectSearch {
+    pub what: Buffer = Buffer.new("")
+    pub with: Buffer = Buffer.new("")
+    pub found: Vec<Found> = []
+    pub busy: bool = false
+    pub exact: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    pub asked: str = ""
+}
+
+pub struct Place {
+    pub path: str
+    pub at: Pos
+}
+
+pub struct App {
+    pub root: str
+    pub home: str
+    pub tools: Tools = Tools {}
+    pub settings: Settings = Settings {}
+    pub theme: Theme = Theme.dark()
+    pub canvas: Canvas = Canvas {}
+    /// Width of one character of code.
+    pub cell: f32 = 7.8
+    pub w: f32 = 1440.0
+    pub h: f32 = 900.0
+    pub now: u64 = 0
+    pub focused: bool = true
+    pub focus: Focus = .Editor
+
+    pub docs: Vec<Doc> = []
+    pub cur: Option<u64> = .None
+    pub next_id: u64 = 1
+    pub closed: Vec<str> = []
+    pub back: Vec<Place> = []
+    pub forward: Vec<Place> = []
+    /// Where to put the caret once a file being opened arrives.
+    pub pending: Vec<Place> = []
+
+    pub side_open: bool = true
+    pub side: Side = .Files
+    pub side_w: f32 = 250.0
+    pub chat_open: bool = true
+    pub chat_w: f32 = 390.0
+    pub panel_open: bool = false
+    pub panel: Tab = .Problems
+    pub panel_h: f32 = 240.0
+    pub scroll: Vec<f32> = Vec.filled<f32>(REGIONS, 0.0)
+    pub grab: Option<Grab> = .None
+    pub grab_from: Pos = Pos {}
+    pub grab_x: f32 = 0.0
+    pub grab_y: f32 = 0.0
+    pub caret_on: bool = true
+    pub typed_at: u64 = 0
+    pub moved_at: u64 = 0
+    pub preedit: str = ""
+    pub reveal: bool = false
+    pub keys: Map<str, Cmd> = Map.new()
+    /// Files waiting for their last committed text, one `git show` at a time.
+    pub heads: Vec<str> = []
+    pub word_was: Option<WordWas> = .None
+
+    pub tree: Vec<Entry> = []
+    pub open_dirs: Vec<str> = []
+    pub tree_at: str = ""
+    pub palette: Option<Palette> = .None
+    pub suggest: Option<Suggest> = .None
+    pub hover: Option<HoverCard> = .None
+    pub find: Find = Find {}
+    pub search: ProjectSearch = ProjectSearch {}
+    pub rename: Option<Buffer> = .None
+    pub rename_from: str = ""
+    /// Whether the file being opened gets a tab of its own.
+    pub want_pin: bool = true
+    /// The unsaved document that was asked to close once already.
+    pub close_twice: u64 = 0
+    pub discard_twice: str = ""
+    /// Wheel travel not yet worth a whole terminal line.
+    pub scroll_acc: f32 = 0.0
+    /// Another project was chosen; the shell starts over with it.
+    pub open_root: str = ""
+    /// Projects opened before, latest first.
+    pub recent: Vec<str> = []
+    /// The next committed text that arrives for this path opens a comparison.
+    pub compare_next: str = ""
+    pub committing: bool = false
+    /// Whether the last check of the whole project passed.
+    pub project_ok: Option<bool> = .None
+    /// Font size changed, so text has to be measured again.
+    pub metrics_due: bool = true
+
+    pub lsp: Lsp = Lsp {}
+    pub known: Vec<Known> = []
+    pub known_std: Vec<Known> = []
+    pub shapes: Vec<Shape> = []
+    /// Every Blood file of the project, for renames, shapes and tests.
+    pub sources: Vec<Saved> = []
+    pub diags: Vec<Diag> = []
+    pub task: Option<Task> = .None
+    pub tests: Vec<TestRow> = []
+    pub compiler: str = ""
+
+    pub branch: str = ""
+    pub changes: Vec<FileState> = []
+    pub is_repo: bool = false
+    pub message: Buffer = Buffer.new("")
+
+    pub term: Option<vt.Terminal> = .None
+    pub term_on: bool = false
+    pub term_rows: u64 = 0
+    pub term_cols: u64 = 0
+    pub term_sel: Option<(Pos, Pos)> = .None
+
+    pub chat: Chat = Chat {}
+    pub ask: Option<AskBox> = .None
+    pub guide: str = ""
+    pub streams: Vec<(Job, Stream)> = []
+    pub tab_at: Pos = Pos {}
+    pub tab_rev: u64 = 0
+    pub tab_text: str = ""
+
+    pub toast: str = ""
+    pub toast_until: u64 = 0
+    pub reqs: Vec<Req> = []
+    pub stale: bool = true
+    pub quitting: bool = false
+    pub timers: Timers = Timers {}
+}
+
+/// Paths of the programs Vein drives; empty when not installed.
+pub struct Tools {
+    pub blood: str = ""
+    pub claude: str = ""
+    pub curl: str = "/usr/bin/curl"
+    pub has_key: bool = false
+}
+
+/// Debounced work, as the time it is due. Zero is not scheduled.
+@derive(Copy)
+pub struct Timers {
+    pub lsp: u64 = 0
+    pub symbols: u64 = 0
+    pub hover: u64 = 0
+    pub search: u64 = 0
+    pub complete: u64 = 0
+    pub ghost: u64 = 0
+    pub tree: u64 = 0
+    pub session: u64 = 0
+}
+
+/// The word the caret is in, as it was before anyone changed it.
+pub struct WordWas {
+    pub doc: u64
+    pub line: u64
+    pub from: u64
+    pub text: str
+}
+
+pub const MS: u64 = 1_000_000
+
+pub fn App.after(a: App, ms: u64) -> u64 { a.now + ms * MS }
+
+pub fn App.ask_for(mut a: App, move r: Req) { a.reqs.push(r) }
+
+pub fn App.say(mut a: App, text: str) {
+    a.toast = text.clone()
+    a.toast_until = a.after(3500)
+    a.stale = true
+}
+
+pub fn App.doc_ix(a: App, id: u64) -> Option<u64> { a.docs.find_index({ d => d.id == id }) }
+
+/// Index of the document in front.
+pub fn App.here(a: App) -> Option<u64> {
+    match a.cur { .Some(id) => a.doc_ix(id), .None => .None }
+}
+
+pub fn App.doc_at(a: App, path: str) -> Option<u64> { a.docs.find_index({ d => d.path == path && d.kind is .File }) }
+
+/// `path` relative to the project, when it is inside it.
+pub fn App.short(a: App, path: str) -> str {
+    if path.len() > a.root.len() + 1 && path.starts_with(a.root) && path.byte(a.root.len()) == '/' { return path[a.root.len() + 1..].clone() }
+    if !a.home.is_empty() && path.starts_with(a.home) { return "~${path[a.home.len()..]}" }
+    path.clone()
+}
+
+pub fn App.full(a: App, short: str) -> str { if short.starts_with("/") { short.clone() } else { "${a.root}/$short" } }
+
+pub fn base_name(path: str) -> str { std.path.file_name_view_in(.Posix, path).map({ move v => v.to_owned() }) ?? path.clone() }
+
+pub fn parent_of(path: str) -> str { std.path.parent_view_in(.Posix, path).map({ move v => v.to_owned() }) ?? "" }

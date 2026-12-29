@@ -1,0 +1,173 @@
+/// What the editor shows, row by row. Most rows are lines of the file; the rest are things drawn
+/// between them: text a change removed, the bar that accepts or rejects it, ghost text, a lens.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum RowKind {
+    Text
+    /// Line `k` that hunk `h` removed.
+    Removed { h: u64, k: u64 }
+    /// Accept and reject for hunk `h`.
+    Bar { h: u64 }
+    /// Line `k` of the suggestion, after its first.
+    Ghost { k: u64 }
+    Lens
+    /// Room for the inline prompt.
+    Ask
+}
+
+/// `from..to` is the part of `line` the row holds; soft wrapping makes several rows of one line.
+@derive(Copy, Eq)
+pub struct Row {
+    pub line: u64
+    pub kind: RowKind = .Text
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+/// `old` became the `len` lines at `at`.
+pub struct Hunk {
+    pub at: u64
+    pub len: u64
+    pub old: Vec<str>
+}
+
+/// The line-level difference between two texts, as hunks placed in the new one.
+pub fn hunks_between(old: Vec<str>, new: Vec<str>) -> Vec<Hunk> {
+    let hunks = raw_hunks(old, new)
+    for i in 0..hunks.len() {
+        if !hunks[i].old.is_empty() || hunks[i].len == 0 { continue }
+        let floor = if i > 0 { hunks[i - 1].at + hunks[i - 1].len + 1 } else { 0 }
+        let roof = if i + 1 < hunks.len() { hunks[i + 1].at } else { new.len() }
+        hunks[i].at = slide(new, hunks[i].at, hunks[i].len, floor, roof)
+    }
+    hunks
+}
+
+/// Lines added between lookalikes can be said to start in several places, all equally true. Picks the
+/// one that reads as a whole: from the first line of a definition to the blank line after it.
+priv fn slide(new: Vec<str>, at: u64, len: u64, floor: u64, roof: u64) -> u64 {
+    let from = at
+    while from > floor && new[from - 1] == new[from + len - 1] { from -= 1 }
+    let best = at
+    let most = whole(new, at, len)
+    let k = from
+    while true {
+        let score = whole(new, k, len)
+        if score > most { most = score; best = k }
+        if k + len >= roof || new[k] != new[k + len] { break }
+        k += 1
+    }
+    best
+}
+
+priv fn whole(new: Vec<str>, at: u64, len: u64) -> u64 {
+    let first = new[at]
+    let last = new[at + len - 1]
+    let starts = !first.trim().is_empty() && !first.trim().starts_with("}")
+    let ends = last.trim().is_empty() || (last.trim() == "}" && starts)
+    (if starts { 2 } else { 0 }) + (if ends { 1 } else { 0 })
+}
+
+priv fn raw_hunks(old: Vec<str>, new: Vec<str>) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let head: u64 = 0
+    while head < old.len() && head < new.len() && old[head] == new[head] { head += 1 }
+    if head == old.len() && head == new.len() { return out }
+    let tail: u64 = 0
+    while tail < old.len() - head && tail < new.len() - head && old[old.len() - 1 - tail] == new[new.len() - 1 - tail] { tail += 1 }
+    let a = joined(old, head, old.len() - tail)
+    let b = joined(new, head, new.len() - tail)
+    let open = false
+    for e in diff.diff_lines(a, b) {
+        if e.op is .Equal { open = false; continue }
+        if !open {
+            out.push(Hunk { at: head + e.b_start, len: 0, old: [] })
+            open = true
+        }
+        let n = out.len() - 1
+        for i in 0..e.a_len { out[n].old.push(old[head + e.a_start + i].clone()) }
+        out[n].len += e.b_len
+    }
+    out
+}
+
+priv fn joined(lines: Vec<str>, from: u64, to: u64) -> str {
+    let s = std.text.Builder.new()
+    for i in from..to { s.push_line(lines[i]) }
+    s.finish()
+}
+
+/// `new` with one hunk put back the way it was.
+pub fn without_hunk(new: Vec<str>, h: Hunk) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.at { out.push(new[i].clone()) }
+    for l in h.old { out.push(l.clone()) }
+    for i in h.at + h.len..new.len() { out.push(new[i].clone()) }
+    out
+}
+
+/// `old` with one hunk of `hunks` applied, so that the hunk is no longer a difference.
+pub fn with_hunk(old: Vec<str>, new: Vec<str>, hunks: Vec<Hunk>, which: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at_new: u64 = 0
+    for k in 0..hunks.len() {
+        let h = hunks[k]
+        for i in at_new..h.at { out.push(new[i].clone()) }
+        if k == which { for i in h.at..h.at + h.len { out.push(new[i].clone()) } } else { for l in h.old { out.push(l.clone()) } }
+        at_new = h.at + h.len
+    }
+    for i in at_new..new.len() { out.push(new[i].clone()) }
+    out
+}
+
+/// Breaks lines into rows no wider than `cols` cells, at spaces where there are any.
+pub fn wrap_rows(lines: Vec<str>, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let room = if cols < 4 { 4 } else { cols }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let from: u64 = 0
+        let at: u64 = 0
+        let used: u64 = 0
+        let space: u64 = 0
+        while at < line.len() {
+            let d = std.text.decode_char(line, at)
+            let w = cells(d.c, used)
+            if used + w > room && at > from {
+                let cut = if space > from { space } else { at }
+                out.push(Row { line: i, from, to: cut })
+                from = cut
+                at = cut
+                used = 0
+                space = 0
+                continue
+            }
+            used += w
+            at += d.len
+            if d.c == ' ' { space = at }
+        }
+        out.push(Row { line: i, from, to: line.len() })
+    }
+    out
+}
+
+/// The row that shows a position.
+pub fn row_of(rows: Vec<Row>, p: Pos) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].line < p.line { lo = mid + 1 } else { hi = mid }
+    }
+    let best = if lo < rows.len() { lo } else if rows.is_empty() { 0 } else { rows.len() - 1 }
+    let i = lo
+    while i < rows.len() && rows[i].line == p.line {
+        if rows[i].kind is .Text {
+            best = i
+            if p.col < rows[i].to || (p.col == rows[i].to && (i + 1 >= rows.len() || rows[i + 1].line != p.line || !(rows[i + 1].kind is .Text))) { return i }
+        }
+        i += 1
+    }
+    best
+}

@@ -1,0 +1,628 @@
+/// The bottom panel, the agent, and everything that floats.
+namespace vein
+
+pub fn App.paint_panel(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.panel))
+    let bad: u64 = 0
+    for r in a.tests { if r.state == "fail" { bad += 1 } }
+    let tabs: [(Tab, str, u64); 4] = [(.Problems, "Problems", a.diags.len()), (.Output, "Output", 0), (.Tests, "Tests", bad), (.Terminal, "Terminal", 0)]
+    let x = at.x + 8.0
+    for (tab, name, n) in tabs {
+        let on = a.panel == tab
+        let w = c.width(name, T_UI_M) + 20.0 + (if n > 0 { c.width("$n", T_SMALL_B) + 16.0 } else { 0.0 })
+        let r = rect(x, at.y + 5.0, w, 26.0)
+        let hot = c.hit(r, .Panel(tab))
+        if on { c.fill(r, t.active, 6.0) } else if hot { c.fill(r, t.hover, 6.0) }
+        let nw = c.label(rect(x + 10.0, r.y, w, r.h), name, T_UI_M, if on || hot { t.text } else { t.dim })
+        if n > 0 {
+            let b = rect(x + nw + 17.0, r.y + 6.0, c.width("$n", T_SMALL_B) + 9.0, 14.0)
+            c.fill(b, t.wash(t.bad, 0.26), 7.0)
+            c.label_center(b, "$n", Type { face: 2, pt: 9.5 }, t.bad)
+        }
+        x += w + 3.0
+    }
+    let r = at.x + at.w - 32.0
+    c.tool(t, rect(r, at.y + 6.0, 24.0, 24.0), "xmark", .Do(.Panel), false)
+    match a.panel {
+        .Problems => c.tool(t, rect(r - 28.0, at.y + 6.0, 24.0, 24.0), "arrow.clockwise", .Do(.Check), false)
+        .Tests => c.tool(t, rect(r - 28.0, at.y + 6.0, 24.0, 24.0), "play", .Do(.Test), false)
+        .Terminal => c.tool(t, rect(r - 28.0, at.y + 6.0, 24.0, 24.0), "arrow.clockwise", .Do(.NewTerminal), false)
+        .Output => ()
+    }
+    let body = rect(at.x, at.y + 36.0, at.w, at.h - 36.0)
+    c.layer(body, .None)
+    match a.panel {
+        .Problems => a.paint_problems(mut c, body)
+        .Output => a.paint_output(mut c, body)
+        .Tests => a.paint_tests(mut c, body)
+        .Terminal => a.paint_terminal(mut c, body)
+    }
+}
+
+priv fn App.empty_note(a: App, mut c: Canvas, at: ui.Rect, text: str) { let _ = c.label(rect(at.x + 18.0, at.y + 4.0, at.w - 36.0, 24.0), text, T_UI, a.theme.dim) }
+
+priv fn App.paint_problems(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    if a.diags.is_empty() { a.empty_note(mut c, at, if a.project_ok == Option<bool>.Some(true) { "No problems. The project checks clean" } else { "No problems found" }); return }
+    let h: f32 = 25.0
+    let content = a.diags.len().to_f32() * h + 8.0
+    let off = a.offset(.Panel, content, at.h)
+    for i in 0..a.diags.len() {
+        let y = at.y + i.to_f32() * h - off
+        if y < at.y - h || y > at.y + at.h { continue }
+        let d = a.diags[i]
+        let r = rect(at.x + 8.0, y, at.w - 20.0, h)
+        let hot = c.hit(r, .At { path: d.path.clone(), line: d.from.line, col: d.from.col })
+        if hot { c.fill(r, t.hover, 5.0) }
+        let (icon, ink) = match d.severity { .Error => ("xmark.circle.fill", t.bad), .Warning => ("exclamationmark.triangle.fill", t.warn), .Note => ("info.circle.fill", t.info) }
+        c.icon(rect(at.x + 14.0, y, 16.0, h), icon, 11.0, ink)
+        let place = "${a.short(d.path)}:${d.from.line + 1}"
+        let pw = c.width(place, T_SMALL)
+        let mw = c.label(rect(at.x + 38.0, y, at.w - pw - 80.0, h), first_line(d.text), T_UI, t.text)
+        if at.w - pw - 90.0 - mw > 60.0 { let _ = c.label(rect(at.x + 48.0 + mw, y, 180.0, h), d.code, T_SMALL, t.faint) }
+        let _ = c.label_right(rect(at.x, y, at.w - 26.0, h), place, T_SMALL, t.dim)
+    }
+    c.scrollbar(t, at, .Panel, content, off)
+}
+
+/// `path:line:col` in a line of compiler output.
+pub fn place_in(line: str) -> Option<(str, u64, u64, u64, u64)> {
+    let .Ok(dot) = try line.find(".blood:") else { return .None }
+    let from = line.rskip_bytes(dot, { c => c != ' ' && c != '(' && c != '"' && c != '`' })
+    let i = dot + 7
+    let e = line.skip_bytes(i, { c => c >= '0' && c <= '9' })
+    let n = (try std.text.parse_u64(line[i..e])).ok() ?? 0
+    if n == 0 { return .None }
+    let col: u64 = 1
+    let end = e
+    if e < line.len() && line.byte(e) == ':' {
+        let f = line.skip_bytes(e + 1, { c => c >= '0' && c <= '9' })
+        if f > e + 1 { col = (try std.text.parse_u64(line[e + 1..f])).ok() ?? 1; end = f }
+    }
+    .Some((line[from..dot + 6].clone(), n - 1, if col > 0 { col - 1 } else { 0 }, from, end))
+}
+
+priv fn App.paint_output(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    let .Some(k) = a.task else { a.empty_note(mut c, at, "Nothing has run yet. ⌘R runs the program"); return }
+    let ty = Type { face: ui.FACE_MONO, pt: 12.0 }
+    let lh: f32 = 18.0
+    let end = match k.code { .None => "", .Some(0) => "Finished in ${seconds(k.took)}", .Some(130) => "Stopped", .Some(n) => "Exited with code $n after ${seconds(k.took)}" }
+    let content = (k.lines.len() + 2).to_f32() * lh + 12.0
+    let off = a.offset(.Panel, content, at.h)
+    let y = at.y + 4.0 - off
+    let _ = c.label(rect(at.x + 18.0, y, at.w - 36.0, lh), "$$ ${k.title}", ty, t.faint)
+    let first = (off / lh).to_u64()
+    let last = first + (at.h / lh).to_u64() + 2
+    for i in first..if last < k.lines.len() { last } else { k.lines.len() } {
+        let l = k.lines[i]
+        let yy = y + (i + 1).to_f32() * lh
+        if place_in(l) is .Some((path, line, col, from, to)) {
+            let full = a.full(path)
+            let r = rect(at.x + 18.0 + c.width(l[0..from], ty), yy, c.width(l[from..to], ty), lh)
+            let hot = c.hit(r, .At { path: full, line, col })
+            c.fill(rect(r.x, r.y + lh - 2.0, r.w, 1.0), t.wash(t.info, if hot { 0.9 } else { 0.5 }))
+            c.text(at.x + 18.0, yy + 2.0, l[0..from].clone(), ty, t.dim)
+            c.text(r.x, yy + 2.0, l[from..to].clone(), ty, t.info)
+            c.text(r.x + r.w, yy + 2.0, l[to..].clone(), ty, t.dim)
+            continue
+        }
+        let ink = if l.starts_with("[") && l.contains("rejected") || l.starts_with("trap") || l.contains("error:") { t.bad } else { t.text }
+        c.text(at.x + 18.0, yy + 2.0, l, ty, ink)
+    }
+    let _ = c.label(rect(at.x + 18.0, y + (k.lines.len() + 1).to_f32() * lh, at.w - 36.0, lh), end, ty, match k.code { .Some(0) => t.good, .Some(130) => t.dim, _ => t.bad })
+    c.scrollbar(t, at, .Panel, content, off)
+}
+
+priv fn App.paint_tests(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    if a.tests.is_empty() { a.empty_note(mut c, at, "This project has no tests yet"); return }
+    let h: f32 = 25.0
+    let rows: Vec<(u64, u64)> = []
+    // Kind 0 a file, 1 a test, 2 and up a line of why it failed.
+    let last = ""
+    for i in 0..a.tests.len() {
+        if a.tests[i].path != last { rows.push((0, i)); last = a.tests[i].path.clone() }
+        rows.push((1, i))
+        if a.tests[i].state == "fail" { let n = split_lines(a.tests[i].note).len(); for k in 0..if n < 8 { n } else { 8 } { rows.push((2 + k, i)) } }
+    }
+    let content = rows.len().to_f32() * h + 8.0
+    let off = a.offset(.Panel, content, at.h)
+    for k in 0..rows.len() {
+        let y = at.y + k.to_f32() * h - off
+        if y < at.y - h || y > at.y + at.h { continue }
+        let (kind, i) = rows[k]
+        let r = a.tests[i]
+        if kind == 0 { c.mark(t, rect(at.x + 12.0, y, 16.0, h), "drop.fill"); let _ = c.label(rect(at.x + 33.0, y, at.w, h), a.short(r.path), T_UI_M, t.dim); continue }
+        if kind > 1 { let _ = c.label(rect(at.x + 58.0, y, at.w - 80.0, h), split_lines(r.note)[kind - 2], Type { face: ui.FACE_MONO, pt: 11.0 }, t.bad); continue }
+        let box = rect(at.x + 28.0, y, at.w - 40.0, h)
+        let hot = c.hit(box, .At { path: r.path.clone(), line: r.line, col: 0 })
+        if hot { c.fill(box, t.hover, 5.0) }
+        let (icon, ink) = match r.state { "pass" => ("checkmark.circle.fill", t.good), "fail" => ("xmark.circle.fill", t.bad), "run" => ("circle.dotted", t.warn), _ => ("circle", t.faint) }
+        c.icon(rect(at.x + 33.0, y, 16.0, h), icon, 11.0, ink)
+        let _ = c.label(rect(at.x + 56.0, y, at.w - 110.0, h), r.name, T_UI, t.text)
+        c.tool(t, rect(at.x + at.w - 44.0, y + 2.0, 22.0, 21.0), "play", .RunTest(r.name.clone()), false)
+    }
+    c.scrollbar(t, at, .Panel, content, off)
+}
+
+priv fn App.paint_terminal(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    let _ = c.hit(at, .Grab(.Term), .Beam)
+    c.areas.push(Area { at, zone: .Panel, content: at.h })
+    let .Some(term) = a.term else { a.empty_note(mut c, at, "Starting the shell…"); return }
+    let cell = a.cell * TERM_PT / a.settings.code_pt
+    let x = at.x + 14.0
+    let y = at.y + 2.0
+    let snap = vt.Snapshot.empty()
+    vt.build_snapshot_into(term, mut snap)
+    let on = a.focus is .Term && a.focused
+    for i in 0..snap.rows.len() {
+        let row = snap.rows[i]
+        let yy = y + i.to_f32() * TERM_LINE
+        for s in row.bg_spans { c.fill(rect(x + s.start_col.to_f32() * cell, yy, (s.end_col - s.start_col).to_f32() * cell, TERM_LINE), a.term_ink(term, s.color, t.panel)) }
+        for r in row.runs {
+            let ink = a.term_ink(term, vt.Color.from_packed(r.style.fg), t.text)
+            if r.style.attrs & vt.ATTR_REVERSE != 0 {
+                c.fill(rect(x + r.start_col.to_f32() * cell, yy, (r.end_col - r.start_col).to_f32() * cell, TERM_LINE), ink)
+                ink = a.term_ink(term, vt.Color.from_packed(r.style.bg), t.panel)
+            }
+            if r.style.attrs & vt.ATTR_DIM != 0 { ink = ink.with_alpha(0.6) }
+            let face = if r.style.attrs & vt.ATTR_BOLD != 0 { FACE_MONO_BOLD } else { ui.FACE_MONO }
+            c.text(x + r.start_col.to_f32() * cell, yy + 1.0, plain_glyphs(r.text), Type { face, pt: TERM_PT }, ink)
+            if !(r.style.underline is .None) { c.fill(rect(x + r.start_col.to_f32() * cell, yy + TERM_LINE - 2.0, (r.end_col - r.start_col).to_f32() * cell, 1.0), ink) }
+        }
+    }
+    if a.term_sel is .Some((p, q)) {
+        let lo = p.min(q)
+        let hi = p.max(q)
+        for l in lo.line..hi.line + 1 {
+            let from = if l == lo.line { lo.col } else { 0 }
+            let to = if l == hi.line { hi.col } else { a.term_cols }
+            if to > from { c.fill(rect(x + from.to_f32() * cell, y + l.to_f32() * TERM_LINE, (to - from).to_f32() * cell, TERM_LINE), t.select) }
+        }
+    }
+    if snap.cursor is .Visible { row, col, .. } {
+        let r = rect(x + col.to_f32() * cell, y + row.to_f32() * TERM_LINE, cell, TERM_LINE)
+        if on { c.ime = r; if a.caret_on { c.fill(r, t.blood.with_alpha(0.75), 1.0) } } else { c.outline(r, ui.Color.clear(), t.faint, 1.0) }
+        if on && !a.preedit.is_empty() { c.text(r.x, r.y + 1.0, a.preedit, Type { face: ui.FACE_MONO, pt: TERM_PT }, t.text) }
+    }
+    if !a.term_on { let _ = c.label_right(rect(at.x, at.y + at.h - 26.0, at.w - 20.0, 22.0), "The shell has ended", T_SMALL, t.dim) }
+}
+
+/// Prompt themes use private symbols only patched fonts have. A box with a question mark helps nobody.
+priv fn plain_glyphs(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push(if c == 0xE0A0 { "⎇" } else if c >= 0xE000 && c < 0xF900 { " " } else { std.text.from_scalar(c) }) }
+    out
+}
+
+priv fn App.term_ink(a: App, term: vt.Terminal, col: vt.Color, plain: ui.Color) -> ui.Color {
+    match col {
+        .Default => plain
+        .Indexed(i) if i < 16 => a.theme.ansi(i.to_u64())
+        .Indexed(i) => { let p = term.palette_color(.Palette(i)); ui.Color.from_rgb(p.r.to_u32() * 65536 + p.g.to_u32() * 256 + p.b.to_u32(), 1.0) }
+        .Rgb { r, g, b } => ui.Color.from_rgb(r.to_u32() * 65536 + g.to_u32() * 256 + b.to_u32(), 1.0)
+    }
+}
+
+// --- the agent -----------------------------------------------------------------------------------------
+
+pub fn App.paint_chat(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.panel))
+    let _ = c.label(rect(at.x + 16.0, at.y, 200.0, 38.0), "Agent", T_BODY_B, t.text)
+    c.tool(t, rect(at.x + at.w - 34.0, at.y + 7.0, 24.0, 24.0), "plus", .Do(.NewChat), false)
+    c.hline(at.x, at.y + 37.0, at.w)
+
+    // The composer grows with what's typed.
+    let wide = at.w - 24.0
+    let lines = c.wrap(a.chat.input.lines, T_BODY, wide - 16.0).len()
+    let field_h = std.f32.clamp(lines.to_f32() * FIELD_LINE + 14.0, 50.0, 190.0)
+    let chips_h: f32 = if a.chat.mentions.is_empty() { 0.0 } else { a.chips(mut c, rect(at.x + 12.0, 0.0, wide, 0.0), true) }
+    let changed_h: f32 = if a.chat.changed.is_empty() { 0.0 } else { 30.0 + std.f32.min(a.chat.changed.len().to_f32(), 5.0) * 24.0 }
+    let box_h = field_h + chips_h + 40.0
+    let box = rect(at.x + 12.0, at.y + at.h - box_h - 12.0, wide, box_h)
+    let list = rect(at.x, at.y + 38.0, at.w, box.y - changed_h - at.y - 46.0)
+
+    if a.chat.turns.is_empty() { a.paint_chat_start(mut c, list) } else {
+        let f = a.chat_flow(c, at.w - 32.0)
+        c.layer(list, .None)
+        let content = f.h + 20.0
+        let off = if a.chat.follow { std.f32.max(content - list.h, 0.0) } else { a.offset(.Chat, content, list.h) }
+        c.place(t, f, at.x + 16.0, list.y + 10.0 - off)
+        c.scrollbar(t, list, .Chat, content, off)
+    }
+
+    c.layer(at, .None)
+    if changed_h > 0.0 { a.paint_changed(mut c, rect(box.x, box.y - changed_h - 6.0, wide, changed_h)) }
+    c.outline(box, t.base, if a.focus is .Chat { t.wash(t.blood, 0.75) } else { t.line }, 10.0)
+    if chips_h > 0.0 { let _ = a.chips(mut c, rect(box.x, box.y, wide, chips_h), false) }
+    a.field(mut c, rect(box.x + 6.0, box.y + chips_h + 2.0, wide - 12.0, field_h), .Chat, a.chat.input, if a.chat.edits { "Ask Vein to build or change something" } else { "Ask about this project" }, T_BODY, true, false)
+    let y = box.y + box_h - 33.0
+    let x = box.x + 8.0
+    let _ = c.button(t, x, y, 25.0, if a.chat.edits { "pencil" } else { "bubble.left" }, if a.chat.edits { "Agent" } else { "Ask" }, .ChatMode, .Soft)
+    x += c.width(if a.chat.edits { "Agent" } else { "Ask" }, T_UI_M) + 43.0
+    c.tool(t, rect(x, y, 25.0, 25.0), "at", .Attach, false)
+    x += 31.0
+    let model = a.model_label()
+    let _ = c.button(t, x, y, 25.0, "", model, .Do(.Model), .Plain)
+    let send = rect(box.x + wide - 34.0, y - 1.0, 27.0, 27.0)
+    let ready = a.chat.busy || !a.chat.input.is_empty()
+    let hot = if a.chat.busy { c.hit(send, .Do(.StopAi)) } else { c.hit(send, .Say(a.chat.input.text())) }
+    c.fill(send, if ready { if hot { t.blood.with_alpha(0.86) } else { t.blood } } else { t.active }, 13.5)
+    c.icon(send, if a.chat.busy { "stop.fill" } else { "arrow.up" }, 12.0, if ready { t.on_blood } else { t.dim })
+}
+
+/// The files and selections that go along. Returns the height; only measures when asked to.
+priv fn App.chips(a: App, mut c: Canvas, at: ui.Rect, measure: bool) -> f32 {
+    let t = a.theme
+    let x = at.x + 8.0
+    let y = at.y + 8.0
+    for i in 0..a.chat.mentions.len() {
+        let m = a.chat.mentions[i]
+        let name = match m.lines { .Some((p, q)) => "${base_name(m.path)}:${p + 1}-${q + 1}", .None => base_name(m.path) }
+        let w = std.f32.min(c.width(name, T_SMALL) + 40.0, at.w - 16.0)
+        if x + w > at.x + at.w - 8.0 && x > at.x + 8.0 { x = at.x + 8.0; y += 25.0 }
+        if !measure {
+            let r = rect(x, y, w, 21.0)
+            c.outline(r, t.hover, t.line, 5.0)
+            c.mark(t, rect(x + 4.0, y, 14.0, 21.0), file_icon(m.path))
+            let _ = c.label(rect(x + 21.0, y, w - 38.0, 21.0), name, T_SMALL, t.text)
+            let b = rect(x + w - 18.0, y + 2.0, 16.0, 17.0)
+            let hot = c.hit(b, .DropContext(i))
+            c.icon(b, "xmark", 7.5, if hot { t.text } else { t.faint })
+        }
+        x += w + 5.0
+    }
+    y + 23.0 - at.y
+}
+
+priv fn App.paint_chat_start(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .None)
+    let f = Flow { w: at.w - 40.0 }
+    if a.ai_ready() {
+        f.para(c, t, "What should we build?", 0.0, T_TITLE, t.text)
+        f.h += 4.0
+        f.para(c, t, "Every change is checked by the Blood compiler and the project's tests. When one fails, the agent gets the message and tries again before you see it.", 0.0, T_BODY, t.dim)
+    } else {
+        f.para(c, t, "Set up the agent", 0.0, T_TITLE, t.text)
+        f.h += 4.0
+        f.para(c, t, "Vein works with Claude Code or with a Claude API key. Install Claude Code and sign in, or start Vein with `ANTHROPIC_API_KEY` set.", 0.0, T_BODY, t.dim)
+    }
+    c.place(t, f, at.x + 20.0, at.y + 22.0)
+    if !a.ai_ready() { return }
+    let y = at.y + f.h + 42.0
+    let ideas: Vec<(str, str)> = [("text.magnifyingglass", "Explain how this project fits together"), ("checkmark.diamond", "Write tests for the parts that have none")]
+    for d in a.diags { if d.severity is .Error { ideas = [("wrench.and.screwdriver", "Fix the problems the compiler reports"), ("text.magnifyingglass", "Explain how this project fits together")]; break } }
+    for (icon, what) in ideas {
+        let text = what.clone()
+        let r = rect(at.x + 16.0, y, at.w - 32.0, 34.0)
+        let hot = c.hit(r, .Say(text.clone()))
+        c.outline(r, if hot { t.active } else { t.hover }, t.line, 8.0)
+        c.icon(rect(r.x + 9.0, y, 18.0, 34.0), icon, 11.5, t.dim)
+        let _ = c.label(rect(r.x + 35.0, y, r.w - 45.0, 34.0), text, T_UI, t.text)
+        y += 41.0
+    }
+}
+
+/// Everything said so far.
+priv fn App.chat_flow(a: App, c: Canvas, w: f32) -> Flow {
+    let t = a.theme
+    let f = Flow { w }
+    let id: u64 = 0
+    for k in 0..a.chat.turns.len() {
+        let turn = a.chat.turns[k]
+        if turn.mine {
+            let g = Flow { w: w - 24.0 }
+            for p in turn.parts { if p is .Text(s) { for l in split_lines(s) { g.para(c, t, l, 0.0, T_BODY, t.text) } } }
+            f.rects.push(ui.PaintRect { at: rect(0.0, f.h, w, g.h + 16.0), fill: t.raised, radius: 9.0, border_w: 1.0, border_color: t.line })
+            f.join(g, 12.0, f.h + 8.0)
+            f.h += g.h + 28.0
+            continue
+        }
+        for p in turn.parts {
+            id += 1
+            match p {
+                .Text(s) => if !s.trim().is_empty() { f.markdown(c, t, s.trim(), 0.0, T_BODY, true); f.h += 8.0 }
+                .Tool { name, detail, path, state, output, .. } => {
+                    let open = a.chat.open.contains(id)
+                    let r = rect(0.0, f.h, w, 27.0)
+                    let ink = match state { .Running => t.warn, .Done => t.dim, .Failed => t.bad }
+                    f.icons.push(IconOp { name: match state { .Running => "circle.dotted", .Done => tool_symbol(name), .Failed => "exclamationmark.circle" }, x: 3.0, y: f.h + 5.0, box_pt: 17.0, pt: 11.0, color: ink })
+                    let verb = tool_verb(name)
+                    f.texts.push(TextOp { text: verb.clone(), x: 26.0, y: f.h + 6.0, ty: T_UI_M, color: t.dim })
+                    let vx = 26.0 + c.width(verb, T_UI_M) + 7.0
+                    f.texts.push(TextOp { text: c.elide(first_line(detail), T_UI, w - vx - 24.0), x: vx, y: f.h + 6.0, ty: T_UI, color: if path.is_empty() { t.faint } else { t.text } })
+                    if !output.is_empty() { f.icons.push(IconOp { name: if open { "chevron.down" } else { "chevron.right" }, x: w - 20.0, y: f.h + 6.0, box_pt: 14.0, pt: 7.5, color: t.faint }) }
+                    f.hits.push(Hit { at: r, act: .Toggle(id), pointer: .Hand })
+                    if !path.is_empty() { f.hits.push(Hit { at: rect(vx - 3.0, f.h, std.f32.min(c.width(detail, T_UI) + 6.0, w - vx - 20.0), 27.0), act: .Open { path: a.full(path), pin: true }, pointer: .Hand }) }
+                    f.h += 28.0
+                    if open && !output.is_empty() {
+                        let shown = split_lines(output)
+                        if shown.len() > 40 { shown.truncate(40); shown.push("…") }
+                        f.code(c, t, "", shown, 0.0, false)
+                    }
+                }
+                .Verdict { ok, text } => {
+                    let g = Flow { w: w - 42.0 }
+                    for l in split_lines(text) { g.para(c, t, l, 0.0, T_UI, if ok { t.good } else { t.warn }) }
+                    f.rects.push(ui.PaintRect { at: rect(0.0, f.h + 2.0, w, g.h + 12.0), fill: t.wash(if ok { t.good } else { t.warn }, 0.16), radius: 8.0 })
+                    f.icons.push(IconOp { name: if ok { "checkmark.seal.fill" } else { "arrow.uturn.backward.circle" }, x: 9.0, y: f.h + 9.0, box_pt: 17.0, pt: 12.0, color: if ok { t.good } else { t.warn } })
+                    f.join(g, 33.0, f.h + 8.0)
+                    f.h += g.h + 22.0
+                }
+                .Error(s) => {
+                    let g = Flow { w: w - 24.0 }
+                    for l in split_lines(s) { g.para(c, t, l, 0.0, T_UI, t.bad) }
+                    f.rects.push(ui.PaintRect { at: rect(0.0, f.h + 2.0, w, g.h + 14.0), fill: t.del_bg, radius: 8.0 })
+                    f.join(g, 12.0, f.h + 9.0)
+                    f.h += g.h + 24.0
+                }
+            }
+        }
+        f.h += 8.0
+    }
+    if a.chat.busy {
+        let note = if a.chat.status.is_empty() { "Thinking" } else { a.chat.status.clone() }
+        let dots = ".".repeat((a.now / (400 * MS)) % 4)
+        f.icons.push(IconOp { name: "drop.fill", x: 2.0, y: f.h + 1.0, box_pt: 17.0, pt: 11.0, color: t.blood.with_alpha(if a.now / (400 * MS) % 2 == 0 { 1.0 } else { 0.55 }) })
+        f.texts.push(TextOp { text: "$note$dots", x: 26.0, y: f.h + 1.0, ty: T_UI, color: t.dim })
+        let took = "${(a.now - a.chat.started) / (1000 * MS)} s"
+        f.texts.push(TextOp { text: took, x: w - c.width(took, T_SMALL), y: f.h + 2.0, ty: T_SMALL, color: t.faint })
+        f.h += 26.0
+    }
+    f
+}
+
+/// Puts one flow inside another.
+pub fn Flow.join(mut f: Flow, g: Flow, x: f32, y: f32) {
+    for r in g.rects { f.rects.push(ui.PaintRect { at: rect(r.at.x + x, r.at.y + y, r.at.w, r.at.h), ..r }) }
+    for o in g.texts { f.texts.push(TextOp { text: o.text.clone(), x: o.x + x, y: o.y + y, ty: o.ty, color: o.color }) }
+    for o in g.icons { f.icons.push(IconOp { name: o.name.clone(), x: o.x + x, y: o.y + y, box_pt: o.box_pt, pt: o.pt, color: o.color }) }
+    for h in g.hits { f.hits.push(Hit { at: rect(h.at.x + x, h.at.y + y, h.at.w, h.at.h), act: h.act.clone(), pointer: h.pointer }) }
+}
+
+priv fn tool_symbol(name: str) -> str {
+    match name {
+        "Read" | "read_file" => "doc.text"
+        "Edit" | "Write" | "MultiEdit" | "edit_file" | "write_file" => "pencil"
+        "Bash" | "run" | "blood" => "terminal"
+        "Grep" | "Glob" | "search" | "list_files" => "magnifyingglass"
+        _ => "gearshape"
+    }
+}
+
+/// Files the agent changed, waiting for a verdict.
+priv fn App.paint_changed(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.outline(at, t.raised, t.line, 9.0)
+    let n = a.chat.changed.len()
+    let _ = c.label(rect(at.x + 12.0, at.y, 200.0, 29.0), "$n ${if n == 1 { "file" } else { "files" }} changed", T_UI_M, t.text)
+    let kw = c.width("Keep All", T_SMALL) + 14.0
+    let uw = c.width("Undo All", T_SMALL) + 14.0
+    let _ = c.button(t, at.x + at.w - kw - 8.0, at.y + 5.0, 20.0, "", "Keep All", .KeepFile(""), .Primary)
+    let _ = c.button(t, at.x + at.w - kw - uw - 13.0, at.y + 5.0, 20.0, "", "Undo All", .Do(.Restore), .Plain)
+    for i in 0..if n < 5 { n } else { 5 } {
+        let p = a.chat.changed[i]
+        let y = at.y + 28.0 + i.to_f32() * 24.0
+        let r = rect(at.x + 5.0, y, at.w - 10.0, 23.0)
+        let over = inside(r, c.mouse_x, c.mouse_y)
+        let _ = c.hit(r, .Open { path: p.clone(), pin: true })
+        if over { c.fill(r, t.hover, 5.0) }
+        c.mark(t, rect(at.x + 9.0, y, 16.0, 23.0), file_icon(p))
+        let nw = c.label(rect(at.x + 30.0, y, at.w - 100.0, 23.0), base_name(p), T_UI, t.text)
+        let _ = c.label(rect(at.x + 37.0 + nw, y, std.f32.max(at.w - 110.0 - nw, 0.0), 23.0), parent_of(a.short(p)), T_SMALL, t.faint)
+        if over {
+            c.tool(t, rect(at.x + at.w - 52.0, y + 1.0, 21.0, 21.0), "arrow.uturn.backward", .DropFile(p.clone()), false)
+            c.tool(t, rect(at.x + at.w - 30.0, y + 1.0, 21.0, 21.0), "checkmark", .KeepFile(p.clone()), false)
+        }
+    }
+}
+
+// --- floating things ---------------------------------------------------------------------------------------
+
+pub fn App.paint_overlays(a: App, mut c: Canvas, f: Frame) {
+    let t = a.theme
+    if a.here() is .Some(ix) {
+        if a.focus is .Editor {
+            if a.suggest is .Some(_) { a.paint_suggest(mut c, f.editor, ix) }
+            a.paint_signature(mut c, f.editor, ix)
+        }
+        if a.hover is .Some(h) && a.suggest is .None { a.paint_hover(mut c, f.editor, ix, h) }
+        if a.rename is .Some(b) {
+            let (x, y) = a.spot(ix, a.docs[ix].buf.word_at(a.docs[ix].buf.caret()).from())
+            let r = rect(x - 8.0, y + a.line_h() + 3.0, 260.0, 54.0)
+            c.layer(rect(0.0, 0.0, a.w, a.h), .None)
+            let _ = c.hit(rect(0.0, 0.0, a.w, a.h), .Dismiss, .Arrow)
+            c.float(r, t.raised, 9.0)
+            a.field(mut c, rect(r.x + 5.0, r.y + 5.0, r.w - 10.0, 26.0), .Rename, b, "New name", T_UI, false, true)
+            let _ = c.label(rect(r.x + 13.0, r.y + 33.0, r.w, 16.0), "⏎ to rename everywhere, ⎋ to cancel", T_SMALL, t.faint)
+        }
+    }
+    if a.palette is .Some(p) { a.paint_palette(mut c, p) }
+    if !a.toast.is_empty() {
+        let w = std.f32.min(c.width(a.toast, T_UI) + 32.0, 620.0)
+        let r = rect(f.editor.x + (f.editor.w - w) / 2.0, f.status.y - 50.0, w, 34.0)
+        c.float(r, t.raised, 9.0)
+        let _ = c.label(rect(r.x + 16.0, r.y, w - 30.0, r.h), a.toast, T_UI, t.text)
+    }
+}
+
+/// Where a text position is on screen.
+pub fn App.spot(a: App, ix: u64, p: Pos) -> (f32, f32) {
+    let e = a.frame().editor
+    let d = a.docs[ix]
+    let r = row_of(d.rows, p)
+    let line = d.buf.lines[p.line]
+    let x = e.x + a.gutter_w(ix) - d.scroll_x + (vis_col(line, floor_at(line, p.col)).to_f32() - vis_col(line, d.rows[r].from).to_f32()) * a.cell
+    (x, e.y + a.row_y(ix, r) - d.scroll_y)
+}
+
+priv fn App.paint_suggest(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
+    let t = a.theme
+    let .Some(s) = a.suggest else { return }
+    let (x0, y0) = a.spot(ix, s.from)
+    let shown = if s.items.len() < 9 { s.items.len() } else { 9 }
+    let w: f32 = 430.0
+    let h = shown.to_f32() * SUGGEST_H + 8.0
+    let x = std.f32.clamp(x0 - 30.0, e.x + 4.0, std.f32.max(a.w - w - 8.0, 0.0))
+    let y = y0 + a.line_h() + 2.0
+    if y + h > a.h - STATUS_H { y = y0 - h - 2.0 }
+    let r = rect(x, y, w, h)
+    c.float(r, t.raised, 8.0)
+    let content = s.items.len().to_f32() * SUGGEST_H
+    let list = rect(x, y + 4.0, w, h - 8.0)
+    let off = a.offset(.Suggest, content, list.h)
+    let from = s.from.col
+    let line = a.docs[ix].buf.lines[s.from.line]
+    let col = a.docs[ix].buf.caret().col
+    let typed = if col > from && col <= line.len() { line[from..col].clone() } else { "" }
+    let m = fuzzy.Matcher.new(.Smart)
+    c.layer(list, .None)
+    let first = (off / SUGGEST_H).to_u64()
+    for i in first..std.num.min(first + shown + 1, s.items.len()) {
+        let it = s.items[i]
+        let yy = list.y + i.to_f32() * SUGGEST_H - off
+        let b = rect(x + 4.0, yy, w - 8.0, SUGGEST_H)
+        let hot = c.hit(b, .Suggest(i))
+        if i == s.at { c.fill(b, t.select, 5.0) } else if hot { c.fill(b, t.hover, 5.0) }
+        c.badge(t, rect(x + 9.0, yy, 18.0, SUGGEST_H), it.kind)
+        let ty = Type { face: ui.FACE_MONO, pt: 12.0 }
+        let hits: Vec<u64> = []
+        if !typed.is_empty() { if m.match_indices(typed, it.label) is .Some(k) { hits = k.positions.clone() } }
+        let lw = c.lit(rect(x + 34.0, yy, w * 0.55, SUGGEST_H), it.label, ty, t.text, hits, t.blood)
+        let room = w - lw - 62.0
+        if room > 40.0 { let d = c.elide(it.detail, T_SMALL, room); let _ = c.label_right(rect(x, yy, w - 16.0, SUGGEST_H), d, T_SMALL, t.dim) }
+    }
+    c.scrollbar(t, list, .Suggest, content, off)
+}
+
+/// A label with some of its characters in another colour. Returns its width.
+pub fn Canvas.lit(mut c: Canvas, at: ui.Rect, text: str, ty: Type, ink: ui.Color, hits: Vec<u64>, hot: ui.Color) -> f32 {
+    if hits.is_empty() || c.width(text, ty) > at.w { return c.label(at, text, ty, ink) }
+    let x = at.x
+    let i: u64 = 0
+    let at_byte: u64 = 0
+    let run = ""
+    let on = false
+    for ch in text.chars() {
+        // Positions count characters; for the names in these lists that's the same as bytes.
+        let lit = hits.contains(i)
+        if lit != on { x += c.label(rect(x, at.y, at.w, at.h), run, ty, if on { hot } else { ink }); run = ""; on = lit }
+        run.push(std.text.from_scalar(ch))
+        i += 1
+        at_byte += 1
+    }
+    x += c.label(rect(x, at.y, at.w, at.h), run, ty, if on { hot } else { ink })
+    x - at.x
+}
+
+priv fn App.paint_signature(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
+    if a.suggest is .Some(_) || a.hover is .Some(_) || a.docs[ix].buf.sels.len() > 1 { return }
+    let .Some((full, which)) = a.signature(ix) else { return }
+    let sig = short_sig(full)
+    let t = a.theme
+    let ty = Type { face: ui.FACE_MONO, pt: 12.0 }
+    let (x, y) = a.spot(ix, a.docs[ix].buf.caret())
+    let w = std.f32.min(c.width(sig, ty) + 24.0, 640.0)
+    let r = rect(std.f32.clamp(x - 20.0, e.x + 4.0, std.f32.max(a.w - w - 8.0, 0.0)), y - 33.0, w, 28.0)
+    if r.y < e.y { r = rect(r.x, y + a.line_h() + 4.0, w, 28.0) }
+    c.float(r, t.raised, 7.0)
+    // The parameter being filled in stands out.
+    let params = params_of(sig)
+    let from: u64 = 0
+    let to: u64 = 0
+    if which < params.len() { if (try sig.find(params[which])) is .Ok(i) { from = i; to = i + params[which].len() } }
+    let tx = r.x + 12.0
+    tx += c.label(rect(tx, r.y, r.x + w - tx - 8.0, 28.0), sig[0..from].clone(), ty, t.dim)
+    tx += c.label(rect(tx, r.y, std.f32.max(r.x + w - tx - 8.0, 0.0), 28.0), sig[from..to].clone(), Type { face: FACE_MONO_BOLD, pt: 12.0 }, t.blood)
+    let _ = c.label(rect(tx, r.y, std.f32.max(r.x + w - tx - 8.0, 0.0), 28.0), sig[to..].clone(), ty, t.dim)
+}
+
+priv fn App.paint_hover(a: App, mut c: Canvas, e: ui.Rect, ix: u64, card: HoverCard) {
+    let t = a.theme
+    if card.at.line >= a.docs[ix].buf.lines.len() { return }
+    let f = Flow { w: 500.0 }
+    for i in 0..card.diags.len() {
+        let d = card.diags[i]
+        let ink = if d.severity is .Error { t.bad } else { t.warn }
+        let lines = split_lines(d.text)
+        for k in 0..if lines.len() < 14 { lines.len() } else { 14 } { if !lines[k].is_empty() { f.para(c, t, lines[k], 0.0, T_UI, if k == 0 { ink } else { t.dim }) } }
+        f.h += 6.0
+    }
+    if !card.diags.is_empty() {
+        let w = c.width("Fix with AI ⇧⌘.", T_SMALL) + 31.0
+        f.rects.push(ui.PaintRect { at: rect(0.0, f.h, w, 21.0), fill: t.hover, radius: 6.0, border_w: 1.0, border_color: t.line })
+        f.icons.push(IconOp { name: "sparkles", x: 6.0, y: f.h + 2.5, box_pt: 16.0, pt: 10.0, color: t.blood })
+        f.texts.push(TextOp { text: "Fix with AI ⇧⌘.", x: 25.0, y: f.h + 4.0, ty: T_SMALL, color: t.text })
+        f.hits.push(Hit { at: rect(0.0, f.h, w, 21.0), act: .Do(.FixProblem), pointer: .Hand })
+        f.h += 29.0
+    }
+    if !card.text.is_empty() { f.markdown(c, t, card.text, 0.0, T_UI, false) }
+    let (x0, y0) = a.spot(ix, card.at)
+    let h = std.f32.min(f.h + 18.0, 320.0)
+    // As wide as what it says, no wider.
+    let said: f32 = 0.0
+    for x in f.texts { said = std.f32.max(said, x.x + c.width(x.text, x.ty)) }
+    let w = std.f32.min(said + 28.0, 526.0)
+    let x = std.f32.clamp(x0 - 12.0, e.x + 4.0, std.f32.max(a.w - w - 8.0, 0.0))
+    let y = y0 - h - 4.0
+    if y < TITLE_H + 4.0 { y = y0 + a.line_h() + 4.0 }
+    let r = rect(x, y, w, h)
+    c.float(r, t.raised, 9.0)
+    let _ = c.hit(r, .Nothing, .Arrow)
+    let off = a.offset(.Hover, f.h + 18.0, h)
+    c.place(t, f, x + 13.0, y + 9.0 - off)
+    c.scrollbar(t, r, .Hover, f.h + 18.0, off)
+}
+
+priv fn App.paint_palette(a: App, mut c: Canvas, p: Palette) {
+    let t = a.theme
+    c.layer(rect(0.0, 0.0, a.w, a.h), .None)
+    let _ = c.hit(rect(0.0, 0.0, a.w, a.h), .Dismiss, .Arrow)
+    c.fill(rect(0.0, 0.0, a.w, a.h), ui.Color.from_rgb(0x000000, if t.dark { 0.28 } else { 0.10 }))
+    let w = std.f32.min(a.w - 60.0, 640.0)
+    let shown = if p.picks.len() < 10 { p.picks.len() } else { 10 }
+    let empty = p.picks.is_empty() && !(p.kind is .Line | .NewFile)
+    let list_h = if empty { 40.0 } else { shown.to_f32() * PICK_H + (if shown > 0 { 10.0 } else { 0.0 }) }
+    let r = rect((a.w - w) / 2.0, 76.0, w, 48.0 + list_h)
+    c.float(r, t.raised, 12.0)
+    let _ = c.hit(r, .Nothing, .Arrow)
+    let (icon, hint) = match p.kind {
+        .Files => ("magnifyingglass", "Go to file. Type > for commands, @ for symbols, # for project symbols, : for a line")
+        .Commands => ("command", "Run a command")
+        .Symbols => ("at", "Go to a symbol in this file")
+        .ProjectSymbols => ("number", "Go to a symbol in the project")
+        .Line => ("arrow.right.to.line", "Go to line")
+        .Mention => ("at", "Add a file to the message")
+        .Folder => ("folder", "Open a recent project, or type a path")
+        .NewFile => ("doc.badge.plus", "Name of the file, for example src/parser.blood")
+    }
+    c.icon(rect(r.x + 14.0, r.y, 20.0, 48.0), icon, 14.0, t.dim)
+    a.field(mut c, rect(r.x + 40.0, r.y + 8.0, w - 56.0, 32.0), .Palette, p.input, hint, T_INPUT, false, false)
+    if list_h > 0.0 { c.hline(r.x, r.y + 47.0, w) }
+    if empty { let _ = c.label(rect(r.x + 18.0, r.y + 48.0, w, 40.0), if p.kind is .Folder { "No folder there" } else { "Nothing matches" }, T_BODY, t.dim); return }
+    let list = rect(r.x, r.y + 53.0, w, shown.to_f32() * PICK_H)
+    let content = p.picks.len().to_f32() * PICK_H
+    let off = a.offset(.Palette, content, list.h)
+    c.layer(list, .None)
+    let first = (off / PICK_H).to_u64()
+    for i in first..std.num.min(first + shown + 1, p.picks.len()) {
+        let k = p.picks[i]
+        let y = list.y + i.to_f32() * PICK_H - off
+        let b = rect(r.x + 6.0, y, w - 12.0, PICK_H)
+        let hot = c.hit(b, .Pick(i))
+        if i == p.at { c.fill(b, t.select, 7.0) } else if hot { c.fill(b, t.hover, 7.0) }
+        let x = r.x + 16.0
+        if !k.icon.is_empty() { c.mark(t, rect(x, y, 18.0, PICK_H), k.icon); x += 27.0 }
+        let nw = c.width(k.note, T_UI)
+        if nw > 0.0 { let _ = c.label_right(rect(r.x, y, w - 18.0, PICK_H), k.note, T_UI, t.dim) }
+        let room = r.x + w - x - nw - 34.0
+        let tw = c.lit(rect(x, y, room, PICK_H), k.title, T_BODY, t.text, k.spans, t.blood)
+        if room - tw > 40.0 { let _ = c.label(rect(x + tw + 10.0, y, room - tw - 10.0, PICK_H), k.detail, T_UI, t.faint) }
+    }
+    c.scrollbar(t, list, .Palette, content, off)
+}

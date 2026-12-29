@@ -1,0 +1,35 @@
+# The mouse through the window's own event queue: drag over a line and type, click the tree, turn the wheel, close with ⌘W.
+wait 900
+open src/vec2.blood 5 1
+wait 200
+post 3 0 5024 1984
+post 4 0 5024 1984
+wait 50
+post 3 0 6400 1984
+post 3 0 7360 1984
+post 5 0 7360 1984
+wait 100
+real // dragged
+wait 200
+expect // dragged
+absent namespace orbit
+key ⌘Z
+key ⌘Z
+key ⌘Z
+key ⌘S
+wait 300
+post 3 0 1456 2464
+post 4 0 1456 2464
+post 5 0 1456 2464
+wait 400
+expect Simulates a few bodies
+absent for _ in 0..10
+post 3 0 9600 6400
+post 6 0 0 -9600
+wait 200
+expect for _ in 0..10
+absent Simulates a few bodies
+post 7 1 119 0
+wait 200
+absent for _ in 0..10
+wait 10

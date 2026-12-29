@@ -1,0 +1,17 @@
+wait 900
+open src/main.blood 15 1
+key ⇧↓
+key ⇧↓
+key ⇧↓
+key ⇧↓
+key ⌘K
+type use the constant from std
+key ⏎
+wait 1200
+expect std.f64.PI
+expect 3.14159
+key ⌘⏎
+wait 400
+expect std.f64.PI
+absent 3.14159
+wait 10

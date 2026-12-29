@@ -1,0 +1,638 @@
+/// The frame: title bar, side bar, tabs, panel, status bar, and the pieces they share.
+namespace vein
+
+pub const TREE_H: f32 = 24.0
+pub const PICK_H: f32 = 32.0
+pub const SUGGEST_H: f32 = 24.0
+pub const FIELD_LINE: f32 = 18.0
+
+/// Paints one frame into `a.canvas`.
+pub fn App.paint(mut a: App) {
+    a.prepare()
+    a.paint_once()
+    // What the pointer is on may have moved under it; the second pass shows the right thing lit.
+    if a.canvas.track() { a.paint_once() }
+}
+
+priv fn App.paint_once(mut a: App) {
+    let c = std.mem.replace(mut a.canvas, Canvas {})
+    c.cell = a.cell
+    c.code_pt = a.settings.code_pt
+    c.line = a.theme.line
+    c.begin()
+    let f = a.frame()
+    a.paint_title(mut c, f.title)
+    if f.side.w > 0.0 { a.paint_side(mut c, f.side) }
+    if f.tabs.h > 0.0 { a.paint_tabs(mut c, f.tabs) }
+    if f.crumbs.h > 0.0 { a.paint_crumbs(mut c, f.crumbs) }
+    if f.find.h > 0.0 { a.paint_find(mut c, f.find) }
+    match a.here() { .Some(ix) => a.paint_editor(mut c, f.editor, ix), .None => a.paint_welcome(mut c, f.editor) }
+    if f.panel.h > 0.0 { a.paint_panel(mut c, f.panel) }
+    if f.chat.w > 0.0 { a.paint_chat(mut c, f.chat) }
+    a.paint_status(mut c, f.status)
+    a.paint_edges(mut c, f)
+    a.paint_overlays(mut c, f)
+    // Following the chat means its scroll position is wherever the end was painted.
+    for s in c.areas { if s.zone is .Chat && a.chat.follow { a.scroll[Region.Chat.index()] = std.f32.max(s.content - s.at.h, 0.0) } }
+    a.canvas = move c
+}
+
+/// Lines between the panes, wide enough to grab.
+priv fn App.paint_edges(a: App, mut c: Canvas, f: Frame) {
+    c.layer(rect(0.0, 0.0, a.w, a.h), .None)
+    if f.side.w > 0.0 {
+        let hot = c.hit(rect(f.side.x + f.side.w - 3.0, f.side.y, 6.0, f.side.h), .Grab(.Sidebar), .Horizontal) || a.grab == Option<Grab>.Some(.Sidebar)
+        c.fill(rect(f.side.x + f.side.w - 1.0, f.side.y, if hot { 2.0 } else { 1.0 }, f.side.h), if hot { a.theme.blood } else { a.theme.line })
+    }
+    if f.chat.w > 0.0 {
+        let hot = c.hit(rect(f.chat.x - 3.0, f.chat.y, 6.0, f.chat.h), .Grab(.Chat), .Horizontal) || a.grab == Option<Grab>.Some(.Chat)
+        c.fill(rect(f.chat.x, f.chat.y, if hot { 2.0 } else { 1.0 }, f.chat.h), if hot { a.theme.blood } else { a.theme.line })
+    }
+    if f.panel.h > 0.0 {
+        let hot = c.hit(rect(f.panel.x, f.panel.y - 3.0, f.panel.w, 6.0), .Grab(.Panel), .Vertical) || a.grab == Option<Grab>.Some(.Panel)
+        c.fill(rect(f.panel.x, f.panel.y, f.panel.w, if hot { 2.0 } else { 1.0 }), if hot { a.theme.blood } else { a.theme.line })
+    }
+    c.hline(0.0, TITLE_H - 1.0, a.w)
+    c.hline(0.0, f.status.y, a.w)
+}
+
+// --- pieces -----------------------------------------------------------------------------------------
+
+/// A square button with a symbol.
+pub fn Canvas.tool(mut c: Canvas, t: Theme, at: ui.Rect, icon: str, move act: Act, on: bool) {
+    let hot = c.hit(at, act)
+    if hot || on { c.fill(at, if hot { t.active } else { t.hover }, 6.0) }
+    c.icon(at, icon, 13.0, if on { t.text } else if hot { t.text } else { t.dim })
+}
+
+@derive(Copy, Eq)
+pub enum Look { Plain, Soft, Primary }
+
+/// A button with a caption and, optionally, a symbol. Returns its width.
+pub fn Canvas.button(mut c: Canvas, t: Theme, x: f32, y: f32, h: f32, icon: str, text: str, move act: Act, look: Look) -> f32 {
+    let ty = if h < 22.0 { T_SMALL } else { T_UI_M }
+    let lead: f32 = if icon.is_empty() { 0.0 } else { 17.0 }
+    let w = c.width(text, ty) + lead + (if h < 22.0 { 14.0 } else { 20.0 })
+    let at = rect(x, y, w, h)
+    let hot = c.hit(at, act)
+    let ink = match look { .Primary => t.on_blood, .Soft => t.text, .Plain => if hot { t.text } else { t.dim } }
+    match look {
+        .Primary => c.fill(at, if hot { t.blood.with_alpha(0.86) } else { t.blood }, 6.0)
+        .Soft => c.outline(at, if hot { t.active } else { t.hover }, t.line, 6.0)
+        .Plain => if hot { c.fill(at, t.hover, 6.0) }
+    }
+    let pad: f32 = if h < 22.0 { 7.0 } else { 10.0 }
+    if !icon.is_empty() { c.icon(rect(x + pad - 3.0, y, 16.0, h), icon, if h < 22.0 { 9.5 } else { 11.0 }, ink) }
+    let _ = c.label(rect(x + pad + lead, y, w, h), text, ty, ink)
+    w
+}
+
+/// Records a scrolling area and draws its bar. `off` is how far it is scrolled.
+pub fn Canvas.scrollbar(mut c: Canvas, t: Theme, at: ui.Rect, zone: Region, content: f32, off: f32) {
+    c.areas.push(Area { at, zone, content })
+    if content <= at.h + 1.0 { return }
+    let h = std.f32.max(at.h * at.h / content, 26.0)
+    let y = at.y + (at.h - h) * std.f32.clamp(off / (content - at.h), 0.0, 1.0)
+    let hot = c.hit(rect(at.x + at.w - 11.0, at.y, 11.0, at.h), .Grab(.Scrollbar(zone)), .Arrow)
+    c.fill(rect(at.x + at.w - (if hot { 9.0 } else { 7.0 }), y + 2.0, if hot { 7.0 } else { 5.0 }, h - 4.0), if hot { t.wash(t.faint, 0.8) } else { t.wash(t.faint, 0.45) }, 3.0)
+}
+
+pub fn App.offset(a: App, zone: Region, content: f32, h: f32) -> f32 { std.f32.clamp(a.scroll[zone.index()], 0.0, std.f32.max(content - h, 0.0)) }
+
+/// A small letter on a tint: what kind of thing a name is.
+pub fn Canvas.badge(mut c: Canvas, t: Theme, at: ui.Rect, kind: str) {
+    let (letter, ink) = kind_look(t, kind)
+    let b = rect(at.x + (at.w - 16.0) / 2.0, at.y + (at.h - 16.0) / 2.0, 16.0, 16.0)
+    c.fill(b, t.wash(ink, 0.24), 4.0)
+    c.label_center(b, letter, T_SMALL_B, ink)
+}
+
+priv fn kind_look(t: Theme, kind: str) -> (str, ui.Color) {
+    match kind {
+        "fn" | "function" | "method" | "Function" => ("f", t.func)
+        "struct" | "Struct" | "class" => ("S", t.ty)
+        "enum" | "Enum" => ("E", t.ty)
+        "variant" => ("v", t.constant)
+        "trait" | "Trait" => ("T", t.good)
+        "const" | "Constant" => ("c", t.constant)
+        "service" => ("s", t.good)
+        "layer" => ("L", t.good)
+        "field" => (".", t.prop)
+        "keyword" => ("k", t.keyword)
+        "snippet" => ("+", t.blood)
+        "namespace" | "ns" => ("N", t.info)
+        "test" => ("t", t.warn)
+        "local" | "word" => ("x", t.dim)
+        _ => ("•", t.dim)
+    }
+}
+
+pub fn kind_icon(kind: str) -> str { "k:$kind" }
+
+pub fn file_icon(path: str) -> str {
+    if path.ends_with(".blood") { return "drop.fill" }
+    let ext = std.path.extension_view_in(.Posix, path) ?? ""
+    match ext {
+        "md" | "txt" | "markdown" => "doc.text"
+        "json" | "yml" | "yaml" | "toml" => "curlybraces"
+        "sh" | "zsh" | "bash" => "terminal"
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "icns" => "photo"
+        "lock" => "lock"
+        "sql" => "cylinder"
+        "gitignore" => "arrow.triangle.branch"
+        _ => "doc"
+    }
+}
+
+/// Draws what `Pick.icon` names: a kind badge or a symbol.
+pub fn Canvas.mark(mut c: Canvas, t: Theme, at: ui.Rect, icon: str) {
+    if icon.starts_with("k:") { c.badge(t, at, icon[2..]); return }
+    if !icon.is_empty() { c.icon(at, icon, 11.5, if icon == "drop.fill" { t.blood } else { t.dim }) }
+}
+
+/// A text box. Everything but the editor's own text is typed into one of these.
+pub fn App.field(a: App, mut c: Canvas, at: ui.Rect, f: Focus, buf: Buffer, hint: str, ty: Type, many: bool, boxed: bool) {
+    let t = a.theme
+    let on = a.focus == f
+    let _ = c.hit(at, .Grab(.Field(f)), .Beam)
+    if boxed { c.outline(at, t.base, if on { t.wash(t.blood, 0.85) } else { t.line }, 6.0) }
+    let b = buf.clone()
+    let raw_from = b.caret()
+    let composing = on && !a.preedit.is_empty()
+    if composing { let _ = b.splice(raw_from, raw_from, a.preedit); b.select(Sel.point(end_of(raw_from, a.preedit))) }
+    let pad: f32 = if boxed { 8.0 } else { 2.0 }
+    let inner = rect(at.x + pad, at.y, at.w - pad * 2.0, at.h)
+    let rows: Vec<Row> = [Row { line: 0, from: 0, to: b.lines[0].len() }]
+    if many { rows = c.wrap(b.lines, ty, inner.w) }
+    let p = b.caret()
+    let r = row_of(rows, p)
+    let top = if many { at.y + 6.0 } else { at.y + (at.h - FIELD_LINE) / 2.0 }
+    let caret_x = c.width(b.lines[p.line][rows[r].from..p.col], ty)
+    // One line scrolls sideways, many scroll down, both just enough to keep the caret in view.
+    let shift: f32 = if !many && caret_x > inner.w - 4.0 { caret_x - inner.w + 4.0 } else { 0.0 }
+    let drop: f32 = if many { std.f32.max((r + 1).to_f32() * FIELD_LINE + 12.0 - at.h, 0.0) } else { 0.0 }
+    let outer = c.layers[c.layers.len() - 1].clip
+    c.layer(overlap(rect(inner.x - 1.0, at.y + 1.0, inner.w + 3.0, at.h - 2.0), outer), .None)
+    if b.is_empty() && !hint.is_empty() { let _ = c.label(rect(inner.x, top, inner.w, FIELD_LINE), hint, ty, t.faint) }
+    let s = b.main()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let y = top - drop + i.to_f32() * FIELD_LINE
+        let line = b.lines[row.line]
+        if on && !s.is_point() && row.line >= s.from().line && row.line <= s.to().line {
+            let lo = if row.line == s.from().line { clip_col(s.from().col, row) } else { row.from }
+            let hi = if row.line == s.to().line { clip_col(s.to().col, row) } else { row.to }
+            let x0 = inner.x - shift + c.width(line[row.from..lo], ty)
+            c.fill(rect(x0, y, c.width(line[lo..hi], ty) + (if row.line < s.to().line { 4.0 } else { 0.0 }), FIELD_LINE), t.select, 2.0)
+        }
+        c.text(inner.x - shift, y + (FIELD_LINE - line_box(ty)) / 2.0, line[row.from..row.to].clone(), ty, t.text)
+    }
+    let cx = inner.x - shift + caret_x
+    let cy = top - drop + r.to_f32() * FIELD_LINE
+    if composing { let w = c.width(a.preedit, ty); c.fill(rect(cx - w, cy + FIELD_LINE - 1.0, w, 1.0), t.text) }
+    if on {
+        c.ime = rect(cx, cy, 1.0, FIELD_LINE)
+        if a.caret_on && a.focused { c.fill(rect(cx, cy + 1.0, 1.5, FIELD_LINE - 2.0), t.blood) }
+    }
+    c.fields.push(FieldArea { at: rect(inner.x - shift, top - drop, inner.w, FIELD_LINE), focus: f, rows, ty })
+    // Back to the sheet the box sits on.
+    c.layer(outer, .None)
+}
+
+priv fn clip_col(col: u64, row: Row) -> u64 { if col < row.from { row.from } else if col > row.to { row.to } else { col } }
+
+// --- title bar -----------------------------------------------------------------------------------------
+
+priv fn App.paint_title(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.base))
+    let y: f32 = 13.0
+    c.tool(t, rect(90.0, y, 26.0, 26.0), "sidebar.left", .Do(.Sidebar), a.side_open)
+    c.tool(t, rect(122.0, y, 26.0, 26.0), "chevron.left", .Do(.Back), false)
+    c.tool(t, rect(148.0, y, 26.0, 26.0), "chevron.right", .Do(.Forward), false)
+    let w = std.f32.clamp(a.w * 0.34, 220.0, 520.0)
+    let pill = rect((a.w - w) / 2.0, y - 1.0, w, 28.0)
+    let hot = c.hit(pill, .Do(.QuickOpen))
+    c.outline(pill, if hot { t.active } else { t.hover }, t.line, 7.0)
+    let name = if a.root.is_empty() { "Open a folder" } else { base_name(a.root) }
+    let nw = c.width(name, T_UI_M)
+    let nx = pill.x + (pill.w - nw) / 2.0
+    c.icon(rect(nx - 22.0, pill.y, 16.0, pill.h), "magnifyingglass", 11.0, t.faint)
+    let _ = c.label(rect(nx, pill.y, nw + 2.0, pill.h), name, T_UI_M, t.dim)
+    let _ = c.label_right(rect(pill.x, pill.y, pill.w - 10.0, pill.h), "⌘P", T_SMALL, t.faint)
+    let x = a.w - 38.0
+    c.tool(t, rect(x, y, 26.0, 26.0), "sidebar.right", .Do(.Chat), a.chat_open)
+    x -= 30.0
+    c.tool(t, rect(x, y, 26.0, 26.0), "rectangle.bottomthird.inset.filled", .Do(.Panel), a.panel_open)
+    x -= 12.0
+    c.vline(x + 4.0, 18.0, 16.0)
+    if a.root.is_empty() { return }
+    let busy = match a.task { .Some(k) => k.code is .None, .None => false }
+    if busy {
+        let bw = c.width("Stop", T_UI_M) + 37.0
+        let _ = c.button(t, x - bw - 6.0, y, 26.0, "stop.fill", "Stop", .Do(.Stop), .Soft)
+        return
+    }
+    let rw = c.width("Run", T_UI_M) + 37.0
+    x -= rw + 6.0
+    let _ = c.button(t, x, y, 26.0, "play.fill", "Run", .Do(.Run), .Primary)
+    let tw = c.width("Test", T_UI_M) + 37.0
+    x -= tw + 6.0
+    let _ = c.button(t, x, y, 26.0, "checkmark.diamond", "Test", .Do(.Test), .Plain)
+}
+
+// --- tabs and what's under them --------------------------------------------------------------------------
+
+priv fn App.paint_tabs(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.base))
+    c.hline(at.x, at.y + at.h - 1.0, at.w)
+    let wide: Vec<f32> = []
+    let total: f32 = 0.0
+    for d in a.docs { let w = std.f32.min(c.width(d.name, T_UI) + 62.0, 240.0); wide.push(w); total += w }
+    let off = std.f32.clamp(a.scroll[Region.Tabs.index()], 0.0, std.f32.max(total - at.w, 0.0))
+    let x = at.x - off
+    for i in 0..a.docs.len() {
+        let d = a.docs[i]
+        let on = a.cur == Option<u64>.Some(d.id)
+        let w = wide[i]
+        let r = rect(x, at.y, w, at.h)
+        x += w
+        if r.x + r.w < at.x || r.x > at.x + at.w { continue }
+        let hot = c.hit(r, .Tab(d.id))
+        let shut = rect(r.x + w - 27.0, at.y + 9.0, 18.0, 18.0)
+        let shut_hot = c.hit(shut, .CloseTab(d.id))
+        if on { c.fill(r, t.editor); c.fill(rect(r.x, r.y, r.w, 2.0), t.blood) } else if hot || shut_hot { c.fill(r, t.hover) }
+        c.vline(r.x + w - 1.0, at.y + (if on { 0.0 } else { 9.0 }), if on { at.h } else { 18.0 })
+        let bad = d.diags.any({ x => x.severity is .Error })
+        c.icon(rect(r.x + 11.0, at.y, 14.0, at.h), if d.kind is .Compare { "plus.forwardslash.minus" } else if d.kind is .Scratch { "square.and.pencil" } else { file_icon(d.path) }, 10.5, if d.path.ends_with(".blood") && !(d.kind is .Compare) { t.blood } else { t.dim })
+        let ty: Type = if d.preview { Type { face: 0, pt: 12.0 } } else { T_UI }
+        let _ = c.label(rect(r.x + 31.0, at.y, w - 58.0, at.h), d.name, ty, if bad { t.bad } else if on { t.text } else { t.dim })
+        if shut_hot { c.fill(shut, t.active, 4.0) }
+        if d.before is .Some(_) && !(d.kind is .Compare) && !hot && !shut_hot { c.icon(shut, "sparkles", 10.0, t.blood) } else if d.buf.is_modified() && !(d.kind is .Compare) && !shut_hot { c.fill(rect(shut.x + 5.5, shut.y + 5.5, 7.0, 7.0), if on { t.text } else { t.dim }, 3.5) } else if on || hot || shut_hot { c.icon(shut, "xmark", 8.5, if shut_hot { t.text } else { t.dim }) }
+    }
+    c.areas.push(Area { at, zone: .Tabs, content: total })
+}
+
+priv fn App.paint_crumbs(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    let .Some(ix) = a.here() else { return }
+    let d = a.docs[ix]
+    c.layer(at, .Some(t.editor))
+    let x = at.x + 14.0
+    let parts: Vec<str> = []
+    if d.path.is_empty() { parts.push(d.name.clone()) } else { for p in a.short(d.path).split("/") { parts.push(p.clone()) } }
+    for i in 0..parts.len() {
+        if i > 0 { c.icon(rect(x, at.y, 14.0, at.h), "chevron.right", 7.0, t.faint); x += 14.0 }
+        x += c.label(rect(x, at.y, at.w, at.h), parts[i], T_SMALL, if i + 1 == parts.len() { t.dim } else { t.faint })
+    }
+    // The declarations around the caret.
+    let line = d.buf.caret().line
+    let depth: u64 = 0
+    for k in 0..d.symbols.len() {
+        let s = d.symbols[k]
+        if s.depth != depth || s.line > line { continue }
+        let last = true
+        for m in k + 1..d.symbols.len() { if d.symbols[m].depth <= depth { last = d.symbols[m].line > line; break } }
+        if !last { continue }
+        c.icon(rect(x, at.y, 14.0, at.h), "chevron.right", 7.0, t.faint)
+        x += 15.0
+        c.badge(t, rect(x, at.y, 16.0, at.h), s.kind)
+        x += 21.0
+        let w = c.width(s.name, T_SMALL)
+        let _ = c.hit(rect(x - 21.0, at.y, w + 21.0, at.h), .Do(.GotoSymbol))
+        x += c.label(rect(x, at.y, at.w, at.h), s.name, T_SMALL, t.dim)
+        depth += 1
+    }
+    if d.conflict {
+        let w = c.width("Changed on disk. Saving will overwrite it", T_SMALL)
+        let _ = c.label(rect(at.x + at.w - w - 14.0, at.y, w + 2.0, at.h), "Changed on disk. Saving will overwrite it", T_SMALL, t.warn)
+    }
+}
+
+priv fn App.paint_find(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.panel))
+    c.hline(at.x, at.y + at.h - 1.0, at.w)
+    let w = std.f32.min(at.w - 250.0, 420.0)
+    let y = at.y + 6.0
+    a.field(mut c, rect(at.x + 12.0, y, w, 27.0), .Find, a.find.what, "Find", T_UI, false, true)
+    let x = at.x + w + 18.0
+    c.tool(t, rect(x, y, 27.0, 27.0), "textformat", .Case, a.find.exact)
+    x += 34.0
+    let n = a.find.hits.len()
+    let note = if a.find.what.is_empty() { "" } else if n == 0 { "No results" } else { "${a.find.at + 1} of $n" }
+    let _ = c.label(rect(x, y, 80.0, 27.0), note, T_SMALL, if n == 0 { t.bad } else { t.dim })
+    x += 76.0
+    c.tool(t, rect(x, y, 27.0, 27.0), "chevron.up", .Do(.FindPrev), false)
+    c.tool(t, rect(x + 28.0, y, 27.0, 27.0), "chevron.down", .Do(.FindNext), false)
+    if a.find.replacing {
+        a.field(mut c, rect(at.x + 12.0, y + 33.0, w, 27.0), .Replace, a.find.with, "Replace with", T_UI, false, true)
+        let _ = c.button(t, at.x + w + 20.0, y + 34.0, 25.0, "", "Replace All", .Do(.ReplaceAll), .Soft)
+    }
+}
+
+// --- side bar -----------------------------------------------------------------------------------------------
+
+priv fn App.paint_side(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.panel))
+    let tabs: [(Side, str); 4] = [(.Files, "folder"), (.Search, "magnifyingglass"), (.Git, "arrow.triangle.branch"), (.Outline, "list.bullet.indent")]
+    let x = at.x + 10.0
+    for (s, icon) in tabs {
+        c.tool(t, rect(x, at.y + 6.0, 30.0, 26.0), icon, .Side(s), a.side == s)
+        if s is .Git && !a.changes.is_empty() {
+            let n = "${a.changes.len()}"
+            let w = c.width(n, T_SMALL_B) + 8.0
+            c.fill(rect(x + 18.0, at.y + 3.0, w, 14.0), t.blood, 7.0)
+            c.label_center(rect(x + 18.0, at.y + 3.0, w, 14.0), n, Type { face: 2, pt: 9.0 }, t.on_blood)
+        }
+        x += 34.0
+    }
+    let body = rect(at.x, at.y + 38.0, at.w - 1.0, at.h - 38.0)
+    match a.side {
+        .Files => a.paint_tree(mut c, body)
+        .Search => a.paint_search(mut c, body)
+        .Git => a.paint_git(mut c, body)
+        .Outline => a.paint_outline(mut c, body)
+    }
+}
+
+priv fn App.head_line(a: App, mut c: Canvas, at: ui.Rect, text: str) { let _ = c.label(rect(at.x + 14.0, at.y, at.w - 28.0, 26.0), text, T_SMALL_B, a.theme.faint) }
+
+/// The letter git shows for a file, and its colour.
+priv fn App.git_mark(a: App, path: str) -> Option<(str, ui.Color)> {
+    let .Some(i) = a.changes.find_index({ f => f.path == path }) else { return .None }
+    let f = a.changes[i]
+    let k = if f.work != ' ' { f.work } else { f.staged }
+    .Some(match k { '?' => ("U", a.theme.good), 'A' => ("A", a.theme.good), 'D' => ("D", a.theme.bad), 'R' => ("R", a.theme.info), 'U' => ("!", a.theme.bad), _ => ("M", a.theme.warn) })
+}
+
+priv fn App.paint_tree(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    a.head_line(mut c, at, if a.root.is_empty() { "NO FOLDER OPEN" } else { std.text.upper(base_name(a.root)) })
+    c.tool(t, rect(at.x + at.w - 58.0, at.y + 1.0, 24.0, 24.0), "doc.badge.plus", .Do(.NewFile), false)
+    c.tool(t, rect(at.x + at.w - 32.0, at.y + 1.0, 24.0, 24.0), "magnifyingglass", .Do(.QuickOpen), false)
+    let list = rect(at.x, at.y + 28.0, at.w, at.h - 28.0)
+    c.layer(list, .None)
+    let rows = a.tree_rows()
+    let content = rows.len().to_f32() * TREE_H + 12.0
+    let off = a.offset(.Side, content, list.h)
+    let first = (off / TREE_H).to_u64()
+    let last = first + (list.h / TREE_H).to_u64() + 2
+    let front = match a.here() { .Some(ix) => a.docs[ix].path.clone(), .None => "" }
+    for i in first..if last < rows.len() { last } else { rows.len() } {
+        let e = rows[i]
+        let y = list.y + i.to_f32() * TREE_H - off
+        let full = a.full(e.path)
+        let r = rect(at.x + 6.0, y, at.w - 12.0, TREE_H)
+        let act: Act = if e.is_dir { .Dir(e.path.clone()) } else { .Open { path: full.clone(), pin: false } }
+        let hot = c.hit(r, act)
+        let on = full == front || (a.focus is .Tree && full == a.tree_at)
+        if on { c.fill(r, t.active, 5.0) } else if hot { c.fill(r, t.hover, 5.0) }
+        let deep = std.text.count(e.path, "/")
+        for k in 0..deep { c.vline(at.x + 19.0 + k.to_f32() * 13.0, y, TREE_H) }
+        let x = at.x + 12.0 + deep.to_f32() * 13.0
+        if e.is_dir { c.icon(rect(x, y, 13.0, TREE_H), if a.open_dirs.contains(e.path) { "chevron.down" } else { "chevron.right" }, 7.5, t.faint) }
+        let ix = x + (if e.is_dir { 15.0 } else { 14.0 })
+        if e.is_dir { c.icon(rect(ix, y, 14.0, TREE_H), "folder.fill", 10.5, t.dim) } else { c.mark(t, rect(ix, y, 14.0, TREE_H), file_icon(e.path)) }
+        let errors: u64 = 0
+        if !e.is_dir { for d in a.diags { if d.path == full && d.severity is .Error { errors += 1 } } }
+        let mark = if e.is_dir { Option<(str, ui.Color)>.None } else { a.git_mark(e.path) }
+        let ink = if errors > 0 { t.bad } else if mark is .Some((_, col)) { col } else if on { t.text } else { t.text.with_alpha(0.82) }
+        let dirty = e.is_dir && a.changes.any({ f => f.path.starts_with("${e.path}/") })
+        let _ = c.label(rect(ix + 20.0, y, at.x + at.w - ix - 46.0, TREE_H), base_name(e.path), T_UI, if dirty { t.warn } else { ink })
+        if errors > 0 { let _ = c.label_right(rect(at.x, y, at.w - 16.0, TREE_H), "$errors", T_SMALL_B, t.bad) } else if mark is .Some((letter, col)) { let _ = c.label_right(rect(at.x, y, at.w - 16.0, TREE_H), letter, T_SMALL_B, col) } else if dirty { c.fill(rect(at.x + at.w - 23.0, y + 9.5, 5.0, 5.0), t.warn, 2.5) }
+    }
+    c.scrollbar(t, list, .Side, content, off)
+}
+
+priv fn App.paint_search(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    a.head_line(mut c, at, "SEARCH")
+    let w = at.w - 24.0
+    a.field(mut c, rect(at.x + 12.0, at.y + 28.0, w, 28.0), .Search, a.search.what, "Search in project", T_UI, false, true)
+    a.field(mut c, rect(at.x + 12.0, at.y + 61.0, w, 28.0), .SearchWith, a.search.with, "Replace with", T_UI, false, true)
+    let y = at.y + 95.0
+    c.tool(t, rect(at.x + 12.0, y, 25.0, 23.0), "textformat", .Case, a.search.exact)
+    c.tool(t, rect(at.x + 39.0, y, 25.0, 23.0), "w.square", .Word, a.search.word)
+    c.tool(t, rect(at.x + 66.0, y, 25.0, 23.0), "asterisk", .Regex, a.search.regex)
+    let n = a.search.found.len()
+    let note = if a.search.busy { "Searching…" } else if a.search.asked.is_empty() { "" } else if n == 0 { "No results" } else { "$n ${if n == 1 { "result" } else { "results" }}" }
+    let _ = c.label_right(rect(at.x, y, at.w - 14.0, 23.0), note, T_SMALL, t.dim)
+    let list = rect(at.x, y + 30.0, at.w, at.h - 125.0)
+    c.layer(list, .None)
+    let heads: u64 = 0
+    let last = ""
+    for f in a.search.found { if f.path != last { heads += 1; last = f.path.clone() } }
+    let content = (n + heads).to_f32() * 23.0 + 10.0
+    let off = a.offset(.Side, content, list.h)
+    let yy = list.y - off
+    last = ""
+    for f in a.search.found {
+        if f.path != last {
+            last = f.path.clone()
+            if yy > list.y - 23.0 && yy < list.y + list.h {
+                c.mark(t, rect(at.x + 12.0, yy, 16.0, 23.0), file_icon(f.path))
+                let nw = c.label(rect(at.x + 33.0, yy, at.w - 45.0, 23.0), base_name(f.path), T_UI_M, t.text)
+                let _ = c.label(rect(at.x + 40.0 + nw, yy, at.w - 52.0 - nw, 23.0), parent_of(a.short(f.path)), T_SMALL, t.faint)
+            }
+            yy += 23.0
+        }
+        if yy > list.y - 23.0 && yy < list.y + list.h {
+            let r = rect(at.x + 6.0, yy, at.w - 12.0, 23.0)
+            if c.hit(r, .At { path: f.path.clone(), line: f.line, col: f.col }) { c.fill(r, t.hover, 5.0) }
+            let line = f.text.trim_start()
+            let cut = f.text.len() - line.len()
+            let ty = Type { face: ui.FACE_MONO, pt: 11.0 }
+            if f.col >= cut && !a.search.asked.starts_with("callers of ") {
+                let lead = c.width(line[0..floor_at(line, f.col - cut)], ty)
+                c.fill(rect(at.x + 33.0 + lead, yy + 4.0, std.f32.min(c.width(a.search.asked, ty), at.w - 45.0 - lead), 15.0), t.match_bg, 3.0)
+            }
+            let _ = c.label(rect(at.x + 33.0, yy, at.w - 45.0, 23.0), line, ty, t.dim)
+        }
+        yy += 23.0
+    }
+    c.scrollbar(t, list, .Side, content, off)
+}
+
+pub fn floor_at(s: str, at: u64) -> u64 { if at > s.len() { s.len() } else { s.floor_char_boundary(at) } }
+
+priv fn App.paint_git(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    a.head_line(mut c, at, "CHANGES")
+    if !a.is_repo {
+        let f = Flow { w: at.w - 28.0 }
+        f.para(c, t, "This folder isn't a git repository. Run `git init` in the terminal to track it.", 0.0, T_UI, t.dim)
+        c.place(t, f, at.x + 14.0, at.y + 30.0)
+        return
+    }
+    c.tool(t, rect(at.x + at.w - 32.0, at.y + 1.0, 24.0, 24.0), "arrow.clockwise", .Do(.GitRefresh), false)
+    a.field(mut c, rect(at.x + 12.0, at.y + 28.0, at.w - 24.0, 66.0), .Commit, a.message, "Commit message", T_UI, true, true)
+    let staged = a.changes.any({ f => f.staged != ' ' && f.staged != '?' })
+    let _ = c.button(t, at.x + 12.0, at.y + 101.0, 26.0, "checkmark", if staged { "Commit Staged" } else { "Commit All" }, .Do(.Commit), .Primary)
+    let ww = c.width("Write", T_UI_M) + 37.0
+    let _ = c.button(t, at.x + at.w - 12.0 - ww, at.y + 101.0, 26.0, "sparkles", "Write", .Do(.CommitMessage), .Soft)
+    let list = rect(at.x, at.y + 136.0, at.w, at.h - 136.0)
+    c.layer(list, .None)
+    let content = (a.changes.len() + 2).to_f32() * TREE_H + 12.0
+    let off = a.offset(.Side, content, list.h)
+    let y = list.y - off
+    for part in 0..2 {
+        let rows: Vec<FileState> = []
+        for f in a.changes { if (part == 0 && f.staged != ' ' && f.staged != '?') || (part == 1 && f.work != ' ') { rows.push(f.clone()) } }
+        if rows.is_empty() { continue }
+        let _ = c.label(rect(at.x + 14.0, y, at.w, TREE_H), if part == 0 { "Staged" } else { "Not staged" }, T_SMALL_B, t.faint)
+        y += TREE_H
+        for f in rows {
+            let r = rect(at.x + 6.0, y, at.w - 12.0, TREE_H)
+            let full = a.full(f.path)
+            let hot = c.hit(r, if f.work == '?' { .Open { path: full, pin: false } } else { .Compare(full) })
+            let over = hot || (c.mouse_y >= y && c.mouse_y < y + TREE_H && inside(r, c.mouse_x, c.mouse_y))
+            if over { c.fill(r, t.hover, 5.0) }
+            c.mark(t, rect(at.x + 12.0, y, 16.0, TREE_H), file_icon(f.path))
+            let room = at.w - (if over { 104.0 } else { 62.0 })
+            let nw = c.label(rect(at.x + 33.0, y, room, TREE_H), base_name(f.path), T_UI, t.text)
+            if room - nw > 30.0 { let _ = c.label(rect(at.x + 40.0 + nw, y, room - nw - 7.0, TREE_H), parent_of(f.path), T_SMALL, t.faint) }
+            if over {
+                if part == 0 { c.tool(t, rect(at.x + at.w - 46.0, y + 1.0, 22.0, 22.0), "minus", .Unstage(f.path.clone()), false) } else {
+                    c.tool(t, rect(at.x + at.w - 46.0, y + 1.0, 22.0, 22.0), "plus", .Stage(f.path.clone()), false)
+                    if f.work != '?' { c.tool(t, rect(at.x + at.w - 68.0, y + 1.0, 22.0, 22.0), "arrow.uturn.backward", .Discard(f.path.clone()), false) }
+                }
+            }
+            if a.git_mark(f.path) is .Some((letter, col)) { let _ = c.label_right(rect(at.x, y, at.w - 14.0, TREE_H), letter, T_SMALL_B, col) }
+            y += TREE_H
+        }
+    }
+    if a.changes.is_empty() { let _ = c.label(rect(at.x + 14.0, y, at.w - 28.0, TREE_H), "Nothing has changed since the last commit", T_UI, t.dim) }
+    c.scrollbar(t, list, .Side, content, off)
+}
+
+priv fn App.paint_outline(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    a.head_line(mut c, at, "OUTLINE")
+    let list = rect(at.x, at.y + 28.0, at.w, at.h - 28.0)
+    c.layer(list, .None)
+    let .Some(ix) = a.here() else { return }
+    let d = a.docs[ix]
+    let content = d.symbols.len().to_f32() * TREE_H + 12.0
+    let off = a.offset(.Side, content, list.h)
+    let line = d.buf.caret().line
+    let cur: u64 = std.u64.MAX
+    for i in 0..d.symbols.len() { if d.symbols[i].line <= line { cur = i } }
+    for i in 0..d.symbols.len() {
+        let y = list.y + i.to_f32() * TREE_H - off
+        if y < list.y - TREE_H || y > list.y + list.h { continue }
+        let s = d.symbols[i]
+        let r = rect(at.x + 6.0, y, at.w - 12.0, TREE_H)
+        let hot = c.hit(r, .At { path: d.path.clone(), line: s.line, col: s.col })
+        if i == cur { c.fill(r, t.active, 5.0) } else if hot { c.fill(r, t.hover, 5.0) }
+        let x = at.x + 14.0 + s.depth.to_f32() * 14.0
+        c.badge(t, rect(x, y, 16.0, TREE_H), s.kind)
+        let nw = c.label(rect(x + 23.0, y, at.x + at.w - x - 35.0, TREE_H), s.name, T_UI, t.text)
+        let left = at.x + at.w - x - 45.0 - nw
+        if left > 30.0 { let _ = c.label(rect(x + 31.0 + nw, y, left, TREE_H), short_detail(s.detail, s.name), T_SMALL, t.faint) }
+    }
+    if d.symbols.is_empty() { let _ = c.label(rect(at.x + 14.0, list.y, at.w - 28.0, TREE_H), "No symbols in this file", T_UI, t.dim) }
+    c.scrollbar(t, list, .Side, content, off)
+}
+
+/// `pub fn orbit.Vec2.plus(a: Vec2) -> Vec2` next to its own name only needs `(a: Vec2) -> Vec2`.
+pub fn short_detail(detail: str, name: str) -> str {
+    match try detail.find(name) { .Ok(i) => detail[i + name.len()..].trim().clone(), .Err(_) => "" }
+}
+
+// --- status bar --------------------------------------------------------------------------------------------------
+
+priv fn App.paint_status(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.base))
+    let x = at.x + 6.0
+    if a.is_repo {
+        let w = c.width(a.branch, T_SMALL) + 28.0
+        if c.hit(rect(x, at.y + 1.0, w, at.h - 1.0), .Side(.Git)) { c.fill(rect(x, at.y + 3.0, w, at.h - 5.0), t.hover, 4.0) }
+        c.icon(rect(x + 5.0, at.y, 14.0, at.h), "arrow.triangle.branch", 9.5, t.dim)
+        let _ = c.label(rect(x + 22.0, at.y, w, at.h), a.branch, T_SMALL, t.dim)
+        x += w + 4.0
+    }
+    let bad: u64 = 0
+    let warn: u64 = 0
+    for d in a.diags { if d.severity is .Error { bad += 1 } else if d.severity is .Warning { warn += 1 } }
+    let pw = c.width("$bad$warn", T_SMALL) + 50.0
+    if c.hit(rect(x, at.y + 1.0, pw, at.h - 1.0), .Do(.Problems)) { c.fill(rect(x, at.y + 3.0, pw, at.h - 5.0), t.hover, 4.0) }
+    c.icon(rect(x + 5.0, at.y, 14.0, at.h), "xmark.circle", 9.5, if bad > 0 { t.bad } else { t.dim })
+    let nx = x + 22.0
+    nx += c.label(rect(nx, at.y, 60.0, at.h), "$bad", T_SMALL, if bad > 0 { t.bad } else { t.dim })
+    c.icon(rect(nx + 5.0, at.y, 14.0, at.h), "exclamationmark.triangle", 9.5, if warn > 0 { t.warn } else { t.dim })
+    let _ = c.label(rect(nx + 21.0, at.y, 60.0, at.h), "$warn", T_SMALL, if warn > 0 { t.warn } else { t.dim })
+    x += pw + 6.0
+    if a.task is .Some(k) {
+        let (note, ink) = match k.code {
+            .None => ("${k.title}…", t.warn)
+            .Some(0) => ("${k.title} finished in ${seconds(k.took)}", t.good)
+            .Some(n) => if n == 130 { ("${k.title} stopped", t.dim) } else { ("${k.title} failed", t.bad) }
+        }
+        let w = c.width(note, T_SMALL) + 12.0
+        let _ = c.hit(rect(x, at.y + 1.0, w, at.h - 1.0), .Do(.Output))
+        let _ = c.label(rect(x + 6.0, at.y, w, at.h), note, T_SMALL, ink)
+    }
+    // From the right: what the caret and the machinery are doing.
+    let r = at.x + at.w - 12.0
+    let ai = if a.ai_ready() { a.model_label() } else { "AI not set up" }
+    r -= c.label_right(rect(at.x, at.y, r - at.x, at.h), ai, T_SMALL, t.dim)
+    c.icon(rect(r - 18.0, at.y, 14.0, at.h), "sparkles", 9.5, if a.chat.busy { t.blood } else { t.dim })
+    r -= 34.0
+    let state = if a.tools.blood.is_empty() { "Blood not found" } else if a.root.is_empty() { "" } else if a.lsp.ready { a.compiler.clone() } else { "Starting…" }
+    if !state.is_empty() {
+        r -= c.label_right(rect(at.x, at.y, r - at.x, at.h), state, T_SMALL, if a.tools.blood.is_empty() { t.bad } else { t.dim })
+        r -= 18.0
+    }
+    if a.here() is .Some(ix) {
+        let d = a.docs[ix]
+        let lang = match d.hl.lang { "" => "text", "json" => "JSON", x => x.clone() }
+        r -= c.label_right(rect(at.x, at.y, r - at.x, at.h), "${std.text.upper(lang[0..1])}${lang[1..]}", T_SMALL, t.dim)
+        r -= 18.0
+        let p = d.buf.caret()
+        let many = d.buf.sels.len()
+        let picked = d.buf.selected()
+        let note = if many > 1 { "$many carets" } else if !picked.is_empty() { "${std.text.char_count(picked)} selected" } else { "Ln ${p.line + 1}, Col ${vis_col(d.buf.lines[p.line], p.col) + 1}" }
+        let w = c.width(note, T_SMALL)
+        let _ = c.hit(rect(r - w - 6.0, at.y + 1.0, w + 12.0, at.h - 1.0), .Do(.GotoLine))
+        let _ = c.label_right(rect(at.x, at.y, r - at.x, at.h), note, T_SMALL, t.dim)
+    }
+}
+
+/// `1.4 s`, or `230 ms` when short.
+pub fn seconds(ns: u64) -> str {
+    let ms = ns / MS
+    if ms < 1000 { return "$ms ms" }
+    "${ms / 1000}.${ms % 1000 / 100} s"
+}
+
+// --- nothing open ----------------------------------------------------------------------------------------------------
+
+priv fn App.paint_welcome(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    c.layer(at, .Some(t.editor))
+    let y = at.y + std.f32.max(at.h / 2.0 - 170.0, 20.0)
+    c.icon(rect(at.x, y, at.w, 54.0), "drop.fill", 44.0, t.blood)
+    c.label_center(rect(at.x, y + 64.0, at.w, 34.0), "Vein", T_HERO, t.text)
+    c.label_center(rect(at.x, y + 98.0, at.w, 22.0), "The editor for Blood, written in Blood", T_BODY, t.dim)
+    if a.root.is_empty() {
+        let bw = c.width("Open Folder", T_UI_M) + 37.0
+        let _ = c.button(t, at.x + (at.w - bw) / 2.0, y + 144.0, 28.0, "folder", "Open Folder", .Do(.OpenFolder), .Primary)
+        return
+    }
+    let rows: [(str, str, Cmd); 6] = [("Go to file", "⌘P", .QuickOpen), ("Ask the agent", "⌘L", .Chat), ("All commands", "⇧⌘P", .Palette), ("Search the project", "⇧⌘F", .Search), ("New file", "⌘N", .NewFile), ("Open a folder", "⌘O", .OpenFolder)]
+    let w: f32 = 280.0
+    let x = at.x + (at.w - w) / 2.0
+    let yy = y + 144.0
+    for (what, keys, cmd) in rows {
+        let r = rect(x, yy, w, 30.0)
+        let hot = c.hit(r, .Do(cmd))
+        if hot { c.fill(r, t.hover, 6.0) }
+        let _ = c.label(rect(x + 12.0, yy, w, 30.0), what, T_BODY, if hot { t.text } else { t.dim })
+        let _ = c.label_right(rect(x, yy, w - 12.0, 30.0), keys, T_UI, t.faint)
+        yy += 30.0
+    }
+}

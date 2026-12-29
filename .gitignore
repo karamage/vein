@@ -1,0 +1,8 @@
+.toolchain/
+.blood/
+/build/
+/dist/
+*.png
+!docs/*.png
+.DS_Store
+!assets/*.png

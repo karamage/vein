@@ -1,0 +1,542 @@
+/// Completion. The language server has none, so Vein works it out from the compiler's symbol map,
+/// the shapes of the project's own types, and a small guess at what type an expression has.
+namespace vein
+
+/// A type's fields, or an enum's variants with what they carry.
+pub struct Shape {
+    pub path: str = ""
+    pub name: str
+    pub is_enum: bool
+    pub parts: Vec<(str, str)>
+}
+
+/// Reads `struct` and `enum` bodies out of source text.
+pub fn scan_shapes(lines: Vec<str>) -> Vec<Shape> {
+    let ns = namespace_of(lines)
+    let out: Vec<Shape> = []
+    let open: Option<Shape> = .None
+    let depth: u64 = 0
+    for raw in lines {
+        let line = match try raw.find("//") { .Ok(i) => raw[0..i].trim(), .Err(_) => raw.trim() }
+        if open is .None {
+            let t = line.clone()
+            if t.starts_with("pub ") { t = t[4..].clone() }
+            if t.starts_with("priv ") { t = t[5..].clone() }
+            if t.starts_with("linear ") { t = t[7..].clone() }
+            let is_enum = t.starts_with("enum ")
+            if !(is_enum || t.starts_with("struct ")) || !t.contains("{") { continue }
+            let head = t[if is_enum { 5 } else { 7 }..].clone()
+            let end = head.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })
+            let name = head[0..end].clone()
+            open = .Some(Shape { name: if ns.is_empty() || name.contains(".") { name } else { "$ns.$name" }, is_enum, parts: [] })
+            depth = 1
+            line = t[((try t.find("{")).ok() ?? 0) + 1..].trim()
+        }
+        if open is .Some(s) {
+            let shape = s.clone()
+            if depth == 1 {
+                for part in split_top(line) {
+                    let p = part.trim()
+                    if p.starts_with("pub ") { p = p[4..].clone() }
+                    if p.starts_with("priv ") { p = p[5..].clone() }
+                    let end = p.skip_bytes(0, { c => is_word(c.to_u32()) })
+                    if end == 0 { continue }
+                    let name = p[0..end].clone()
+                    let rest = p[end..].trim()
+                    if shape.is_enum {
+                        if rest.ends_with("}") && rest.count("{") < rest.count("}") { rest = rest[0..rest.len() - 1].trim() }
+                        shape.parts.push((name, rest))
+                    } else if rest.starts_with(":") {
+                        let ty = rest[1..].trim()
+                        if (try ty.find(" = ")) is .Ok(i) { ty = ty[0..i].clone() }
+                        shape.parts.push((name, ty.trim_matches(", ")))
+                    }
+                }
+            }
+            for c in line.chars() { if c == '{' || c == '(' { depth += 1 } else if (c == '}' || c == ')') && depth > 0 { depth -= 1 } }
+            if depth == 0 {
+                out.push(shape)
+                open = .None
+            } else { open = .Some(shape) }
+        }
+    }
+    out
+}
+
+/// Splits at commas that aren't inside brackets or a closure's bars.
+pub fn split_top(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    let bars = false
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == '(' || c == '{' || c == '[' || c == '<' { depth += 1 }
+        if (c == ')' || c == '}' || c == ']' || (c == '>' && i > 0 && bytes[i - 1] != '-' && bytes[i - 1] != '=')) && depth > 0 { depth -= 1 }
+        if c == '|' && (i == 0 || bytes[i - 1] != '|') && (i + 1 >= bytes.len() || bytes[i + 1] != '|') { bars = !bars }
+        if c == ',' && depth == 0 && !bars { out.push(s[from..i].clone()); from = i + 1 }
+    }
+    if from < s.len() { out.push(s[from..].clone()) }
+    out
+}
+
+/// What a signature returns, or `""`.
+pub fn result_of(sig: str) -> str {
+    let depth: u64 = 0
+    let bytes: [u8] = sig
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let c = bytes[i]
+        if c == '(' || c == '[' { depth += 1 }
+        if (c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        if depth == 0 && c == '-' && bytes[i + 1] == '>' {
+            let r = sig[i + 2..].trim()
+            for stop in [" from ", " needs ", " fails ", " requires ", " ensures ", " where "] {
+                if (try r.find(stop)) is .Ok(k) { r = r[0..k].clone() }
+            }
+            return r.trim()
+        }
+        i += 1
+    }
+    ""
+}
+
+/// The parameters of a signature, without its brackets.
+pub fn params_of(sig: str) -> Vec<str> {
+    let open = match try sig.find("(") { .Ok(i) => i, .Err(_) => return [] }
+    let depth: u64 = 0
+    let bytes: [u8] = sig
+    for i in open..bytes.len() {
+        if bytes[i] == '(' { depth += 1 }
+        if bytes[i] == ')' {
+            depth -= 1
+            if depth == 0 {
+                let out: Vec<str> = []
+                for p in split_top(sig[open + 1..i]) { if !p.trim().is_empty() { out.push(p.trim()) } }
+                return out
+            }
+        }
+    }
+    []
+}
+
+/// `view std.Vec<str>` is a `std.Vec`; `str` keeps its methods in `std.text`.
+pub fn bare_type(ty: str) -> str {
+    let t = ty.trim()
+    for lead in ["mut ", "move ", "view ", "ref "] { if t.starts_with(lead) { t = t[lead.len()..].trim() } }
+    if t.starts_with("[") { return "std.Vec" }
+    if (try t.find("<")) is .Ok(i) { t = t[0..i].clone() }
+    match t {
+        "str" => "std.text"
+        "Vec" | "Option" | "Result" | "Map" | "Set" => "std.$t"
+        _ => t.trim()
+    }
+}
+
+priv fn App.shape(a: App, name: str) -> Option<Shape> {
+    let tail = ".$name"
+    match a.shapes.find_index({ s => s.name == name }) {
+        .Some(i) => .Some(a.shapes[i].clone())
+        .None => match a.shapes.find_index({ s => s.name.ends_with(tail) }) { .Some(i) => .Some(a.shapes[i].clone()), .None => .None }
+    }
+}
+
+/// A signature without `pub fn` and its namespace: `Vec2.plus(a: Vec2, b: Vec2) -> Vec2`.
+pub fn short_sig(sig: str) -> str {
+    let open = (try sig.find("(")).ok() ?? sig.len()
+    let head = sig[0..open].clone()
+    let name = match try head.rfind("fn ") { .Ok(i) => head[i + 3..].clone(), .Err(_) => return sig.clone() }
+    let parts = name.split(".")
+    let k: u64 = 0
+    while k + 1 < parts.len() && parts[k].len() > 0 && std.text.is_ascii_lower(parts[k].byte(0)) { k += 1 }
+    "${std.text.join(Vec.from_fn<str>(parts.len() - k, { i => parts[k + i].clone() }), ".")}${sig[open..]}"
+}
+
+priv fn App.sig_of(a: App, name: str) -> Option<str> {
+    let ns = "${a.space()}.$name"
+    let std_name = "std.$name"
+    for k in a.known { if k.name == name || k.name == ns { return .Some(k.sig.clone()) } }
+    for k in a.known_std { if k.name == name || k.name == std_name { return .Some(k.sig.clone()) } }
+    .None
+}
+
+/// Namespace of the file in front.
+priv fn App.space(a: App) -> str {
+    match a.here() { .Some(i) => namespace_of(a.docs[i].buf.lines), .None => "" }
+}
+
+/// A guess at the type of a dotted expression at a position; `""` when nothing fits.
+pub fn App.type_of(a: App, ix: u64, at: Pos, expr: str) -> str {
+    let steps = split_steps(expr)
+    if steps.is_empty() { return "" }
+    let ty = a.type_of_name(ix, at, steps[0])
+    let from: u64 = 1
+    if ty.is_empty() {
+        // Not a value: a path such as `std.Vec.new()` or `Buffer.new("")`.
+        let path = steps[0].clone()
+        while from <= steps.len() {
+            if path.ends_with("()") {
+                if a.sig_of(path[0..path.len() - 2]) is .Some(sig) { ty = result_of(sig); break }
+                return ""
+            }
+            if from == steps.len() { return "" }
+            path = "$path.${steps[from]}"
+            from += 1
+        }
+    }
+    for i in from..steps.len() {
+        if ty.is_empty() { return "" }
+        let owner = bare_type(ty)
+        let step = steps[i]
+        if step == "[]" { ty = inner_of(ty); continue }
+        if step.ends_with("()") {
+            ty = match a.sig_of("$owner.${step[0..step.len() - 2]}") {
+                .Some(sig) => {
+                    let r = result_of(sig)
+                    if r == "T" || r == "Option<T>" || r == "std.Option<T>" { inner_of(ty) } else { r }
+                }
+                .None => ""
+            }
+            continue
+        }
+        let next = ""
+        if a.shape(owner) is .Some(s) { for (name, t) in s.parts { if name == step { next = t.clone() } } }
+        ty = next
+    }
+    ty
+}
+
+/// `Vec<T>` and `[T]` hold `T`.
+priv fn inner_of(ty: str) -> str {
+    let t = ty.trim()
+    if t.starts_with("[") { return std.text.replace(t[1..].clone(), "]", "") }
+    match try t.find("<") { .Ok(i) => if t.ends_with(">") { t[i + 1..t.len() - 1].clone() } else { "" }, .Err(_) => "" }
+}
+
+/// `a.b[i].c(x)` in steps: `a`, `b`, `[]`, `c()`.
+pub fn split_steps(expr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let depth: u64 = 0
+    for c in expr.chars() {
+        if depth > 0 {
+            if c == '(' || c == '[' { depth += 1 }
+            if c == ')' || c == ']' { depth -= 1 }
+            continue
+        }
+        if c == '(' { word.push("()"); depth = 1; continue }
+        if c == '[' { if !word.is_empty() { out.push(word.clone()) }; word = "[]"; depth = 1; continue }
+        if c == '.' { if !word.is_empty() { out.push(word.clone()) }; word = ""; continue }
+        word.push_scalar(c)
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// Looks up the file from `at` for where a name was introduced.
+priv fn App.type_of_name(a: App, ix: u64, at: Pos, name: str) -> str {
+    let lines = a.docs[ix].buf.lines.view_of()
+    let let_eq = "let $name = "
+    let typed = "$name: "
+    let i = at.line + 1
+    let left: u64 = 400
+    while i > 0 && left > 0 {
+        i -= 1
+        left -= 1
+        let l = lines[i].clone()
+        if (try l.find("let $name: ")) is .Ok(k) {
+            let t = l[k + name.len() + 6..].clone()
+            return match try t.find(" = ") { .Ok(e) => t[0..e].clone(), .Err(_) => t }
+        }
+        if (try l.find(let_eq)) is .Ok(k) { return a.type_of_value(ix, Pos.at(i, 0), l[k + let_eq.len()..].trim()) }
+        if (try l.find("for $name in ")) is .Ok(k) {
+            let src = l[k + name.len() + 8..].trim().trim_matches("{ ")
+            return if src.contains("..") { "u64" } else { inner_of(a.type_of(ix, Pos.at(i, 0), src)) }
+        }
+        let is_fn = l.starts_with("fn ") || l.starts_with("pub fn ") || l.starts_with("priv fn ") || l.starts_with("test ")
+        if is_fn {
+            for p in params_of(l) {
+                let bare = p.clone()
+                for lead in ["mut ", "move "] { if bare.starts_with(lead) { bare = bare[lead.len()..].clone() } }
+                if bare.starts_with(typed) { return bare[typed.len()..].clone() }
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn App.type_of_value(a: App, ix: u64, at: Pos, value: str) -> str {
+    if value.starts_with("\"") { return "str" }
+    if value.starts_with("[") { return "std.Vec" }
+    if value == "true" || value == "false" { return "bool" }
+    if value.starts_with(".") || value.is_empty() { return "" }
+    let c = value.scalar_at(0)
+    if c >= '0' && c <= '9' { return "u64" }
+    let end = value.skip_bytes(0, { b => is_word(b.to_u32()) || b == '.' })
+    let head = value[0..end].clone()
+    // `Name { field: … }` builds a `Name`.
+    if value[end..].trim_start().starts_with("{") && head.scalar_at(0) >= 'A' && head.scalar_at(0) <= 'Z' { return head }
+    let whole = value.clone()
+    for stop in [" ?? ", " + ", " == ", " { ", " && ", " || "] { if (try whole.find(stop)) is .Ok(k) { whole = whole[0..k].clone() } }
+    a.type_of(ix, at, whole)
+}
+
+/// The expression that ends right before `col`.
+pub fn receiver_before(line: str, col: u64) -> str {
+    let bytes: [u8] = line
+    let i = col
+    let depth: u64 = 0
+    while i > 0 {
+        let c = bytes[i - 1]
+        if c == ')' || c == ']' { depth += 1; i -= 1; continue }
+        if c == '(' || c == '[' {
+            if depth == 0 { break }
+            depth -= 1
+            i -= 1
+            continue
+        }
+        if depth > 0 || is_word(c.to_u32()) || c == '.' { i -= 1; continue }
+        break
+    }
+    line[i..col].clone()
+}
+
+pub const KEYWORDS: [str; 39] = [
+    "namespace", "pub", "priv", "fn", "struct", "enum", "trait", "impl", "service", "layer", "const", "type", "let", "if", "else", "match", "while",
+    "for", "in", "loop", "return", "break", "continue", "mut", "move", "view", "needs", "fails", "provide", "try", "fail", "defer", "errdefer", "test",
+    "assert", "true", "false", "requires", "ensures",
+]
+
+pub const SNIPPETS: [(str, str, str); 9] = [
+    ("fn", "function", "fn $0() {\n}"),
+    ("test", "test block", "test \"$0\" {\n}"),
+    ("match", "match on a value", "match $0 {\n}"),
+    ("for", "loop over a range", "for i in 0..$0 {\n}"),
+    ("struct", "struct", "pub struct $0 {\n}"),
+    ("enum", "enum", "pub enum $0 {\n}"),
+    ("if", "branch", "if $0 {\n}"),
+    ("while", "loop while true", "while $0 {\n}"),
+    ("main", "entry point", "pub fn main() -> u8 needs { std.sys.Stdio } {\n    $0\n    0\n}"),
+]
+
+/// Opens, refreshes or closes the suggestion list for the caret in document `ix`.
+pub fn App.complete(mut a: App, ix: u64, asked: bool) {
+    let d = a.docs[ix]
+    let p = d.buf.caret()
+    let is_blood = d.path.ends_with(".blood") || d.hl.lang == "blood"
+    if d.buf.sels.len() > 1 || !d.buf.main().is_point() || d.hl.is_prose(p) { a.suggest = .None; return }
+    let line = d.buf.lines[p.line].clone()
+    let word = d.buf.prefix_at(p)
+    let start = p.col - word.len()
+    let after_dot = start > 0 && line.byte(start - 1) == '.'
+    if !asked && !after_dot && word.is_empty() { a.suggest = .None; return }
+    if !word.is_empty() && std.text.is_ascii_digit(word.byte(0)) { a.suggest = .None; return }
+    let pool: Vec<Suggestion> = []
+    if after_dot && is_blood {
+        let recv = receiver_before(line, start - 1)
+        if recv.is_empty() { a.offer_variants(ix, p, mut pool) } else { a.offer_members(ix, p, recv, mut pool) }
+    } else {
+        if is_blood { a.offer_names(ix, word, mut pool) }
+        offer_words(a.docs[ix].buf, p, word, mut pool)
+    }
+    let items = rank(move pool, word)
+    // One suggestion that is exactly what's typed says nothing.
+    if items.is_empty() || (items.len() == 1 && items[0].insert == word) { a.suggest = .None } else {
+        a.suggest = .Some(Suggest { from: Pos.at(p.line, start), items })
+        a.scroll[Region.Suggest.index()] = 0.0
+    }
+    a.stale = true
+}
+
+priv fn rank(move pool: Vec<Suggestion>, word: str) -> Vec<Suggestion> {
+    let m = fuzzy.Matcher.new(.Smart)
+    let seen: Map<str, u64> = Map.new()
+    let out: Vec<Suggestion> = []
+    for s in move pool {
+        let key = "${s.label}|${s.kind}"
+        if seen.contains(key) { continue }
+        seen.insert(key, 1)
+        if !word.is_empty() {
+            let .Some(score) = m.score_only(word, s.label) else { continue }
+            // Nobody types a word's middle; the first letter has to fit.
+            let first = s.label.starts_with(word[0..1]) || s.label.contains("_${word[0..1]}") || s.label.contains(".${word[0..1]}") || s.label.lower().starts_with(word[0..1].lower())
+            if !first { continue }
+            s.score += score * 4
+            if s.label.starts_with(word) { s.score += 60 }
+            if s.label == word { s.score += 40 }
+        }
+        out.push(s)
+    }
+    out.sort_by { x, y =>
+        if x.score != y.score { if x.score > y.score { .Less } else { .Greater } } else if x.label.len() != y.label.len() { if x.label.len() < y.label.len() { .Less } else { .Greater } } else { x.label.cmp(y.label) }
+    }
+    out.truncate(200)
+    out
+}
+
+/// What typing a function's name should write: brackets, and the caret between them if it takes anything.
+priv fn call_text(name: str, sig: str, is_method: bool) -> str {
+    let ps = params_of(sig)
+    if ps.len() > (if is_method { 1 } else { 0 }) { "$name($0)" } else { "$name()" }
+}
+
+priv fn App.offer_members(a: App, ix: u64, at: Pos, recv: str, mut out: Vec<Suggestion>) {
+    // First as a path: everything named `recv.something`.
+    let ns = a.space()
+    let before = out.len()
+    for lead in ["$recv.", "$ns.$recv.", "std.$recv."] {
+        for k in a.known { push_member(k, lead, false, mut out) }
+        for k in a.known_std { push_member(k, lead, false, mut out) }
+        if out.len() > before { break }
+    }
+    if a.shape(recv) is .Some(s) && s.is_enum { push_variants(s, 80, mut out) }
+    // Then as a value of some type.
+    let ty = a.type_of(ix, at, recv)
+    if ty.is_empty() { return }
+    let owner = bare_type(ty)
+    if a.shape(owner) is .Some(s) {
+        if !s.is_enum { for (name, t) in s.parts { out.push(Suggestion { label: name.clone(), detail: t.clone(), kind: "field", insert: name.clone(), score: 90 }) } }
+        owner = s.name.clone()
+    }
+    let lead = "$owner."
+    for k in a.known { push_member(k, lead, true, mut out) }
+    for k in a.known_std { push_member(k, lead, true, mut out) }
+}
+
+priv fn push_member(k: Known, lead: str, method: bool, mut out: Vec<Suggestion>) {
+    if !k.name.starts_with(lead) || k.name.len() == lead.len() { return }
+    let rest = k.name[lead.len()..].clone()
+    if rest.contains(".") {
+        // Show the next step of a longer path once.
+        if method { return }
+        let step = rest[0..(try rest.find(".")).ok() ?? rest.len()].clone()
+        out.push(Suggestion { label: step.clone(), detail: "", kind: "module", insert: step, score: 20 })
+        return
+    }
+    if method {
+        if k.kind != "fn" { return }
+        let ps = params_of(k.sig)
+        // Only functions whose first parameter could be the receiver are methods.
+        if ps.is_empty() || !takes_self(ps[0], lead) { return }
+    }
+    let insert = if k.kind == "fn" { call_text(rest, k.sig, method) } else { rest.clone() }
+    out.push(Suggestion { label: rest, detail: k.sig.clone(), kind: k.kind.clone(), insert, score: if method { 60 } else { 40 } })
+}
+
+priv fn takes_self(param: str, lead: str) -> bool {
+    let ty = match try param.find(": ") { .Ok(i) => bare_type(param[i + 2..]), .Err(_) => return false }
+    let owner = lead[0..lead.len() - 1].clone()
+    ty == owner || owner.ends_with(".$ty") || (owner == "std.Vec" && param.contains(": [")) || ty.ends_with(".${base_after_dot(owner)}")
+}
+
+priv fn base_after_dot(s: str) -> str { match try s.rfind(".") { .Ok(i) => s[i + 1..].clone(), .Err(_) => s.clone() } }
+
+priv fn push_variants(s: Shape, score: i64, mut out: Vec<Suggestion>) {
+    for (name, carries) in s.parts {
+        let insert = if carries.starts_with("(") { "$name($0)" } else if carries.starts_with("{") { "$name { $0 }" } else { name.clone() }
+        out.push(Suggestion { label: name.clone(), detail: "${s.name}${if carries.is_empty() { "" } else { " $carries" }}", kind: "variant", insert, score })
+    }
+}
+
+/// After a bare dot: the variants of the enum being matched on, then every enum in the project.
+priv fn App.offer_variants(a: App, ix: u64, at: Pos, mut out: Vec<Suggestion>) {
+    let want = ""
+    let open = a.docs[ix].buf.match_back(at)
+    if open is .Some(p) {
+        let l = a.docs[ix].buf.lines[p.line][0..p.col].clone()
+        if (try l.rfind("match ")) is .Ok(i) { want = bare_type(a.type_of(ix, p, l[i + 6..].trim())) }
+    }
+    if !want.is_empty() { if a.shape(want) is .Some(s) && s.is_enum { push_variants(s, 200, mut out) } }
+    for (raw, carries) in [("Some", "(T)"), ("None", ""), ("Ok", "(T)"), ("Err", "(E)")] {
+        let name = raw.clone()
+        out.push(Suggestion { label: name.clone(), detail: "std.${if name == "Some" || name == "None" { "Option" } else { "Result" }}", kind: "variant", insert: if carries.is_empty() { name.clone() } else { "$name($0)" }, score: 70 })
+    }
+    for s in a.shapes { if s.is_enum { push_variants(s, 30, mut out) } }
+}
+
+priv fn App.offer_names(a: App, ix: u64, word: str, mut out: Vec<Suggestion>) {
+    let ns = "${a.space()}."
+    for k in KEYWORDS { out.push(Suggestion { label: k.clone(), detail: "", kind: "keyword", insert: k.clone(), score: 30 }) }
+    for (label, detail, insert) in SNIPPETS { out.push(Suggestion { label: label.clone(), detail: detail.clone(), kind: "snippet", insert: insert.clone(), score: 34 }) }
+    for k in a.known {
+        if k.name.starts_with(ns) && !k.name[ns.len()..].contains(".") {
+            let short = k.name[ns.len()..].clone()
+            out.push(Suggestion { label: short.clone(), detail: k.sig.clone(), kind: k.kind.clone(), insert: if k.kind == "fn" { call_text(short, k.sig, false) } else { short.clone() }, score: 50 })
+        }
+    }
+    if word.is_empty() { return }
+    for k in a.known_std {
+        if k.kind == "fn" || !k.name.starts_with("std.") { continue }
+        let short = k.name[4..].clone()
+        if !short.contains(".") { out.push(Suggestion { label: short.clone(), detail: k.sig.clone(), kind: k.kind.clone(), insert: short, score: 12 }) }
+    }
+    let spaces: Map<str, u64> = Map.new()
+    for k in a.known { if (try k.name.find(".")) is .Ok(i) { spaces.insert(k.name[0..i].clone(), 1) } }
+    spaces.insert("std", 1)
+    for s in spaces.keys() { out.push(Suggestion { label: s.clone(), detail: "namespace", kind: "module", insert: s.clone(), score: 25 }) }
+}
+
+/// Words already in the file, nearest first.
+priv fn offer_words(b: Buffer, at: Pos, word: str, mut out: Vec<Suggestion>) {
+    if word.len() < 2 { return }
+    let from = if at.line > 300 { at.line - 300 } else { 0 }
+    let to = if at.line + 300 < b.lines.len() { at.line + 300 } else { b.lines.len() }
+    let first = std.text.ascii_lower(word.byte(0))
+    for i in from..to {
+        let bytes: [u8] = b.lines[i]
+        let k: u64 = 0
+        while k < bytes.len() {
+            if !is_word(bytes[k].to_u32()) { k += 1; continue }
+            let s = k
+            while k < bytes.len() && is_word(bytes[k].to_u32()) { k += 1 }
+            if k - s < 3 || std.text.ascii_lower(bytes[s]) != first || (i == at.line && s < at.col && k >= at.col) { continue }
+            let far = if i > at.line { i - at.line } else { at.line - i }
+            let w = b.lines[i][s..k].clone()
+            if has(KEYWORDS, w) { continue }
+            out.push(Suggestion { label: w.clone(), detail: "", kind: "word", insert: w, score: if far < 40 { 44 } else { 22 } })
+        }
+    }
+}
+
+/// Puts the chosen suggestion into the text.
+pub fn App.take_suggestion(mut a: App, ix: u64, which: u64) {
+    let .Some(s) = a.suggest.clone() else { return }
+    if which >= s.items.len() { return }
+    let item = s.items[which].clone()
+    a.suggest = .None
+    let p = a.docs[ix].buf.caret()
+    let line = a.docs[ix].buf.lines[p.line].clone()
+    let base = " ".repeat(indent_of(line))
+    let text = item.insert.replace("\n", "\n$base")
+    // Brackets that are already there aren't written twice.
+    if p.col < line.len() && line.byte(p.col) == '(' && text.contains("(") { text = text[0..(try text.find("(")).ok() ?? 0].clone() }
+    let mark = try text.find("$0")
+    let clean = text.replace("$0", "")
+    a.docs[ix].buf.replace(s.from, p, clean)
+    if mark is .Ok(i) { a.docs[ix].buf.sels = [Sel.point(end_of(s.from, clean[0..i]))] }
+    a.typed_at = a.now
+    if text.contains(".") || text.contains("($0)") { a.timers.complete = 0 }
+    a.edited(ix)
+}
+
+/// The call the caret is inside of: its signature, and which argument.
+pub fn App.signature(a: App, ix: u64) -> Option<(str, u64)> {
+    let d = a.docs[ix]
+    if !d.path.ends_with(".blood") || d.hl.is_prose(d.buf.caret()) { return .None }
+    let p = d.buf.caret()
+    let .Some(open) = d.buf.match_back(p) else { return .None }
+    if open.line + 6 < p.line || d.buf.lines[open.line].byte(open.col) != '(' || open.col == 0 { return .None }
+    let callee = receiver_before(d.buf.lines[open.line], open.col)
+    if callee.is_empty() || callee.len() > open.col || d.buf.lines[open.line][0..open.col - callee.len()].trim_end().ends_with("fn") { return .None }
+    let arg = split_top(d.buf.slice(Pos.at(open.line, open.col + 1), p)).len()
+    let which = if arg > 0 { arg - 1 } else { 0 }
+    if d.buf.slice(open, p).trim().ends_with(",") { which += 1 }
+    if a.sig_of(callee) is .Some(sig) { return .Some((sig, which)) }
+    let dot = match try callee.rfind(".") { .Ok(i) => i, .Err(_) => return .None }
+    let ty = bare_type(a.type_of(ix, p, callee[0..dot]))
+    if ty.is_empty() { return .None }
+    // The receiver is written before the dot, so the arguments start one later.
+    a.sig_of("$ty.${callee[dot + 1..]}").map { move sig => (sig, which + 1) }
+}

@@ -1,0 +1,17 @@
+# Undoing everything puts the file back.
+wait 900
+open src/vec2.blood 12 1
+key ⌘L
+type Add a unit method to Vec2
+key ⏎
+wait 4000
+expect 1 file changed
+click 1328 728
+wait 600
+absent unit(a: Vec2)
+absent 1 file changed
+type FAILHARD
+key ⏎
+wait 800
+expect Credit balance is too low
+wait 10

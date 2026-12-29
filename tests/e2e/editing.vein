@@ -1,0 +1,27 @@
+# Real events through the window: open a file, type, save, and use the shell.
+wait 900
+post 7 1 112 0
+wait 100
+real vec2
+wait 200
+post 7 0 13 0
+wait 300
+real // hi there 
+wait 200
+expect // hi there namespace orbit
+post 7 1 115 0
+wait 500
+key ⌘Z
+key ⌘Z
+key ⌘Z
+key ⌘Z
+expect namespace orbit
+absent hi there
+key ⌘S
+post 7 8 96 0
+wait 1500
+real echo $((40 + 2))
+post 7 0 13 0
+wait 700
+expect 42
+wait 10

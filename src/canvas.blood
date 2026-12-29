@@ -1,0 +1,291 @@
+/// The display list. Vein paints itself into a `Canvas` as plain data, once per change; the window
+/// replays it and the pointer is tested against the hit areas it recorded. Nothing here needs a
+/// window, so a test can paint a frame, look something up and click it.
+namespace vein
+
+/// A face and a size.
+@derive(Copy, Eq)
+pub struct Type {
+    pub face: u8
+    pub pt: f32
+}
+
+/// Registered at start-up over the two monospaced styles the toolkit has no constant for.
+pub const FACE_MONO_BOLD: u8 = 16
+pub const FACE_MONO_ITALIC: u8 = 17
+
+pub const T_UI: Type = Type { face: 0, pt: 12.5 }
+pub const T_UI_M: Type = Type { face: 1, pt: 12.5 }
+pub const T_UI_B: Type = Type { face: 2, pt: 12.5 }
+pub const T_SMALL: Type = Type { face: 0, pt: 11.0 }
+pub const T_SMALL_B: Type = Type { face: 2, pt: 11.0 }
+pub const T_BODY: Type = Type { face: 0, pt: 13.0 }
+/// The box at the top of a palette.
+pub const T_INPUT: Type = Type { face: 0, pt: 14.0 }
+pub const T_BODY_B: Type = Type { face: 2, pt: 13.0 }
+pub const T_TITLE: Type = Type { face: 2, pt: 15.0 }
+pub const T_HERO: Type = Type { face: 2, pt: 26.0 }
+
+pub const UI_TYPES: [Type; 10] = [T_UI, T_UI_M, T_UI_B, T_SMALL, T_SMALL_B, T_BODY, T_BODY_B, T_TITLE, T_HERO, T_INPUT]
+
+@derive(Copy, Eq)
+pub enum Pointer { Arrow, Hand, Beam, Horizontal, Vertical }
+
+pub struct TextOp {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub ty: Type
+    pub color: ui.Color
+}
+
+pub struct IconOp {
+    pub name: str
+    pub x: f32
+    pub y: f32
+    pub box_pt: f32
+    pub pt: f32
+    pub color: ui.Color
+}
+
+/// One clipped sheet. Inside a layer rectangles go under text and text under icons; layers stack.
+pub struct Layer {
+    pub clip: ui.Rect
+    pub bg: Option<ui.Color> = .None
+    pub radius: f32 = 0.0
+    pub floating: bool = false
+    pub rects: Vec<ui.PaintRect> = []
+    pub texts: Vec<TextOp> = []
+    pub icons: Vec<IconOp> = []
+}
+
+pub struct Hit {
+    pub at: ui.Rect
+    pub act: Act
+    pub pointer: Pointer
+}
+
+/// Advance widths of ASCII in one type style; everything else is an em wide.
+pub struct WidthTable {
+    pub ty: Type
+    pub widths: Vec<f32>
+}
+
+/// Something that scrolls, and how tall (or wide) what's in it is.
+pub struct Area {
+    pub at: ui.Rect
+    pub zone: Region
+    pub content: f32
+}
+
+/// A text field as painted, to turn a click into a caret.
+pub struct FieldArea {
+    pub at: ui.Rect
+    pub focus: Focus
+    pub rows: Vec<Row>
+    pub ty: Type
+}
+
+pub struct Canvas {
+    pub areas: Vec<Area> = []
+    pub fields: Vec<FieldArea> = []
+    /// Where the focused caret was painted, for the input method.
+    pub ime: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 16.0 }
+    pub layers: Vec<Layer> = []
+    pub hits: Vec<Hit> = []
+    pub tables: Vec<WidthTable> = []
+    /// Width of one cell of the code font, and the text size it belongs to.
+    pub cell: f32 = 7.8
+    pub code_pt: f32 = 13.0
+    pub mouse_x: f32 = -1.0
+    pub mouse_y: f32 = -1.0
+    /// The hit area under the pointer in the frame before this one.
+    pub hot: Option<ui.Rect> = .None
+    pub line: ui.Color = ui.Color.clear()
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect { x, y, w: if w > 0.0 { w } else { 0.0 }, h: if h > 0.0 { h } else { 0.0 } } }
+
+pub fn inside(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+pub fn inset(r: ui.Rect, dx: f32, dy: f32) -> ui.Rect { rect(r.x + dx, r.y + dy, r.w - dx * 2.0, r.h - dy * 2.0) }
+
+pub fn overlap(a: ui.Rect, b: ui.Rect) -> ui.Rect {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    rect(x, y, std.f32.min(a.x + a.w, b.x + b.w) - x, std.f32.min(a.y + a.h, b.y + b.h) - y)
+}
+
+pub fn Canvas.begin(mut c: Canvas) {
+    c.layers.clear()
+    c.hits.clear()
+    c.areas.clear()
+    c.fields.clear()
+}
+
+pub fn Canvas.layer(mut c: Canvas, clip: ui.Rect, bg: Option<ui.Color>) { c.layers.push(Layer { clip, bg }) }
+
+/// A panel above everything so far: rounded, outlined, with a shadow.
+pub fn Canvas.float(mut c: Canvas, at: ui.Rect, bg: ui.Color, radius: f32) {
+    c.layers.push(Layer { clip: at, bg: .Some(bg), radius, floating: true })
+}
+
+pub fn Canvas.fill(mut c: Canvas, at: ui.Rect, color: ui.Color, radius: f32 = 0.0) {
+    if at.w <= 0.0 || at.h <= 0.0 { return }
+    c.layers[c.layers.len() - 1].rects.push(ui.PaintRect { at, fill: color, radius })
+}
+
+pub fn Canvas.outline(mut c: Canvas, at: ui.Rect, fill: ui.Color, border: ui.Color, radius: f32) {
+    if at.w <= 0.0 || at.h <= 0.0 { return }
+    c.layers[c.layers.len() - 1].rects.push(ui.PaintRect { at, fill, radius, border_w: 1.0, border_color: border })
+}
+
+pub fn Canvas.hline(mut c: Canvas, x: f32, y: f32, w: f32) {
+    let color = c.line
+    c.fill(rect(x, y, w, 1.0), color)
+}
+
+pub fn Canvas.vline(mut c: Canvas, x: f32, y: f32, h: f32) {
+    let color = c.line
+    c.fill(rect(x, y, 1.0, h), color)
+}
+
+/// Text with its line box starting at `y`.
+pub fn Canvas.text(mut c: Canvas, x: f32, y: f32, text: str, ty: Type, color: ui.Color) {
+    if text.is_empty() { return }
+    let clip = c.layers[c.layers.len() - 1].clip
+    if y > clip.y + clip.h || y + ty.pt * 2.0 < clip.y || x > clip.x + clip.w { return }
+    c.layers[c.layers.len() - 1].texts.push(TextOp { text: text.clone(), x, y, ty, color })
+}
+
+pub fn line_box(ty: Type) -> f32 { ty.pt * 1.21 }
+
+/// Text centred on the rectangle's height, cut with an ellipsis at its right edge. Returns its width.
+pub fn Canvas.label(mut c: Canvas, at: ui.Rect, text: str, ty: Type, color: ui.Color) -> f32 {
+    let s = c.elide(text, ty, at.w)
+    c.text(at.x, at.y + (at.h - line_box(ty)) / 2.0, s, ty, color)
+    c.width(s, ty)
+}
+
+pub fn Canvas.label_center(mut c: Canvas, at: ui.Rect, text: str, ty: Type, color: ui.Color) {
+    let w = c.width(text, ty)
+    let _ = c.label(rect(at.x + std.f32.max((at.w - w) / 2.0, 0.0), at.y, at.w, at.h), text, ty, color)
+}
+
+pub fn Canvas.label_right(mut c: Canvas, at: ui.Rect, text: str, ty: Type, color: ui.Color) -> f32 {
+    let w = c.width(text, ty)
+    let _ = c.label(rect(at.x + at.w - w, at.y, w + 1.0, at.h), text, ty, color)
+    w
+}
+
+/// An SF Symbol centred in `at`.
+pub fn Canvas.icon(mut c: Canvas, at: ui.Rect, name: str, pt: f32, color: ui.Color) {
+    let b = pt + 6.0
+    c.layers[c.layers.len() - 1].icons.push(IconOp { name: name.clone(), x: at.x + (at.w - b) / 2.0, y: at.y + (at.h - b) / 2.0, box_pt: b, pt, color })
+}
+
+/// Makes an area clickable and says whether the pointer is on it. Later areas win over earlier ones.
+pub fn Canvas.hit(mut c: Canvas, at: ui.Rect, move act: Act, pointer: Pointer = .Hand) -> bool {
+    let seen = overlap(at, c.layers[c.layers.len() - 1].clip)
+    if seen.w <= 0.0 || seen.h <= 0.0 { return false }
+    c.hits.push(Hit { at: seen, act, pointer })
+    same_rect(c.hot, seen)
+}
+
+priv fn same_rect(a: Option<ui.Rect>, b: ui.Rect) -> bool {
+    match a { .Some(r) => r.x == b.x && r.y == b.y && r.w == b.w && r.h == b.h, .None => false }
+}
+
+pub fn Canvas.find_hit(c: Canvas, x: f32, y: f32) -> Option<u64> {
+    let i = c.hits.len()
+    while i > 0 {
+        i -= 1
+        if inside(c.hits[i].at, x, y) { return .Some(i) }
+    }
+    .None
+}
+
+/// Re-reads what the pointer is on. True when that changed, so the frame needs painting again.
+pub fn Canvas.track(mut c: Canvas) -> bool {
+    let next: Option<ui.Rect> = c.find_hit(c.mouse_x, c.mouse_y).map { move i => c.hits[i].at }
+    let same = match next { .Some(r) => same_rect(c.hot, r), .None => c.hot is .None }
+    c.hot = next
+    !same
+}
+
+// --- measuring ---------------------------------------------------------------------------------
+
+pub fn Canvas.width(c: Canvas, text: str, ty: Type) -> f32 {
+    if ty.face == ui.FACE_MONO || ty.face >= FACE_MONO_BOLD { return vis_col(text, text.len()).to_f32() * c.cell * ty.pt / c.code_pt }
+    // A size that wasn't measured is scaled from one in the same face.
+    let table = c.tables.find_index({ t => t.ty == ty })
+    if table is .None { table = c.tables.find_index({ t => t.ty.face == ty.face }) }
+    let scale: f32 = match table { .Some(i) => ty.pt / c.tables[i].ty.pt, .None => 1.0 }
+    let sum: f32 = 0.0
+    for ch in text.chars() {
+        sum += if ch >= 32 && ch < 127 {
+            match table { .Some(i) => c.tables[i].widths[ch.to_u64() - 32] * scale, .None => ty.pt * 0.54 }
+        } else if ch == 0x2318 || ch == 0x2303 || ch == 0x2325 { ty.pt * 0.92 } else if ch == 0x21E7 || ch == 0x23CE || ch == 0x232B { ty.pt * 0.98 } else if ch == 0x2026 { ty.pt * 0.8 } else if ch < 0x2000 { ty.pt * 0.58 } else { ty.pt * ui.tokens.scalar_width(ch).to_f32() / 2.0 }
+    }
+    sum
+}
+
+pub fn Canvas.elide(c: Canvas, text: str, ty: Type, max: f32) -> str {
+    if c.width(text, ty) <= max { return text.clone() }
+    let out = ""
+    let room = max - ty.pt * 0.8
+    let used: f32 = 0.0
+    for ch in text.chars() {
+        let one = std.text.from_scalar(ch)
+        used += c.width(one, ty)
+        if used > room { break }
+        out.push(one)
+    }
+    out.push("…")
+    out
+}
+
+/// Breaks each line into rows that fit, at spaces where there are any.
+pub fn Canvas.wrap(c: Canvas, lines: Vec<str>, ty: Type, max: f32) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let from: u64 = 0
+        let at: u64 = 0
+        let used: f32 = 0.0
+        let space: u64 = 0
+        while at < line.len() {
+            let d = std.text.decode_char(line, at)
+            let w = c.width(std.text.from_scalar(d.c), ty)
+            if used + w > max && at > from {
+                let cut = if space > from { space } else { at }
+                out.push(Row { line: i, from, to: cut })
+                from = cut
+                at = cut
+                used = 0.0
+                space = 0
+                continue
+            }
+            used += w
+            at += d.len
+            // Japanese breaks anywhere, everything else after a space.
+            if d.c == ' ' || d.c >= 0x3000 { space = at }
+        }
+        out.push(Row { line: i, from, to: line.len() })
+    }
+    out
+}
+
+/// The byte of `line[from..to]` nearest to `x`.
+pub fn Canvas.byte_at(c: Canvas, line: str, from: u64, to: u64, ty: Type, x: f32) -> u64 {
+    let used: f32 = 0.0
+    let at = from
+    while at < to {
+        let d = std.text.decode_char(line, at)
+        let w = c.width(std.text.from_scalar(d.c), ty)
+        if x < used + w / 2.0 { return at }
+        used += w
+        at += d.len
+    }
+    to
+}

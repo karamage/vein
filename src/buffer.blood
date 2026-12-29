@@ -1,0 +1,965 @@
+/// The text engine: lines of UTF-8, any number of selections, grouped undo.
+/// Pure. Every edit goes through `Buffer.splice`, which records its inverse.
+namespace vein
+
+/// A byte position. `col` is a byte offset into the line, always on a character boundary.
+@derive(Copy, Eq, Show)
+pub struct Pos {
+    pub line: u64 = 0
+    pub col: u64 = 0
+}
+
+pub fn Pos.at(line: u64, col: u64) -> Pos { Pos { line, col } }
+
+pub fn Pos.before(a: Pos, b: Pos) -> bool { a.line < b.line || (a.line == b.line && a.col < b.col) }
+
+pub fn Pos.min(a: Pos, b: Pos) -> Pos { if b.before(a) { b } else { a } }
+
+pub fn Pos.max(a: Pos, b: Pos) -> Pos { if a.before(b) { b } else { a } }
+
+/// One caret with the anchor it was dragged from. `goal` remembers the display column a vertical
+/// move started in, so crossing a short line doesn't lose it.
+@derive(Copy, Eq, Show)
+pub struct Sel {
+    pub anchor: Pos = Pos {}
+    pub caret: Pos = Pos {}
+    pub goal: Option<u64> = .None
+}
+
+pub fn Sel.point(p: Pos) -> Sel { Sel { anchor: p, caret: p } }
+
+pub fn Sel.span(anchor: Pos, caret: Pos) -> Sel { Sel { anchor, caret } }
+
+pub fn Sel.from(s: Sel) -> Pos { s.anchor.min(s.caret) }
+
+pub fn Sel.to(s: Sel) -> Pos { s.anchor.max(s.caret) }
+
+pub fn Sel.is_point(s: Sel) -> bool { s.anchor == s.caret }
+
+/// A replacement, stored with both texts so it can run either way.
+pub struct Change {
+    pub at: Pos
+    pub removed: str
+    pub added: str
+}
+
+/// What kind of edit a step is. Neighbouring steps of the same mergeable kind undo together.
+@derive(Copy, Eq)
+pub enum Kind { Type, Erase, Other }
+
+pub struct Step {
+    pub changes: Vec<Change>
+    pub before: Vec<Sel>
+    pub after: Vec<Sel>
+    pub kind: Kind
+}
+
+/// Where a caret can be asked to go.
+@derive(Copy, Eq)
+pub enum Move {
+    Left
+    Right
+    Up
+    Down
+    WordLeft
+    WordRight
+    Home
+    End
+    Top
+    Bottom
+    PageUp(u64)
+    PageDown(u64)
+}
+
+pub struct Buffer {
+    pub lines: Vec<str>
+    pub sels: Vec<Sel>
+    /// Goes up on every text change, undo included.
+    pub rev: u64 = 0
+    /// The lowest line touched since the last `take_dirty`, for incremental highlighting.
+    pub dirty: Option<u64> = .None
+    pub undos: Vec<Step> = []
+    pub redos: Vec<Step> = []
+    /// Undo depth at the last save. `.None` once that state can no longer be reached.
+    pub saved: Option<u64> = .Some(0)
+    priv sealed: bool = true
+    priv pending: Vec<Change> = []
+}
+
+/// Splits on `\n`, drops a `\r` before it, and always yields at least one line.
+pub fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split("\n") {
+        if part.ends_with("\r") { out.push(part[0..part.len() - 1].clone()) } else { out.push(part.clone()) }
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+pub fn Buffer.new(text: str) -> Buffer {
+    Buffer { lines: split_lines(text), sels: [Sel {}] }
+}
+
+pub fn Buffer.text(b: Buffer) -> str { std.text.join(b.lines, "\n") }
+
+pub fn Buffer.line_count(b: Buffer) -> u64 { b.lines.len() }
+
+pub fn Buffer.end(b: Buffer) -> Pos {
+    let last = b.lines.len() - 1
+    Pos.at(last, b.lines[last].len())
+}
+
+pub fn Buffer.is_empty(b: Buffer) -> bool { b.lines.len() == 1 && b.lines[0].is_empty() }
+
+pub fn Buffer.is_modified(b: Buffer) -> bool { b.saved != Option<u64>.Some(b.undos.len()) }
+
+pub fn Buffer.mark_saved(mut b: Buffer) {
+    b.saved = .Some(b.undos.len())
+    b.sealed = true
+}
+
+pub fn Buffer.take_dirty(mut b: Buffer) -> Option<u64> {
+    let d = b.dirty
+    b.dirty = .None
+    d
+}
+
+/// The main caret: the one added last.
+pub fn Buffer.main(b: Buffer) -> Sel { b.sels[b.sels.len() - 1] }
+
+pub fn Buffer.caret(b: Buffer) -> Pos { b.main().caret }
+
+/// Pulls a position into the text and onto a character boundary.
+pub fn Buffer.clamp(b: Buffer, p: Pos) -> Pos {
+    if p.line >= b.lines.len() { return b.end() }
+    let n = b.lines[p.line].len()
+    if p.col >= n { return Pos.at(p.line, n) }
+    Pos.at(p.line, b.lines[p.line].floor_char_boundary(p.col))
+}
+
+pub fn Buffer.slice(b: Buffer, from: Pos, to: Pos) -> str {
+    if from.line == to.line { return b.lines[from.line][from.col..to.col].clone() }
+    let out = std.text.Builder.new()
+    out.push_str(b.lines[from.line][from.col..])
+    for i in from.line + 1..to.line {
+        out.push_byte('\n')
+        out.push_str(b.lines[i])
+    }
+    out.push_byte('\n')
+    out.push_str(b.lines[to.line][0..to.col])
+    out.finish()
+}
+
+pub fn Buffer.selected(b: Buffer) -> str {
+    let parts: Vec<str> = []
+    for s in b.sorted() {
+        if !s.is_point() { parts.push(b.slice(s.from(), s.to())) }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Selections in document order.
+pub fn Buffer.sorted(b: Buffer) -> Vec<Sel> {
+    let out = b.sels.clone()
+    out.sort_by { x, y => if x.from().before(y.from()) { .Less } else if y.from().before(x.from()) { .Greater } else { .Equal } }
+    out
+}
+
+/// Where `text` ends when it is inserted at `at`.
+pub fn end_of(at: Pos, text: str) -> Pos {
+    let bytes: [u8] = text
+    let line = at.line
+    let col = at.col
+    for c in bytes {
+        if c == '\n' { line += 1; col = 0 } else { col += 1 }
+    }
+    Pos.at(line, col)
+}
+
+/// Moves `p` over a replacement of `from..to` that now ends at `end`.
+pub fn shift(p: Pos, from: Pos, to: Pos, end: Pos) -> Pos {
+    if p.before(from) || p == from { return p }
+    if p.before(to) { return end }
+    if p.line == to.line { return Pos.at(end.line, end.col + (p.col - to.col)) }
+    Pos.at(p.line + end.line - to.line, p.col)
+}
+
+/// The one place that changes lines. Returns the end of the inserted text.
+priv fn raw_replace(mut b: Buffer, from: Pos, to: Pos, text: str) -> Pos {
+    let head = b.lines[from.line][0..from.col].clone()
+    let tail = b.lines[to.line][to.col..].clone()
+    let fresh = split_lines(text)
+    let end = end_of(from, text)
+    let gone = to.line - from.line
+    let more = fresh.len() - 1
+    if gone == 0 && more == 0 {
+        head.push(text)
+        head.push(tail)
+        b.lines[from.line] = head
+    } else {
+        let next = Vec.with_capacity<str>(b.lines.len() + more + 1)
+        let old = std.mem.take(mut b.lines)
+        let i: u64 = 0
+        for l in move old {
+            if i == from.line {
+                let first = head.clone()
+                first.push(fresh[0])
+                if more == 0 { first.push(tail) }
+                next.push(first)
+                for k in 1..fresh.len() {
+                    let mid = fresh[k].clone()
+                    if k == more { mid.push(tail) }
+                    next.push(mid)
+                }
+            } else if i < from.line || i > to.line {
+                next.push(l)
+            }
+            i += 1
+        }
+        b.lines = next
+    }
+    b.rev += 1
+    b.dirty = .Some(match b.dirty { .Some(d) => if d < from.line { d } else { from.line }, .None => from.line })
+    end
+}
+
+/// Replaces `from..to`, records it in the open step, and carries every selection along.
+pub fn Buffer.splice(mut b: Buffer, from: Pos, to: Pos, text: str) -> Pos {
+    let removed = b.slice(from, to)
+    let end = raw_replace(mut b, from, to, text)
+    for i in 0..b.sels.len() {
+        let s = b.sels[i]
+        b.sels[i] = Sel { anchor: shift(s.anchor, from, to, end), caret: shift(s.caret, from, to, end), goal: .None }
+    }
+    b.pending.push(Change { at: from, removed, added: text.clone() })
+    end
+}
+
+/// Closes the open step. Typing merges into the step before it until something else happens.
+pub fn Buffer.commit(mut b: Buffer, before: Vec<Sel>, kind: Kind) {
+    b.settle()
+    if b.pending.is_empty() { return }
+    let changes = std.mem.take(mut b.pending)
+    b.redos.clear()
+    if b.saved is .Some(s) && s > b.undos.len() { b.saved = .None }
+    let n = b.undos.len()
+    let merge = !b.sealed && n > 0 && !(kind is .Other) && b.undos[n - 1].kind == kind && b.saved != Option<u64>.Some(n)
+    if merge {
+        for c in move changes { b.undos[n - 1].changes.push(c) }
+        b.undos[n - 1].after = b.sels.clone()
+    } else {
+        b.undos.push(Step { changes, before: before.clone(), after: b.sels.clone(), kind })
+    }
+    b.sealed = kind is .Other
+}
+
+/// Ends the current undo group, so the next keystroke starts a new one.
+pub fn Buffer.seal(mut b: Buffer) { b.sealed = true }
+
+pub fn Buffer.undo(mut b: Buffer) -> bool {
+    let step = match try b.undos.pop() { .Ok(s) => s, .Err(_) => return false }
+    let i = step.changes.len()
+    while i > 0 {
+        i -= 1
+        let c = step.changes[i].clone()
+        let _ = raw_replace(mut b, c.at, end_of(c.at, c.added), c.removed)
+    }
+    b.sels = step.before.clone()
+    b.redos.push(step)
+    b.sealed = true
+    true
+}
+
+pub fn Buffer.redo(mut b: Buffer) -> bool {
+    let step = match try b.redos.pop() { .Ok(s) => s, .Err(_) => return false }
+    for c in step.changes {
+        let _ = raw_replace(mut b, c.at, end_of(c.at, c.removed), c.added)
+    }
+    b.sels = step.after.clone()
+    b.undos.push(step)
+    b.sealed = true
+    true
+}
+
+/// Clamps selections and merges the ones that touch.
+pub fn Buffer.settle(mut b: Buffer) {
+    for i in 0..b.sels.len() {
+        let s = b.sels[i]
+        b.sels[i] = Sel { anchor: b.clamp(s.anchor), caret: b.clamp(s.caret), goal: s.goal }
+    }
+    if b.sels.len() < 2 { return }
+    let main = b.main()
+    let out: Vec<Sel> = []
+    for s in b.sorted() {
+        let n = out.len()
+        if n > 0 {
+            let prev = out[n - 1]
+            let touch = s.from().before(prev.to()) || (s.from() == prev.to() && (s.is_point() || prev.is_point()))
+            if touch {
+                let from = prev.from()
+                let to = prev.to().max(s.to())
+                out[n - 1] = if s.caret.before(s.anchor) { Sel.span(to, from) } else { Sel.span(from, to) }
+                continue
+            }
+        }
+        out.push(s)
+    }
+    // The main caret stays last so new carets keep growing from it.
+    let k = out.find_index({ s => !main.caret.before(s.from()) && !s.to().before(main.caret) }) ?? (out.len() - 1)
+    let keep = out[k]
+    let rest: Vec<Sel> = []
+    for i in 0..out.len() { if i != k { rest.push(out[i]) } }
+    rest.push(keep)
+    b.sels = rest
+}
+
+// --- characters, words and columns -------------------------------------------------------------
+
+pub fn is_word(c: u32) -> bool {
+    c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128
+}
+
+priv fn class_of(c: u32) -> u8 { if c == ' ' || c == '\t' { 0 } else if is_word(c) { 1 } else { 2 } }
+
+pub fn Buffer.left_of(b: Buffer, p: Pos) -> Pos {
+    if p.col > 0 { return Pos.at(p.line, b.lines[p.line].prev_grapheme(p.col)) }
+    if p.line == 0 { return p }
+    Pos.at(p.line - 1, b.lines[p.line - 1].len())
+}
+
+pub fn Buffer.right_of(b: Buffer, p: Pos) -> Pos {
+    if p.col < b.lines[p.line].len() { return Pos.at(p.line, b.lines[p.line].next_grapheme(p.col)) }
+    if p.line + 1 >= b.lines.len() { return p }
+    Pos.at(p.line + 1, 0)
+}
+
+pub fn Buffer.word_left(b: Buffer, p: Pos) -> Pos {
+    if p.col == 0 { return b.left_of(p) }
+    let line = b.lines[p.line]
+    let at = p.col
+    while at > 0 && class_of(line.scalar_at(line.prev_grapheme(at))) == 0 { at = line.prev_grapheme(at) }
+    if at == 0 { return Pos.at(p.line, 0) }
+    let k = class_of(line.scalar_at(line.prev_grapheme(at)))
+    while at > 0 && class_of(line.scalar_at(line.prev_grapheme(at))) == k { at = line.prev_grapheme(at) }
+    Pos.at(p.line, at)
+}
+
+pub fn Buffer.word_right(b: Buffer, p: Pos) -> Pos {
+    let line = b.lines[p.line]
+    if p.col >= line.len() { return b.right_of(p) }
+    let at = p.col
+    while at < line.len() && class_of(line.scalar_at(at)) == 0 { at = line.next_grapheme(at) }
+    if at >= line.len() { return Pos.at(p.line, at) }
+    let k = class_of(line.scalar_at(at))
+    while at < line.len() && class_of(line.scalar_at(at)) == k { at = line.next_grapheme(at) }
+    Pos.at(p.line, at)
+}
+
+/// The run of same-class characters around `p`: a word, spaces, or punctuation.
+pub fn Buffer.word_at(b: Buffer, p: Pos) -> Sel {
+    let line = b.lines[p.line]
+    if line.is_empty() { return Sel.point(p) }
+    let at = p.col
+    if at >= line.len() || (at > 0 && class_of(line.scalar_at(at)) != 1 && class_of(line.scalar_at(line.prev_grapheme(at))) == 1) {
+        at = line.prev_grapheme(at)
+    }
+    let k = class_of(line.scalar_at(at))
+    let from = at
+    let to = at
+    while from > 0 && class_of(line.scalar_at(line.prev_grapheme(from))) == k { from = line.prev_grapheme(from) }
+    while to < line.len() && class_of(line.scalar_at(to)) == k { to = line.next_grapheme(to) }
+    Sel.span(Pos.at(p.line, from), Pos.at(p.line, to))
+}
+
+/// The word ending at the caret, for completion.
+pub fn Buffer.prefix_at(b: Buffer, p: Pos) -> str {
+    let line = b.lines[p.line]
+    let at = p.col
+    while at > 0 && class_of(line.scalar_at(line.prev_grapheme(at))) == 1 { at = line.prev_grapheme(at) }
+    line[at..p.col].clone()
+}
+
+pub const TAB: u64 = 4
+
+/// How many cells a character takes at display column `at`.
+pub fn cells(c: u32, at: u64) -> u64 {
+    if c == '\t' { return TAB - at % TAB }
+    if c >= 32 && c < 127 { return 1 }
+    ui.tokens.scalar_width(c)
+}
+
+/// Display column of byte `col`.
+pub fn vis_col(line: str, col: u64) -> u64 {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < col && i < line.len() {
+        let d = std.text.decode_char(line, i)
+        at += cells(d.c, at)
+        i += d.len
+    }
+    at
+}
+
+/// The byte whose cell is closest to display column `want`.
+pub fn byte_at_col(line: str, want: f32) -> u64 {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        let w = cells(d.c, at)
+        if want < at.to_f32() + w.to_f32() / 2.0 { return i }
+        at += w
+        i += d.len
+    }
+    i
+}
+
+pub fn indent_of(line: str) -> u64 { line.skip_bytes(0, { c => c == ' ' || c == '\t' }) }
+
+// --- moving ------------------------------------------------------------------------------------
+
+priv fn vertical(b: Buffer, s: Sel, line: u64) -> Sel {
+    let goal = s.goal ?? vis_col(b.lines[s.caret.line], s.caret.col)
+    let q = Pos.at(line, byte_at_col(b.lines[line], goal.to_f32()))
+    Sel { anchor: q, caret: q, goal: .Some(goal) }
+}
+
+priv fn go(b: Buffer, s: Sel, m: Move) -> Sel {
+    let p = s.caret
+    let last = b.lines.len() - 1
+    match m {
+        .Left => Sel.point(b.left_of(p))
+        .Right => Sel.point(b.right_of(p))
+        .WordLeft => Sel.point(b.word_left(p))
+        .WordRight => Sel.point(b.word_right(p))
+        .Up => if p.line == 0 { Sel.point(Pos {}) } else { vertical(b, s, p.line - 1) }
+        .Down => if p.line == last { Sel.point(b.end()) } else { vertical(b, s, p.line + 1) }
+        .PageUp(n) => vertical(b, s, if p.line > n { p.line - n } else { 0 })
+        .PageDown(n) => vertical(b, s, if p.line + n < last { p.line + n } else { last })
+        .Home => {
+            let ind = indent_of(b.lines[p.line])
+            Sel.point(Pos.at(p.line, if p.col == ind { 0 } else { ind }))
+        }
+        .End => Sel.point(Pos.at(p.line, b.lines[p.line].len()))
+        .Top => Sel.point(Pos {})
+        .Bottom => Sel.point(b.end())
+    }
+}
+
+/// Moves every caret. With `extend`, anchors stay put and the selections grow.
+pub fn Buffer.travel(mut b: Buffer, m: Move, extend: bool) {
+    b.seal()
+    for i in 0..b.sels.len() {
+        let s = b.sels[i]
+        if !extend && !s.is_point() && (m is .Left | .Right) {
+            b.sels[i] = Sel.point(if m is .Left { s.from() } else { s.to() })
+            continue
+        }
+        let t = go(b, s, m)
+        b.sels[i] = if extend { Sel { anchor: s.anchor, caret: t.caret, goal: t.goal } } else { t }
+    }
+    b.settle()
+}
+
+pub fn Buffer.select(mut b: Buffer, s: Sel) {
+    b.seal()
+    b.sels = [Sel { anchor: b.clamp(s.anchor), caret: b.clamp(s.caret), goal: .None }]
+}
+
+pub fn Buffer.select_all(mut b: Buffer) { b.select(Sel.span(Pos {}, b.end())) }
+
+pub fn Buffer.select_lines(mut b: Buffer) {
+    for i in 0..b.sels.len() {
+        let s = b.sels[i]
+        let to = s.to()
+        let end = if to.line + 1 < b.lines.len() { Pos.at(to.line + 1, 0) } else { b.end() }
+        b.sels[i] = Sel.span(Pos.at(s.from().line, 0), end)
+    }
+    b.settle()
+}
+
+/// Drops every caret but the main one.
+pub fn Buffer.collapse(mut b: Buffer) -> bool {
+    let m = b.main()
+    if b.sels.len() > 1 { b.sels = [m]; return true }
+    if !m.is_point() { b.sels = [Sel.point(m.caret)]; return true }
+    false
+}
+
+pub fn Buffer.add_caret(mut b: Buffer, p: Pos) {
+    b.seal()
+    b.sels.push(Sel.point(b.clamp(p)))
+    b.settle()
+}
+
+pub fn Buffer.add_caret_vertical(mut b: Buffer, down: bool) {
+    let edge = b.sorted()
+    let s = if down { edge[edge.len() - 1] } else { edge[0] }
+    if (down && s.caret.line + 1 >= b.lines.len()) || (!down && s.caret.line == 0) { return }
+    let t = go(b, s, if down { .Down } else { .Up })
+    b.sels.push(t)
+    b.settle()
+}
+
+/// Selects the word under the caret, then adds the next place the same text occurs.
+pub fn Buffer.add_next_match(mut b: Buffer) {
+    let m = b.main()
+    if m.is_point() {
+        let n = b.sels.len()
+        b.sels[n - 1] = b.word_at(m.caret)
+        return
+    }
+    let needle = b.slice(m.from(), m.to())
+    if needle.contains("\n") { return }
+    let hits = b.find_all(needle, true)
+    if hits.is_empty() { return }
+    let start = hits.find_index({ h => m.to().before(h.from()) || m.to() == h.from() }) ?? 0
+    for k in 0..hits.len() {
+        let h = hits[(start + k) % hits.len()]
+        if !b.sels.contains(h) && !b.sels.contains(Sel.span(h.caret, h.anchor)) {
+            b.sels.push(h)
+            b.settle()
+            return
+        }
+    }
+}
+
+pub fn Buffer.select_all_matches(mut b: Buffer) {
+    let m = b.main()
+    let s = if m.is_point() { b.word_at(m.caret) } else { m }
+    let needle = b.slice(s.from(), s.to())
+    if needle.is_empty() || needle.contains("\n") { return }
+    b.sels = b.find_all(needle, true)
+}
+
+/// Every non-overlapping place `needle` occurs, in order. One line at a time.
+pub fn Buffer.find_all(b: Buffer, needle: str, exact_case: bool) -> Vec<Sel> {
+    let out: Vec<Sel> = []
+    if needle.is_empty() { return out }
+    for i in 0..b.lines.len() {
+        let at: u64 = 0
+        loop {
+            let hit = if exact_case { (try b.lines[i].find_from(needle, at)).ok() } else { (try b.lines[i].find_fold_from(needle, at)).ok() }
+            let .Some(h) = hit else { break }
+            out.push(Sel.span(Pos.at(i, h), Pos.at(i, h + needle.len())))
+            at = h + needle.len()
+        }
+    }
+    out
+}
+
+// --- editing -----------------------------------------------------------------------------------
+
+/// Runs `edit` on each selection, last first, so earlier ones keep their offsets.
+priv fn each_back(b: Buffer) -> Vec<u64> {
+    let order = Vec.from_fn<u64>(b.sels.len(), { i => i })
+    order.sort_by { x, y => if b.sels[y].from().before(b.sels[x].from()) { .Less } else if b.sels[x].from().before(b.sels[y].from()) { .Greater } else { .Equal } }
+    order
+}
+
+priv fn closer(c: str) -> str {
+    match c { "(" => ")", "[" => "]", "{" => "}", "\"" => "\"", _ => "" }
+}
+
+/// Types text at every caret. A single opening bracket brings its closer, wraps a selection, and
+/// typing a closer over the same closer steps past it.
+pub fn Buffer.type_text(mut b: Buffer, text: str) {
+    let before = b.sels.clone()
+    let close = closer(text)
+    for i in each_back(b) {
+        let s = b.sels[i]
+        let line = b.lines[s.to().line]
+        let next: u32 = if s.to().col < line.len() { line.scalar_at(s.to().col) } else { 0 }
+        if !close.is_empty() && !s.is_point() {
+            let inner = b.slice(s.from(), s.to())
+            let from = s.from()
+            let _ = b.splice(from, s.to(), "$text$inner$close")
+            let a = end_of(from, text)
+            b.sels[i] = Sel.span(a, end_of(a, inner))
+            continue
+        }
+        let steps_over = s.is_point() && text.len() == 1 && next == text.byte(0).to_u32()
+            && (text == ")" || text == "]" || text == "}" || text == "\"")
+        if steps_over {
+            b.sels[i] = Sel.point(Pos.at(s.caret.line, s.caret.col + 1))
+            continue
+        }
+        let quiet = next == 0 || next == ' ' || next == ')' || next == ']' || next == '}' || next == ',' || next == ';'
+        let prev: u32 = if s.from().col > 0 { line.scalar_at(line.prev_grapheme(s.from().col)) } else { 0 }
+        let pair = !close.is_empty() && quiet && !(text == "\"" && (is_word(prev) || prev == '"'))
+        if pair {
+            let end = b.splice(s.from(), s.to(), "$text$close")
+            b.sels[i] = Sel.point(Pos.at(end.line, end.col - close.len()))
+            continue
+        }
+        // A closing brace alone on its line lines up with the block it ends.
+        if text == "}" && s.is_point() && s.caret.col > 0 && indent_of(line) == line.len() && s.caret.col == line.len() {
+            let want = if b.opener_indent(s.caret) is .Some(n) { n } else { if line.len() >= TAB { line.len() - TAB } else { 0 } }
+            let end = b.splice(Pos.at(s.caret.line, 0), s.caret, "${" ".repeat(want)}}")
+            b.sels[i] = Sel.point(end)
+            continue
+        }
+        let end = b.splice(s.from(), s.to(), text)
+        b.sels[i] = Sel.point(end)
+    }
+    b.commit(before, if text == " " { .Other } else { .Type })
+}
+
+/// Indentation of the line holding the `{` that `at` would close.
+pub fn Buffer.opener_indent(b: Buffer, at: Pos) -> Option<u64> {
+    b.match_back(at).map { move p => indent_of(b.lines[p.line]) }
+}
+
+/// The unmatched opening bracket before `at`.
+pub fn Buffer.match_back(b: Buffer, at: Pos) -> Option<Pos> {
+    let depth: u64 = 0
+    let line = at.line
+    let col = at.col
+    let budget: u64 = 4000
+    loop {
+        let bytes: [u8] = b.lines[line]
+        while col > 0 {
+            col -= 1
+            let c = bytes[col]
+            if c == '}' || c == ')' || c == ']' { depth += 1 }
+            if c == '{' || c == '(' || c == '[' {
+                if depth == 0 { return .Some(Pos.at(line, col)) }
+                depth -= 1
+            }
+        }
+        if line == 0 || budget == 0 { return .None }
+        budget -= 1
+        line -= 1
+        col = b.lines[line].len()
+    }
+}
+
+/// The unmatched closing bracket at or after `at`.
+pub fn Buffer.match_forward(b: Buffer, at: Pos) -> Option<Pos> {
+    let depth: u64 = 0
+    let col = at.col
+    let last = if at.line + 4000 < b.lines.len() { at.line + 4000 } else { b.lines.len() }
+    for line in at.line..last {
+        let bytes: [u8] = b.lines[line]
+        while col < bytes.len() {
+            let c = bytes[col]
+            if c == '{' || c == '(' || c == '[' { depth += 1 }
+            if c == '}' || c == ')' || c == ']' {
+                if depth == 0 { return .Some(Pos.at(line, col)) }
+                depth -= 1
+            }
+            col += 1
+        }
+        col = 0
+    }
+    .None
+}
+
+/// The bracket next to the caret and its partner, for the match highlight.
+pub fn Buffer.bracket_pair(b: Buffer) -> Option<(Pos, Pos)> {
+    let p = b.caret()
+    let bytes: [u8] = b.lines[p.line]
+    let probes: [u64; 2] = [p.col, if p.col > 0 { p.col - 1 } else { p.col }]
+    for at in probes {
+        if at >= bytes.len() { continue }
+        let c = bytes[at]
+        let here = Pos.at(p.line, at)
+        if c == '{' || c == '(' || c == '[' {
+            if b.match_forward(Pos.at(p.line, at + 1)) is .Some(q) { return .Some((here, q)) }
+        }
+        if c == '}' || c == ')' || c == ']' {
+            if b.match_back(here) is .Some(q) { return .Some((q, here)) }
+        }
+    }
+    .None
+}
+
+/// Inserts plain text at every caret, spreading lines over carets when the counts match.
+pub fn Buffer.paste(mut b: Buffer, text: str) {
+    let before = b.sels.clone()
+    let parts = split_lines(text)
+    let order = each_back(b)
+    let n = order.len()
+    let spread = n > 1 && parts.len() == n
+    for k in 0..n {
+        let i = order[k]
+        let s = b.sels[i]
+        let piece = if spread { parts[n - 1 - k].clone() } else { text.replace("\r\n", "\n") }
+        let end = b.splice(s.from(), s.to(), piece)
+        b.sels[i] = Sel.point(end)
+    }
+    b.commit(before, .Other)
+}
+
+/// Splits the line, keeps its indentation, and opens a block typed between `{` and `}`.
+pub fn Buffer.newline(mut b: Buffer) {
+    let before = b.sels.clone()
+    for i in each_back(b) {
+        let s = b.sels[i]
+        let line = b.lines[s.from().line]
+        let head = line[0..s.from().col].clone()
+        let ind = indent_of(line)
+        if ind > s.from().col { ind = s.from().col }
+        let base = " ".repeat(vis_col(line, ind))
+        let trimmed = head.trim_end()
+        let opens = trimmed.ends_with("{") || trimmed.ends_with("(") || trimmed.ends_with("[") || trimmed.ends_with("=>")
+        let tail = b.lines[s.to().line][s.to().col..].clone()
+        let closes = tail.starts_with("}") || tail.starts_with(")") || tail.starts_with("]")
+        let comment = if head.trim_start().starts_with("/// ") { "/// " } else if head.trim_start().starts_with("// ") { "// " } else { "" }
+        if opens && closes {
+            let end = b.splice(s.from(), s.to(), "\n$base    \n$base")
+            b.sels[i] = Sel.point(Pos.at(end.line - 1, base.len() + TAB))
+        } else {
+            let more = if opens { "    " } else { "" }
+            let end = b.splice(s.from(), s.to(), "\n$base$more$comment")
+            b.sels[i] = Sel.point(end)
+        }
+    }
+    b.commit(before, .Other)
+}
+
+/// A new line under (or over) the caret's, wherever in the line the caret is.
+pub fn Buffer.open_line(mut b: Buffer, above: bool) {
+    for i in 0..b.sels.len() {
+        let p = b.sels[i].caret
+        b.sels[i] = Sel.point(Pos.at(p.line, b.lines[p.line].len()))
+    }
+    if !above { b.newline(); return }
+    let before = b.sels.clone()
+    for i in each_back(b) {
+        let l = b.sels[i].caret.line
+        let base = " ".repeat(vis_col(b.lines[l], indent_of(b.lines[l])))
+        let _ = b.splice(Pos.at(l, 0), Pos.at(l, 0), "$base\n")
+        b.sels[i] = Sel.point(Pos.at(l, base.len()))
+    }
+    b.commit(before, .Other)
+}
+
+/// Erases each selection, or what `m` would move over from a bare caret.
+pub fn Buffer.erase(mut b: Buffer, m: Move) {
+    let before = b.sels.clone()
+    for i in each_back(b) {
+        let s = b.sels[i]
+        let (from, to) = if !s.is_point() { (s.from(), s.to()) } else {
+            let q = go(b, s, m).caret
+            // Backspace in leading spaces goes back to the previous tab stop.
+            let line = b.lines[s.caret.line]
+            if m is .Left && s.caret.col > 1 && s.caret.col <= indent_of(line) && !line.contains("\t") {
+                q = Pos.at(s.caret.line, (s.caret.col - 1) / TAB * TAB)
+            }
+            // Home stops at the indentation, but erasing to the start should not then insert it back.
+            if m is .Home { q = Pos.at(s.caret.line, 0) }
+            // An empty pair goes away together.
+            let p = s.caret
+            if m is .Left && p.col > 0 && p.col < line.len() {
+                let l = line.byte(p.col - 1)
+                let r = line.byte(p.col)
+                if (l == '(' && r == ')') || (l == '[' && r == ']') || (l == '{' && r == '}') || (l == '"' && r == '"') {
+                    let _ = b.splice(Pos.at(p.line, p.col - 1), Pos.at(p.line, p.col + 1), "")
+                    b.sels[i] = Sel.point(Pos.at(p.line, p.col - 1))
+                    continue
+                }
+            }
+            (p.min(q), p.max(q))
+        }
+        let end = b.splice(from, to, "")
+        b.sels[i] = Sel.point(end)
+    }
+    b.commit(before, .Erase)
+}
+
+/// The lines each selection covers, without repeats, in order.
+pub fn Buffer.touched_lines(b: Buffer) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in b.sorted() {
+        let to = s.to()
+        let last = if to.line > s.from().line && to.col == 0 { to.line - 1 } else { to.line }
+        for l in s.from().line..last + 1 {
+            if out.is_empty() || out[out.len() - 1] < l { out.push(l) }
+        }
+    }
+    out
+}
+
+pub fn Buffer.tab(mut b: Buffer) {
+    let multi = false
+    for s in b.sels { if s.from().line != s.to().line { multi = true } }
+    if multi { b.indent(); return }
+    let before = b.sels.clone()
+    for i in each_back(b) {
+        let s = b.sels[i]
+        let at = vis_col(b.lines[s.from().line], s.from().col)
+        let end = b.splice(s.from(), s.to(), " ".repeat(TAB - at % TAB))
+        b.sels[i] = Sel.point(end)
+    }
+    b.commit(before, .Other)
+}
+
+pub fn Buffer.indent(mut b: Buffer) {
+    let before = b.sels.clone()
+    for l in b.touched_lines() {
+        if !b.lines[l].is_empty() { let _ = b.splice(Pos.at(l, 0), Pos.at(l, 0), "    ") }
+    }
+    b.commit(before, .Other)
+}
+
+pub fn Buffer.outdent(mut b: Buffer) {
+    let before = b.sels.clone()
+    for l in b.touched_lines() {
+        let ind = indent_of(b.lines[l])
+        let n = if b.lines[l].starts_with("\t") { 1 } else if ind < TAB { ind } else { TAB }
+        if n > 0 { let _ = b.splice(Pos.at(l, 0), Pos.at(l, n), "") }
+    }
+    b.commit(before, .Other)
+}
+
+/// Comments the touched lines out, or back in when all of them already are.
+pub fn Buffer.toggle_comment(mut b: Buffer, mark: str) {
+    let before = b.sels.clone()
+    let lines = b.touched_lines()
+    let all = true
+    let col = std.u64.MAX
+    for l in lines {
+        let t = b.lines[l]
+        if t.trim().is_empty() { continue }
+        let ind = indent_of(t)
+        if ind < col { col = ind }
+        if !t.matches_at(ind, mark) { all = false }
+    }
+    if col == std.u64.MAX { return }
+    for l in lines {
+        let t = b.lines[l].clone()
+        if t.trim().is_empty() { continue }
+        if all {
+            let ind = indent_of(t)
+            let n = mark.len() + (if t.matches_at(ind + mark.len(), " ") { 1 } else { 0 })
+            let _ = b.splice(Pos.at(l, ind), Pos.at(l, ind + n), "")
+        } else {
+            let _ = b.splice(Pos.at(l, col), Pos.at(l, col), "$mark ")
+        }
+    }
+    b.commit(before, .Other)
+}
+
+/// Swaps the touched block with the line above or below it.
+pub fn Buffer.move_lines(mut b: Buffer, down: bool) {
+    let lines = b.touched_lines()
+    let first = lines[0]
+    let last = lines[lines.len() - 1]
+    if (down && last + 1 >= b.lines.len()) || (!down && first == 0) { return }
+    let before = b.sels.clone()
+    let kept = b.sels.clone()
+    let block = b.slice(Pos.at(first, 0), Pos.at(last, b.lines[last].len()))
+    if down {
+        let other = b.lines[last + 1].clone()
+        let _ = b.splice(Pos.at(first, 0), Pos.at(last + 1, other.len()), "$other\n$block")
+    } else {
+        let other = b.lines[first - 1].clone()
+        let _ = b.splice(Pos.at(first - 1, 0), Pos.at(last, b.lines[last].len()), "$block\n$other")
+    }
+    for i in 0..kept.len() {
+        let s = kept[i]
+        let a = if down { s.anchor.line + 1 } else { s.anchor.line - 1 }
+        let c = if down { s.caret.line + 1 } else { s.caret.line - 1 }
+        kept[i] = Sel.span(Pos.at(a, s.anchor.col), Pos.at(c, s.caret.col))
+    }
+    b.sels = kept
+    b.commit(before, .Other)
+}
+
+pub fn Buffer.duplicate_lines(mut b: Buffer, down: bool) {
+    let before = b.sels.clone()
+    let lines = b.touched_lines()
+    let first = lines[0]
+    let last = lines[lines.len() - 1]
+    let kept = b.sels.clone()
+    let block = b.slice(Pos.at(first, 0), Pos.at(last, b.lines[last].len()))
+    let _ = b.splice(Pos.at(last, b.lines[last].len()), Pos.at(last, b.lines[last].len()), "\n$block")
+    if down {
+        let n = last - first + 1
+        for i in 0..kept.len() {
+            let s = kept[i]
+            kept[i] = Sel.span(Pos.at(s.anchor.line + n, s.anchor.col), Pos.at(s.caret.line + n, s.caret.col))
+        }
+    }
+    b.sels = kept
+    b.commit(before, .Other)
+}
+
+pub fn Buffer.delete_lines(mut b: Buffer) {
+    let before = b.sels.clone()
+    let lines = b.touched_lines()
+    let k = lines.len()
+    while k > 0 {
+        k -= 1
+        let l = lines[k]
+        if l + 1 < b.lines.len() {
+            let _ = b.splice(Pos.at(l, 0), Pos.at(l + 1, 0), "")
+        } else if l > 0 {
+            let _ = b.splice(Pos.at(l - 1, b.lines[l - 1].len()), Pos.at(l, b.lines[l].len()), "")
+        } else {
+            let _ = b.splice(Pos.at(0, 0), Pos.at(0, b.lines[0].len()), "")
+        }
+    }
+    b.commit(before, .Other)
+}
+
+pub fn Buffer.join_lines(mut b: Buffer) {
+    let p = b.caret()
+    if p.line + 1 >= b.lines.len() { return }
+    let before = b.sels.clone()
+    let n = b.lines[p.line].len()
+    let _ = b.splice(Pos.at(p.line, n), Pos.at(p.line + 1, indent_of(b.lines[p.line + 1])), " ")
+    b.sels = [Sel.point(Pos.at(p.line, n))]
+    b.commit(before, .Other)
+}
+
+/// Replaces a range as one undoable step and leaves the caret after it.
+pub fn Buffer.replace(mut b: Buffer, from: Pos, to: Pos, text: str) {
+    let before = b.sels.clone()
+    let end = b.splice(b.clamp(from), b.clamp(to), text)
+    b.sels = [Sel.point(end)]
+    b.commit(before, .Other)
+}
+
+/// Swaps in new text by changing only the lines that differ, so carets, scroll and undo survive.
+pub fn Buffer.set_text(mut b: Buffer, text: str) {
+    let next = split_lines(text)
+    let old = b.lines.len()
+    let head: u64 = 0
+    while head < old && head < next.len() && b.lines[head] == next[head] { head += 1 }
+    if head == old && head == next.len() { return }
+    let tail: u64 = 0
+    while tail < old - head && tail < next.len() - head && b.lines[old - 1 - tail] == next[next.len() - 1 - tail] { tail += 1 }
+    let before = b.sels.clone()
+    let mid = next.view_of()[head..next.len() - tail].to_vec()
+    let body = std.text.join(mid, "\n")
+    if tail > 0 {
+        let glue = if mid.is_empty() { "" } else { "\n" }
+        let _ = b.splice(Pos.at(head, 0), Pos.at(old - tail, 0), "$body$glue")
+    } else if head < old {
+        let from = if mid.is_empty() && head > 0 { Pos.at(head - 1, b.lines[head - 1].len()) } else { Pos.at(head, 0) }
+        let _ = b.splice(from, b.end(), body)
+    } else {
+        let e = b.end()
+        let _ = b.splice(e, e, "\n$body")
+    }
+    b.commit(before, .Other)
+}
+
+/// Text as the file should hold it: no trailing spaces, one final newline.
+pub fn Buffer.tidy(mut b: Buffer) {
+    let before = b.sels.clone()
+    for i in 0..b.lines.len() {
+        let keep = b.lines[i].trim_end().len()
+        let n = b.lines[i].len()
+        if keep < n && b.caret().line != i { let _ = b.splice(Pos.at(i, keep), Pos.at(i, n), "") }
+    }
+    let e = b.end()
+    if e.col > 0 {
+        let at = b.sels.clone()
+        let _ = b.splice(e, e, "\n")
+        b.sels = at
+    }
+    b.commit(before, .Other)
+}

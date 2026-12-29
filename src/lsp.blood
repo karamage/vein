@@ -1,0 +1,267 @@
+/// The conversation with `blood lsp`.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum Want { Init, Hover, Definition, Symbols, Folds, TypeOf }
+
+pub struct Asked {
+    pub id: u64
+    pub want: Want
+    pub path: str
+    pub at: Pos
+}
+
+pub struct Lsp {
+    pub started: bool = false
+    pub ready: bool = false
+    pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub next: u64 = 1
+    pub asked: Vec<Asked> = []
+    /// Restarts since the last healthy answer, so a crashing server isn't restarted forever.
+    pub deaths: u64 = 0
+}
+
+pub fn uri_of(path: str) -> str {
+    let out = "file://"
+    let bytes: [u8] = path
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { out.push_byte(b) } else { out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+    }
+    out
+}
+
+pub fn path_of(uri: str) -> str {
+    let s = if uri.starts_with("file://") { uri[7..].clone() } else { uri.clone() }
+    let out: Vec<u8> = []
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() {
+            let hi = hex_digit(bytes[i + 1])
+            let lo = hex_digit(bytes[i + 2])
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 0 }
+}
+
+/// LSP counts UTF-16 units; the buffer counts bytes.
+pub fn to_utf16(line: str, col: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < col && i < line.len() {
+        let d = std.text.decode_char(line, i)
+        n += if d.c >= 0x10000 { 2 } else { 1 }
+        i += d.len
+    }
+    n
+}
+
+pub fn from_utf16(line: str, units: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while n < units && i < line.len() {
+        let d = std.text.decode_char(line, i)
+        n += if d.c >= 0x10000 { 2 } else { 1 }
+        i += d.len
+    }
+    i
+}
+
+priv fn App.lsp_send(mut a: App, body: str) {
+    a.ask_for(.Send { job: .Lsp, text: "Content-Length: ${body.len()}\r\n\r\n$body" })
+}
+
+priv fn App.lsp_ask(mut a: App, method: str, params: str, want: Want, path: str, at: Pos) {
+    let id = a.lsp.next
+    a.lsp.next += 1
+    // A newer question of the same kind makes the older answer useless.
+    a.lsp.asked.retain({ x => x.want != want })
+    a.lsp.asked.push(Asked { id, want, path: path.clone(), at })
+    a.lsp_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${q(method)},\"params\":$params}")
+}
+
+pub fn App.lsp_start(mut a: App) {
+    if a.tools.blood.is_empty() || a.root.is_empty() { return }
+    let deaths = a.lsp.deaths
+    a.lsp = Lsp { started: true, deaths }
+    for i in 0..a.docs.len() { a.docs[i].lsp_rev = .None }
+    let root = a.root.clone()
+    a.ask_for(.Start { job: .Lsp, argv: [a.tools.blood.clone(), "lsp"], cwd: root.clone(), input: "", keep_open: true })
+    a.lsp_ask("initialize", "{\"processId\":null,\"rootUri\":${q(uri_of(root))},\"capabilities\":{}}", .Init, "", Pos {})
+}
+
+/// Tells the server about every Blood file whose text it hasn't seen.
+pub fn App.lsp_sync(mut a: App) {
+    if !a.lsp.ready { return }
+    for i in 0..a.docs.len() {
+        let d = a.docs[i]
+        if !(d.kind is .File) || !d.path.ends_with(".blood") { continue }
+        let rev = d.buf.rev
+        if d.lsp_rev == Option<u64>.Some(rev) { continue }
+        let doc = "\"uri\":${q(uri_of(d.path))},\"version\":${rev + 1}"
+        let text = q(d.buf.text())
+        let body = if d.lsp_rev is .None {
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{$doc,\"languageId\":\"blood\",\"text\":$text}}}"
+        } else {
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{$doc},\"contentChanges\":[{\"text\":$text}]}}"
+        }
+        a.docs[i].lsp_rev = .Some(rev)
+        a.lsp_send(body)
+    }
+}
+
+pub fn App.lsp_close(mut a: App, path: str) {
+    if a.lsp.ready && path.ends_with(".blood") {
+        a.lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":${q(uri_of(path))}}}}")
+    }
+}
+
+/// Asks about a position in an open document. False when there's nobody to ask.
+pub fn App.lsp_at(mut a: App, ix: u64, at: Pos, want: Want) -> bool {
+    if !a.lsp.ready || !a.docs[ix].path.ends_with(".blood") || a.docs[ix].kind is .Compare { return false }
+    a.lsp_sync()
+    let path = a.docs[ix].path.clone()
+    let method = match want {
+        .Hover | .TypeOf => "textDocument/hover"
+        .Definition => "textDocument/definition"
+        .Folds => "textDocument/foldingRange"
+        _ => "textDocument/documentSymbol"
+    }
+    let doc = "\"textDocument\":{\"uri\":${q(uri_of(path))}}"
+    let params = if want is .Symbols | .Folds { "{$doc}" } else {
+        "{$doc,\"position\":{\"line\":${at.line},\"character\":${to_utf16(a.docs[ix].buf.lines[at.line], at.col)}}}"
+    }
+    a.lsp_ask(method, params, want, path, at)
+    true
+}
+
+pub fn App.on_lsp(mut a: App, bytes: std.bytes.Bytes) {
+    a.lsp.inbox.push_bytes(bytes.view_of())
+    loop {
+        let all: [u8] = a.lsp.inbox.view_of()
+        let .Some(head) = find_blank_line(all) else { return }
+        let n: u64 = 0
+        for line in std.text.from_utf8_lossy(all[0..head]).split("\r\n") {
+            if line.ascii_lower_str().starts_with("content-length:") { n = (try std.text.parse_u64(line[15..].trim())).ok() ?? 0 }
+        }
+        if all.len() < head + 4 + n { return }
+        let body = std.text.from_utf8_lossy(all[head + 4..head + 4 + n])
+        a.lsp.inbox.consume(head + 4 + n)
+        a.on_lsp_message(parse_json(body))
+    }
+}
+
+priv fn find_blank_line(b: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < b.len() {
+        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn App.on_lsp_message(mut a: App, m: std.json.Value) {
+    let method = sub_str(m, "method")
+    if method == "textDocument/publishDiagnostics" {
+        let p = sub(m, "params")
+        a.on_diagnostics(path_of(sub_str(p, "uri")), list_of(sub(p, "diagnostics")))
+        return
+    }
+    if !method.is_empty() {
+        // A request from the server needs some answer, or it may wait for one.
+        if m.get_view("id") is .Some(id) { a.lsp_send("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":null}") }
+        return
+    }
+    let id = sub_num(m, "id")
+    let .Some(k) = a.lsp.asked.find_index({ x => x.id == id }) else { return }
+    let was = a.lsp.asked[k].clone()
+    let _ = try a.lsp.asked.remove(k)
+    let r = sub(m, "result")
+    a.lsp.deaths = 0
+    match was.want {
+        .Init => {
+            a.lsp.ready = true
+            a.lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+            a.lsp_sync()
+            a.timers.symbols = a.after(200)
+        }
+        .Hover => a.on_hover(was, sub_str(sub(r, "contents"), "value"))
+        .TypeOf => a.on_type(was, sub_str(sub(r, "contents"), "value"))
+        .Definition => {
+            let spot = if r.is_array() { (r.at_view(0).map({ move v => v.to_owned() })) ?? std.json.Value.Null } else { r }
+            let uri = sub_str(spot, "uri")
+            if uri.is_empty() { a.on_no_definition(was); return }
+            let start = sub(sub(spot, "range"), "start")
+            a.go(path_of(uri), Pos.at(sub_num(start, "line"), sub_num(start, "character")))
+        }
+        .Symbols => {
+            let .Some(ix) = a.doc_at(was.path) else { return }
+            let out: Vec<Symbol> = []
+            for s in list_of(r) { push_symbol(s, was.path, 0, mut out) }
+            a.docs[ix].symbols = out
+            a.stale = true
+        }
+        .Folds => {
+            let .Some(ix) = a.doc_at(was.path) else { return }
+            let out: Vec<Fold> = []
+            for f in list_of(r) {
+                let fold = Fold { from: sub_num(f, "startLine"), to: sub_num(f, "endLine") }
+                if fold.to > fold.from { out.push(fold) }
+            }
+            a.docs[ix].foldable = out
+            a.stale = true
+        }
+    }
+}
+
+priv fn push_symbol(s: std.json.Value, path: str, depth: u64, mut out: Vec<Symbol>) {
+    let at = sub(sub(s, "selectionRange"), "start")
+    let kind = match sub_num(s, "kind") {
+        5 | 23 => "struct", 6 | 12 => "fn", 8 | 7 => "field", 10 => "enum", 11 => "trait", 13 | 14 => "const", 22 => "variant"
+        _ => ""
+    }
+    let detail = sub_str(s, "detail")
+    let shown = if detail == "test" || detail.starts_with("test ") { "test" } else { kind }
+    out.push(Symbol { name: sub_str(s, "name"), detail, kind: shown, path: path.clone(), line: sub_num(at, "line"), col: sub_num(at, "character"), depth })
+    for c in list_of(sub(s, "children")) { push_symbol(c, path, depth + 1, mut out) }
+}
+
+priv fn App.on_diagnostics(mut a: App, path: str, items: Vec<std.json.Value>) {
+    let ix = a.doc_at(path)
+    let fresh: Vec<Diag> = []
+    for d in items {
+        let r = sub(d, "range")
+        let s = sub(r, "start")
+        let e = sub(r, "end")
+        let from = Pos.at(sub_num(s, "line"), sub_num(s, "character"))
+        let to = Pos.at(sub_num(e, "line"), sub_num(e, "character"))
+        if ix is .Some(i) {
+            if from.line < a.docs[i].buf.lines.len() { from.col = from_utf16(a.docs[i].buf.lines[from.line], from.col) }
+            if to.line < a.docs[i].buf.lines.len() { to.col = from_utf16(a.docs[i].buf.lines[to.line], to.col) }
+        }
+        let severity = match sub_num(d, "severity") { 1 => Severity.Error, 2 => Severity.Warning, _ => Severity.Note }
+        let code = sub_str(d, "code")
+        let text = sub_str(d, "message")
+        // "rejected unknown_field: no such field" says its code twice over.
+        if text.starts_with("rejected ") && (try text.find(": ")) is .Ok(k) { code = text[9..k].clone(); text = text[k + 2..].clone() }
+        fresh.push(Diag { path: path.clone(), from, to, severity, code, text })
+    }
+    a.put_diags(path, fresh)
+}
+
+/// Replaces what is known about one file.
+pub fn App.put_diags(mut a: App, path: str, fresh: Vec<Diag>) {
+    a.diags.retain({ d => d.path != path })
+    for d in fresh { a.diags.push(d.clone()) }
+    if a.doc_at(path) is .Some(i) { a.docs[i].diags = fresh.clone() }
+    a.stale = true
+}

@@ -1,0 +1,68 @@
+/// Syntax colours, lexed only as far down as somebody has looked.
+namespace vein
+
+pub struct Highlight {
+    pub lang: str
+    /// Lexer state on entry to each line; one longer than `spans`.
+    priv entry: Vec<syntax.Lexer>
+    priv spans: Vec<Vec<syntax.Span>>
+}
+
+pub fn Highlight.new(lang: str) -> Highlight {
+    Highlight { lang: lang.clone(), entry: [syntax.start(lang)], spans: [] }
+}
+
+pub fn lang_of(path: str) -> str {
+    if path.ends_with(".blood") { return "blood" }
+    let ext = std.path.extension_view_in(.Posix, path) ?? ""
+    match ext {
+        "md" | "markdown" => "markdown"
+        "json" => "json"
+        "ts" | "tsx" | "js" | "jsx" => "typescript"
+        "rs" => "rust"
+        "py" => "python"
+        "sh" | "zsh" | "bash" => "shell"
+        "c" | "h" | "m" | "cpp" => "c"
+        "sql" => "sql"
+        "yml" | "yaml" | "toml" => "yaml"
+        "diff" | "patch" => "diff"
+        "swift" => "swift"
+        "kt" => "kotlin"
+        _ => ""
+    }
+}
+
+/// Forgets everything from `line` down.
+pub fn Highlight.cut(mut h: Highlight, line: u64) {
+    if line < h.spans.len() {
+        h.spans.truncate(line)
+        h.entry.truncate(line + 1)
+    }
+}
+
+/// Lexes until line `last` is known.
+pub fn Highlight.reach(mut h: Highlight, lines: Vec<str>, last: u64) {
+    let i = h.spans.len()
+    while i <= last && i < lines.len() {
+        let lx = h.entry[i]
+        let out: Vec<syntax.Span> = []
+        // A minified line is not worth colouring and would stall the frame.
+        if lines[i].len() < 4000 { syntax.lex_line(mut lx, lines[i], mut out) }
+        h.spans.push(out)
+        h.entry.push(lx)
+        i += 1
+    }
+}
+
+pub fn Highlight.known(h: Highlight, line: u64) -> bool { line < h.spans.len() }
+
+pub fn Highlight.line(h: Highlight, line: u64) -> view Vec<syntax.Span> { h.spans[line] }
+
+/// Whether a position sits in a string or a comment, where brackets and completion mean nothing.
+pub fn Highlight.is_prose(h: Highlight, at: Pos) -> bool {
+    if at.line >= h.spans.len() { return false }
+    for s in h.spans[at.line] {
+        if at.col > s.start && at.col <= s.end { return s.tone is .StringLit | .Comment }
+    }
+    false
+}

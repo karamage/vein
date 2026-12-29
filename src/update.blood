@@ -1,0 +1,870 @@
+/// What happens: events from outside, timers, and commands.
+namespace vein
+
+pub fn App.new(root: str, home: str, move tools: Tools) -> App {
+    let a = App { root: root.clone(), home: home.clone(), tools }
+    for c in all_cmds() { if !c.keys.is_empty() { a.keys.insert(c.keys.clone(), c.cmd) } }
+    // Second ways to press the same thing. The last ones are where a Japanese keyboard has + and `.
+    for (k, c) in [("⌘I", Cmd.Chat), ("⌃⇥", Cmd.NextTab), ("⌃⇧⇥", Cmd.PrevTab), ("⌥⌘→", Cmd.NextTab), ("⌥⌘←", Cmd.PrevTab), ("⌘[", Cmd.Back), ("⌘]", Cmd.Forward), ("F5", Cmd.Run), ("⌘^", Cmd.ZoomIn), ("⇧⌘;", Cmd.ZoomIn), ("⌃@", Cmd.Terminal), ("⌃⇧@", Cmd.Terminal)] { a.keys.insert(k.clone(), c) }
+    if a.tools.claude.is_empty() && a.tools.has_key { a.settings.backend = .Api }
+    a
+}
+
+/// Asks for everything a freshly opened project needs.
+pub fn App.start(mut a: App) {
+    a.ask_for(.Read { path: a.settings_path(), why: .Settings })
+    if a.root.is_empty() { return }
+    a.recent.retain({ r => r != a.root })
+    let list: Vec<str> = [a.root.clone()]
+    for r in a.recent { if list.len() < 12 { list.push(r.clone()) } }
+    a.recent = list
+    a.ask_for(.Write { path: recent_path(a.home), text: "[${std.text.join(Vec.from_fn<str>(a.recent.len(), { i => q(a.recent[i]) }), ",")}]" })
+    a.ask_for(.Tree)
+    a.ask_for(.Read { path: a.session_path(), why: .Session })
+    a.git_refresh()
+    a.lsp_start()
+    if !a.tools.blood.is_empty() {
+        a.run_blood(.MapStd, ["--json", "map", "--all", "std.**"])
+        a.run_blood(.Guide, ["guide", "language"])
+    }
+}
+
+pub fn App.settings_path(a: App) -> str { "${a.home}/.config/vein/settings.json" }
+
+pub fn recent_path(home: str) -> str { "$home/.config/vein/recent.json" }
+
+pub fn App.session_path(a: App) -> str {
+    let h: u64 = 1469598103934665603
+    let bytes: [u8] = a.root
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    "${a.home}/.config/vein/session-${std.text.fmt_hex_u64(h, 16)}.json"
+}
+
+pub fn App.run_blood(mut a: App, job: Job, args: Vec<str>) {
+    if a.tools.blood.is_empty() { return }
+    let argv: Vec<str> = [a.tools.blood.clone()]
+    for x in args { argv.push(x.clone()) }
+    a.ask_for(.Start { job, argv, cwd: a.root.clone(), input: "", keep_open: false })
+}
+
+pub fn App.git_refresh(mut a: App) {
+    a.ask_for(.Start { job: .Status, argv: ["git", "status", "--porcelain=v1", "-b", "-z", "-uall", "--", "."], cwd: a.root.clone(), input: "", keep_open: false })
+}
+
+// --- events --------------------------------------------------------------------------------------------------
+
+pub fn App.on_ev(mut a: App, move e: Ev) {
+    match move e {
+        .File { path, text, stamp, why } => a.on_file(path, text, stamp, why)
+        .NoFile { path, error, why } => match why {
+            .Open => { a.pending.retain({ p => p.path != path }); a.say("Can't open ${base_name(path)}: $error") }
+            .Session => if a.docs.is_empty() { a.open_something() }
+            _ => ()
+        }
+        .Wrote { path, stamp, error } => a.on_wrote(path, stamp, error)
+        .Tree { entries } => {
+            let first = a.tree.is_empty()
+            if entries.len() != a.tree.len() { a.stale = true }
+            a.tree = entries
+            a.ask_for(.Sources)
+            a.git_refresh()
+            if first && !a.tools.blood.is_empty() { a.run_blood(.MapHere, ["--json", "map", "--all", "**"]) }
+            a.stale = true
+        }
+        .Sources { files } => a.on_sources(files)
+        .Snapshot { files, first } => if first { a.chat.before = files } else { a.on_changed(files); a.maybe_verify() }
+        .ToolDone { ok, output } => a.tool_done(ok, output)
+        .Out { job, bytes } => match job {
+            .Lsp => a.on_lsp(bytes)
+            .Task => a.on_task_bytes(bytes, false)
+            .Agent | .Inline | .Tab | .Message => a.on_ai(job, bytes)
+            _ => ()
+        }
+        .Errs { bytes } => a.on_task_bytes(bytes, true)
+        .Done { job, code, out, err } => a.on_done(job, code, out, err)
+        .Term { bytes } => if a.term is .Some(_) { a.feed_term(bytes) }
+        .TermGone => { a.term_on = false; a.stale = true }
+        .Clip { text } => a.paste(text)
+        .Folders { typed, found } => a.on_folders(typed, found)
+        .Touched { path, stamp } => {
+            if a.doc_at(path) is .Some(ix) && a.docs[ix].stamp != stamp {
+                a.docs[ix].stamp = stamp
+                if a.docs[ix].buf.is_modified() { a.docs[ix].conflict = true; a.stale = true } else { a.ask_for(.Read { path: path.clone(), why: .Reload }) }
+            }
+        }
+    }
+}
+
+priv fn App.on_file(mut a: App, path: str, text: str, stamp: u64, why: ReadFor) {
+    match why {
+        .Settings => a.load_settings(text)
+        .Session => a.load_session(text)
+        .Reload => if a.doc_at(path) is .Some(ix) {
+            a.docs[ix].stamp = stamp
+            if a.docs[ix].buf.text() != text {
+                a.docs[ix].buf.set_text(text)
+                a.docs[ix].buf.mark_saved()
+                a.edited(ix)
+            }
+        }
+        _ => {
+            let ix = a.doc_at(path) ?? a.add_doc(path, text, stamp)
+            let to = a.pending.find_index({ p => p.path == path })
+            a.activate(ix)
+            if to is .Some(k) {
+                let at = a.pending[k].at
+                let _ = try a.pending.remove(k)
+                a.docs[ix].buf.select(Sel.point(at))
+                a.show_line(ix, at.line)
+                a.focus = .Editor
+            }
+            a.timers.lsp = a.after(1)
+        }
+    }
+    a.stale = true
+}
+
+/// With nothing to restore, a project opens on its entry point.
+priv fn App.open_something(mut a: App) {
+    for name in ["main.blood", "src/main.blood", "lib.blood", "src/lib.blood", "README.md"] {
+        if a.tree.any({ e => e.path == name }) { a.open_path(a.full(name), true); return }
+    }
+}
+
+priv fn App.on_sources(mut a: App, files: Vec<Saved>) {
+    if files.is_empty() { return }
+    let first = a.sources.is_empty()
+    // One pass over what's there, one over what's new: a big project has thousands of files.
+    let fresh: Map<str, bool> = Map.new()
+    for f in files { fresh.insert(f.path.clone(), true) }
+    let states: Map<str, u64> = Map.new()
+    for i in 0..a.tests.len() { states.insert("${a.tests[i].path}\n${a.tests[i].name}", i) }
+    let old_tests = a.tests.clone()
+    a.sources.retain({ s => fresh.get_cloned(s.path) is .None })
+    a.shapes.retain({ s => fresh.get_cloned(s.path) is .None })
+    a.tests.retain({ t => fresh.get_cloned(t.path) is .None })
+    for f in files {
+        if f.text.is_empty() { continue }
+        a.sources.push(f.clone())
+        let lines = split_lines(f.text)
+        for s in scan_shapes(lines) { a.shapes.push(Shape { path: f.path.clone(), ..s.clone() }) }
+        for t in scan_tests(f.path, lines) {
+            let n = t.clone()
+            if states.get_cloned("${t.path}\n${t.name}") is .Some(i) { n.state = old_tests[i].state.clone(); n.note = old_tests[i].note.clone() }
+            a.tests.push(n)
+        }
+    }
+    a.tests.sort_by { x, y => if x.path != y.path { x.path.cmp(y.path) } else if x.line < y.line { .Less } else { .Greater } }
+    if !first {
+        a.run_blood(.MapHere, ["--json", "map", "--all", "**"])
+        a.run_blood(.Check, ["--json", "check"])
+    } else { a.run_blood(.Check, ["--json", "check"]) }
+    a.stale = true
+}
+
+priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
+    a.stale = true
+    match job {
+        .Lsp => {
+            a.lsp.ready = false
+            a.lsp.started = false
+            a.lsp.deaths += 1
+            if a.lsp.deaths < 4 && !a.quitting { a.lsp_start() }
+        }
+        .Task => a.on_task_done(code, out, err)
+        .Check => {
+            a.put_check(parse_check(out, a.root))
+            let v = parse_json(out)
+            if v.is_object() { a.project_ok = .Some(sub_bool(v, "ok")) }
+        }
+        .Status => {
+            a.is_repo = code == 0
+            if code == 0 {
+                let (branch, files) = parse_status(out)
+                a.branch = branch
+                a.changes = files
+                for i in 0..a.docs.len() { if a.docs[i].head is .None && a.docs[i].kind is .File { a.want_head(a.docs[i].path.clone()) } }
+            } else { a.branch = ""; a.changes = [] }
+        }
+        .Head => {
+            if a.heads.is_empty() { return }
+            let path = a.heads[0].clone()
+            a.heads.drop_front(1)
+            if a.doc_at(path) is .Some(ix) {
+                // A file git doesn't know yet is new from top to bottom; no need to mark every line.
+                a.docs[ix].head = if code == 0 { .Some(split_lines(out)) } else { .None }
+                a.docs[ix].marks = match a.docs[ix].head { .Some(old) => hunks_between(old, a.docs[ix].buf.lines), .None => [] }
+            }
+            if a.compare_next == path && code == 0 {
+                a.compare_next = ""
+                if a.sources.find_index({ s => s.path == path }) is .Some(k) && a.doc_at(path) is .None { a.open_compare(path, split_lines(out), a.sources[k].text.clone()) } else if a.doc_at(path) is .Some(ix) { a.open_compare(path, split_lines(out), a.docs[ix].buf.text()) }
+            }
+            a.next_head()
+        }
+        .GitDo => {
+            if code != 0 { a.say(if err.is_empty() { out.trim() } else { err.trim() }) } else if a.committing { a.message = Buffer.new(""); a.say("Committed") }
+            a.committing = false
+            for i in 0..a.docs.len() { a.docs[i].head = .None; a.docs[i].marks = [] }
+            a.git_refresh()
+        }
+        .Diff => if out.trim().is_empty() { a.say("There is nothing to commit") } else { a.ask_message(out) }
+        .Grep => {
+            a.search.busy = false
+            a.search.found = parse_grep(out, a.search.asked, a.search.exact || a.search.regex, a.root)
+            if code == 2 { a.say(err.trim()) }
+        }
+        .MapStd => if code == 0 { a.known_std = parse_map(out, false) }
+        .MapHere => if code == 0 && out.starts_with("[") { a.known = parse_map(out, true) }
+        .Guide => if code == 0 { a.guide = out.clone() }
+        // Closing the window without choosing is an error to osascript and nothing to us.
+        .Choose => if code == 0 && !out.trim().is_empty() { a.open_folder(out.trim()) }
+        .Callers => a.on_callers(out)
+        .Verify => a.on_verify(out, err)
+        .Tool => a.tool_done(code == 0, if err.is_empty() { out.clone() } else { "$out\n$err" })
+        .Agent | .Inline | .Tab | .Message => a.on_ai_exit(job, code, err)
+    }
+}
+
+/// Replaces project-wide findings, leaving open files to the language server.
+pub fn App.put_check(mut a: App, found: Vec<Diag>) {
+    let open: Vec<str> = []
+    for d in a.docs { if a.lsp.ready && d.path.ends_with(".blood") { open.push(d.path.clone()) } }
+    a.diags.retain({ d => open.contains(d.path) })
+    for d in found { if !open.contains(d.path) { a.diags.push(d.clone()) } }
+    a.stale = true
+}
+
+// --- running things ----------------------------------------------------------------------------------------------
+
+pub fn App.start_task(mut a: App, kind: TaskKind, title: str, args: Vec<str>) {
+    if a.tools.blood.is_empty() { a.say("The blood compiler wasn't found. See blood-lang.org to install it"); return }
+    a.save_all()
+    if a.task is .Some(t) && t.code is .None { a.ask_for(.Stop { job: .Task }) }
+    a.task = .Some(Task { kind, title: title.clone(), started: a.now })
+    a.panel_open = true
+    a.panel = if kind is .Test { .Tests } else { .Output }
+    a.scroll[Region.Panel.index()] = 0.0
+    a.run_blood(.Task, args)
+    a.stale = true
+}
+
+priv fn App.on_task_bytes(mut a: App, bytes: std.bytes.Bytes, err: bool) {
+    if a.task is .Some(old) {
+        let t = old.clone()
+        if err {
+            t.err_tail.push_bytes(bytes.view_of())
+            for l in take_lines(mut t.err_tail) { t.lines.push(plain_line(l)) }
+        } else { t.tail.push_bytes(bytes.view_of()) }
+        if !(t.kind is .Test) || !starts_json(t.tail) { for l in take_lines(mut t.tail) { t.lines.push(plain_line(l)) } }
+        if t.lines.len() > 5000 { t.lines.drop_front(t.lines.len() - 5000) }
+        a.task = .Some(t)
+        if a.panel is .Output { a.scroll[Region.Panel.index()] = 1000000.0 }
+        a.stale = true
+    }
+}
+
+priv fn starts_json(b: std.bytes.Bytes) -> bool { b.len() > 0 && b.byte(0) == '{' }
+
+/// Drops terminal colour codes.
+pub fn plain_line(s: str) -> str {
+    if !s.contains("\x1b") { return s.clone() }
+    let out: Vec<u8> = []
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 27 {
+            i += 1
+            if i < bytes.len() && bytes[i] == '[' { i += 1; while i < bytes.len() && !(bytes[i] >= 64 && bytes[i] <= 126) { i += 1 } }
+            i += 1
+            continue
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn App.on_task_done(mut a: App, code: i64, out: str, err: str) {
+    let .Some(old) = a.task else { return }
+    let t = old.clone()
+    let rest = std.text.from_utf8_lossy(t.tail.view_of())
+    t.tail = std.bytes.Bytes.new()
+    if t.err_tail.len() > 0 { t.lines.push(plain_line(std.text.from_utf8_lossy(t.err_tail.view_of()))); t.err_tail = std.bytes.Bytes.new() }
+    t.code = .Some(code)
+    t.took = a.now - t.started
+    match t.kind {
+        .Test => {
+            let v = parse_json(rest)
+            if v.is_object() {
+                a.put_tests(parse_tests(rest))
+                for r in list_of(sub(v, "refusals")) { for l in sub_str(r, "why").lines() { t.lines.push(l.clone()) } }
+                if a.tests.any({ x => x.state == "run" }) { for i in 0..a.tests.len() { if a.tests[i].state == "run" { a.tests[i].state = "" } } }
+                if !list_of(sub(v, "refusals")).is_empty() { a.panel = .Output }
+            }
+        }
+        .Lint => {
+            let found = parse_lint(rest, a.root)
+            a.put_check(found)
+            for d in found { t.lines.push("${a.short(d.path)}:${d.from.line + 1}:${d.from.col + 1}  ${d.code}  ${d.text.replace("\n", "  ")}") }
+            if found.is_empty() { t.lines.push("Nothing to report.") }
+        }
+        _ => if !rest.is_empty() { t.lines.push(plain_line(rest)) }
+    }
+    a.task = .Some(t.clone())
+    if t.kind is .Check | .Build | .Run { a.run_blood(.Check, ["--json", "check"]) }
+}
+
+/// Files test outcomes under the tests they belong to.
+pub fn App.put_tests(mut a: App, rows: Vec<TestRow>) {
+    for r in rows {
+        match a.tests.find_index({ t => t.name == r.name }) {
+            .Some(i) => { a.tests[i].state = r.state.clone(); a.tests[i].note = r.note.clone() }
+            .None => a.tests.push(TestRow { path: "${a.root}/${r.path}", ..r.clone() })
+        }
+    }
+    a.stale = true
+}
+
+pub fn App.run_test(mut a: App, name: str) {
+    if a.tests.find_index({ t => t.name == name }) is .Some(i) { a.tests[i].state = "run" }
+    a.start_task(.Test, "test $name", ["--json", "test", name.clone()])
+}
+
+// --- symbols, hover, callers ----------------------------------------------------------------------------------------
+
+pub fn App.on_hover(mut a: App, was: Asked, said: str) {
+    let text = said.clone()
+    let .Some(ix) = a.here() else { return }
+    if a.docs[ix].path != was.path { return }
+    let faults: Vec<Diag> = []
+    for d in a.docs[ix].diags { if !was.at.before(d.from) && (was.at.before(d.to) || was.at == d.to) { faults.push(d.clone()) } }
+    if text.is_empty() && was.at.line < a.docs[ix].buf.lines.len() && a.docs[ix].path.ends_with(".blood") {
+        // The server knows declarations; what a local or a field holds is worked out here.
+        let w = a.docs[ix].buf.word_at(a.docs[ix].buf.clamp(was.at))
+        let whole = receiver_before(a.docs[ix].buf.lines[was.at.line], w.to().col)
+        if w.from().before(w.to()) && !whole.is_empty() && !a.docs[ix].hl.is_prose(was.at) {
+            let ty = a.type_of(ix, was.at, whole)
+            if !ty.is_empty() { text = "```blood\n${a.docs[ix].buf.slice(w.from(), w.to())}: $ty\n```" }
+        }
+    }
+    if text.is_empty() && faults.is_empty() { a.hover = .None } else { a.hover = .Some(HoverCard { at: was.at, text: text.clone(), diags: faults }) }
+    a.scroll[Region.Hover.index()] = 0.0
+    a.stale = true
+}
+
+pub fn App.on_type(mut a: App, was: Asked, text: str) { let _ = (a.now, was.id, text.len()) }
+
+/// The server found nothing: look the word up in the symbol map before giving up.
+pub fn App.on_no_definition(mut a: App, was: Asked) {
+    let .Some(ix) = a.doc_at(was.path) else { return }
+    if was.at.line >= a.docs[ix].buf.lines.len() { return }
+    let w = a.docs[ix].buf.word_at(a.docs[ix].buf.clamp(was.at))
+    let word = a.docs[ix].buf.slice(w.from(), w.to())
+    for s in a.sources {
+        let lines = split_lines(s.text)
+        for i in 0..lines.len() {
+            for lead in ["fn ", "struct ", "enum ", "trait ", "const ", "service ", "layer ", "type "] {
+                if (try lines[i].find("$lead$word")) is .Ok(c) && (c == 0 || lines[i].starts_with("pub ") || lines[i].starts_with("priv ")) && word_hits(lines[i], word).contains(c + lead.len()) {
+                    a.go(s.path.clone(), Pos.at(i, c + lead.len()))
+                    return
+                }
+            }
+        }
+    }
+    a.say("No definition found for “$word”")
+}
+
+priv fn App.on_callers(mut a: App, out: str) {
+    let v = parse_json(out)
+    a.search.busy = false
+    a.search.found = []
+    for c in list_of(sub(v, "callers")) {
+        let line = sub_num(c, "line")
+        let path = "${a.root}/${sub_str(c, "file")}"
+        a.search.found.push(Found { path, line: if line > 0 { line - 1 } else { 0 }, col: 0, text: "${sub_str(c, "kind")} ${sub_str(c, "name")}" })
+    }
+    if a.search.found.is_empty() { a.say("Nothing calls it") } else {
+        a.side_open = true
+        a.side = .Search
+        a.search.asked = "callers of ${sub_str(v, "target")}"
+    }
+}
+
+/// The compiler's full name for the word at the caret, if it knows one.
+pub fn App.symbol_here(a: App, ix: u64) -> str {
+    let b = a.docs[ix].buf.clone()
+    let w = b.word_at(b.caret())
+    let word = b.slice(w.from(), w.to())
+    let ns = namespace_of(b.lines)
+    let line = b.lines[w.from().line].clone()
+    let from = w.from().col
+    while from > 0 && (is_word(line.byte(from - 1).to_u32()) || line.byte(from - 1) == '.') { from -= 1 }
+    let dotted = line[from..w.to().col].clone()
+    for name in ["$ns.$dotted", dotted.clone(), "$ns.$word"] { if a.known.any({ k => k.name == name }) || a.known_std.any({ k => k.name == name }) { return name.clone() } }
+    for k in a.known { if k.name.ends_with(".$word") { return k.name.clone() } }
+    "$ns.$dotted"
+}
+
+// --- searching ----------------------------------------------------------------------------------------------------------
+
+pub fn App.run_search(mut a: App) {
+    let what = a.search.what.text()
+    a.search.asked = what.clone()
+    if what.is_empty() { a.search.found = []; a.search.busy = false; a.stale = true; return }
+    a.search.busy = true
+    let argv: Vec<str> = ["/usr/bin/grep", "-rnI", "--null", "-m", "200"]
+    argv.push(if a.search.regex { "-E" } else { "-F" })
+    if !a.search.exact { argv.push("-i") }
+    if a.search.word { argv.push("-w") }
+    for d in SKIP_DIRS { argv.push("--exclude-dir=$d") }
+    argv.push("-e")
+    argv.push(what)
+    argv.push(".")
+    a.ask_for(.Start { job: .Grep, argv, cwd: a.root.clone(), input: "", keep_open: false })
+    a.stale = true
+}
+
+pub const SKIP_DIRS: [str; 10] = [".git", ".blood", ".toolchain", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".idea"]
+
+/// Replaces every hit of the project search.
+pub fn App.replace_found(mut a: App) {
+    let what = a.search.asked.clone()
+    let with = a.search.with.text()
+    if what.is_empty() || a.search.regex { return }
+    let done: Vec<str> = []
+    let count: u64 = 0
+    for f in a.search.found.clone() {
+        if done.contains(f.path) { continue }
+        done.push(f.path.clone())
+        let text = match a.doc_at(f.path) {
+            .Some(ix) => a.docs[ix].buf.text()
+            .None => match a.sources.find_index({ s => s.path == f.path }) { .Some(k) => a.sources[k].text.clone(), .None => continue }
+        }
+        let b = Buffer.new(text)
+        let hits = b.find_all(what, a.search.exact)
+        let k = hits.len()
+        count += k
+        while k > 0 { k -= 1; let _ = b.splice(hits[k].from(), hits[k].to(), with) }
+        if a.doc_at(f.path) is .Some(ix) { a.docs[ix].buf.set_text(b.text()); a.edited(ix); a.save(ix) } else { a.ask_for(.Write { path: f.path.clone(), text: b.text() }) }
+    }
+    a.say("Replaced $count in ${done.len()} ${if done.len() == 1 { "file" } else { "files" }}")
+    a.timers.search = a.after(300)
+}
+
+// --- the palette ------------------------------------------------------------------------------------------------------------
+
+pub fn App.open_palette(mut a: App, kind: PaletteKind) {
+    a.palette = .Some(Palette { kind, input: Buffer.new(if kind is .NewFile { "src/" } else { "" }) })
+    if a.palette is .Some(p) { let q = p.clone(); q.input.travel(.Bottom, false); a.palette = .Some(q) }
+    a.focus = .Palette
+    a.suggest = .None
+    a.hover = .None
+    a.scroll[Region.Palette.index()] = 0.0
+    a.fill_palette()
+}
+
+pub fn App.fill_palette(mut a: App) {
+    let .Some(old) = a.palette else { return }
+    let p = old.clone()
+    let text = p.input.text()
+    // One box for everything, by its first letter, as people expect.
+    if p.kind is .Files {
+        if text.starts_with(">") { p.kind = .Commands; p.input = Buffer.new(text[1..].clone()); p.input.travel(.Bottom, false) }
+        if text.starts_with(":") { p.kind = .Line; p.input = Buffer.new(text[1..].clone()); p.input.travel(.Bottom, false) }
+        if text.starts_with("@") { p.kind = .Symbols; p.input = Buffer.new(text[1..].clone()); p.input.travel(.Bottom, false) }
+        if text.starts_with("#") { p.kind = .ProjectSymbols; p.input = Buffer.new(text[1..].clone()); p.input.travel(.Bottom, false) }
+        text = p.input.text()
+    }
+    let all: Vec<Pick> = []
+    match p.kind {
+        .Commands => for c in all_cmds() { all.push(Pick { title: c.title.clone(), detail: "", note: c.keys.clone(), icon: "", spans: [], act: .Run(c.cmd) }) }
+        .Files | .Mention => {
+            // Open files first, most useful when nothing is typed.
+            let shown: Vec<str> = []
+            for d in a.docs { if d.kind is .File { let s = a.short(d.path); shown.push(s.clone()); all.push(file_pick(s, a.root, p.kind)) } }
+            for e in a.tree { if !e.is_dir && !shown.contains(e.path) { all.push(file_pick(e.path, a.root, p.kind)) } }
+        }
+        .Symbols => if a.here() is .Some(ix) {
+            for s in a.docs[ix].symbols { all.push(Pick { title: s.name.clone(), detail: s.detail.clone(), note: "${s.line + 1}", icon: kind_icon(s.kind), spans: [], act: .Go { path: s.path.clone(), line: s.line, col: s.col } }) }
+        }
+        .ProjectSymbols => for s in a.sources {
+            let lines = split_lines(s.text)
+            for i in 0..lines.len() {
+                if decl_of(lines[i]) is .Some((kind, name)) { all.push(Pick { title: name, detail: a.short(s.path), note: "", icon: kind_icon(kind), spans: [], act: .Go { path: s.path.clone(), line: i, col: 0 } }) }
+            }
+        }
+        .Line => ()
+        .Folder => {
+            if text.trim().is_empty() {
+                all.push(Pick { title: "Choose in Finder…", detail: "", note: "", icon: "macwindow", spans: [], act: .Finder })
+                for r in a.recent { if r != a.root { all.push(a.folder_pick(r, "Recent")) } }
+            } else {
+                // What was found for the last letter stays until this one's answer arrives.
+                all = p.picks.clone()
+                all.retain({ k => k.act is .Folder(_) })
+                a.ask_for(.Folders { typed: a.from_home(text.trim()) })
+            }
+        }
+        .NewFile => ()
+    }
+    p.picks = if p.kind is .Folder { all } else { pick_best(all, text, p.kind is .Files | .Mention) }
+    if p.at >= p.picks.len() || !text.is_empty() { p.at = 0 }
+    a.palette = .Some(p)
+    a.stale = true
+}
+
+/// `~/x` and a bare `x` both mean something below the home folder.
+pub fn App.from_home(a: App, path: str) -> str {
+    if path == "~" { a.home.clone() } else if path.starts_with("~/") { "${a.home}${path[1..]}" } else if path.starts_with("/") { path.clone() } else { "${a.home}/$path" }
+}
+
+/// The path as people write it, with `~` for the home folder.
+pub fn App.at_home(a: App, path: str) -> str {
+    if !a.home.is_empty() && (path == a.home || path.starts_with("${a.home}/")) { "~${path[a.home.len()..]}" } else { path.clone() }
+}
+
+priv fn App.folder_pick(a: App, path: str, note: str) -> Pick {
+    Pick { title: base_name(path), detail: a.at_home(parent_of(path)), note: note.clone(), icon: "folder", spans: [], act: .Folder(path.clone()) }
+}
+
+pub fn App.on_folders(mut a: App, typed: str, found: Vec<(str, bool)>) {
+    let .Some(old) = a.palette else { return }
+    let p = old.clone()
+    if !(p.kind is .Folder) || p.input.text().trim().is_empty() || a.from_home(p.input.text().trim()) != typed { return }
+    p.picks = []
+    for (path, project) in found { p.picks.push(a.folder_pick(path, if project { "Blood project" } else { "" })) }
+    p.at = 0
+    a.palette = .Some(p)
+    a.stale = true
+}
+
+/// Tab goes into the chosen folder and shows what is below it.
+pub fn App.enter_folder(mut a: App) {
+    let .Some(old) = a.palette else { return }
+    let p = old.clone()
+    if p.at >= p.picks.len() { return }
+    if p.picks[p.at].act is .Folder(path) {
+        p.input = Buffer.new("$path/")
+        p.input.travel(.Bottom, false)
+        a.palette = .Some(p)
+        a.fill_palette()
+    }
+}
+
+/// Leaves this project for another one, unless that would lose something.
+pub fn App.open_folder(mut a: App, path: str) {
+    let to = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    if to == a.root { a.say("${base_name(to)} is already open"); return }
+    if a.docs.find_index({ d => d.buf.is_modified() && !d.buf.is_empty() && !(d.kind is .Compare) }) is .Some(i) && a.close_twice != std.u64.MAX {
+        a.close_twice = std.u64.MAX
+        a.activate(i)
+        a.say("${a.docs[i].name} has unsaved changes. Open the folder again to discard them")
+        return
+    }
+    if a.chat.busy { a.say("The agent is still working. Stop it before you leave this project"); return }
+    a.open_root = to
+}
+
+priv fn file_pick(short: str, root: str, kind: PaletteKind) -> Pick {
+    let full = if short.starts_with("/") { short.clone() } else { "$root/$short" }
+    Pick { title: base_name(short), detail: parent_of(short), note: "", icon: file_icon(short), spans: [], act: if kind is .Mention { .Mention(full) } else { .Go { path: full, line: std.u64.MAX, col: 0 } } }
+}
+
+/// Kind and name declared on a line, if it declares something at top level.
+pub fn decl_of(line: str) -> Option<(str, str)> {
+    let t = line.clone()
+    for lead in ["pub ", "priv ", "linear "] { if t.starts_with(lead) { t = t[lead.len()..].clone() } }
+    if t.starts_with("test \"") { return .Some(("test", t[6..(try t.find_from("\"", 6)).ok() ?? t.len()].clone())) }
+    for k in ["fn", "struct", "enum", "trait", "const", "service", "layer", "type"] {
+        if t.starts_with("$k ") {
+            let rest = t[k.len() + 1..].clone()
+            let end = rest.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })
+            if end > 0 { return .Some((k.clone(), rest[0..end].clone())) }
+        }
+    }
+    .None
+}
+
+/// Fuzzy-ranks picks by title, then by where they are.
+priv fn pick_best(all: Vec<Pick>, text: str, by_path: bool) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    if text.trim().is_empty() { for i in 0..all.len() { if i < 200 { out.push(all[i].clone()) } }; return out }
+    let m = fuzzy.Matcher.new(.Smart)
+    let scored: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        let best: Option<i64> = .None
+        if m.score_only(text, all[i].title) is .Some(s) { best = .Some(s * 2 + 20) }
+        if by_path && best is .None && !all[i].detail.is_empty() { if m.score_only(text, "${all[i].detail}/${all[i].title}") is .Some(s) { best = .Some(s) } }
+        if best is .Some(s) { scored.push((s, i)) }
+    }
+    scored.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else if x.1 < y.1 { .Less } else { .Greater } }
+    for k in 0..scored.len() {
+        if k >= 100 { break }
+        let p = all[scored[k].1].clone()
+        if m.match_indices(text, p.title) is .Some(hit) { p.spans = hit.positions.clone() }
+        out.push(p)
+    }
+    out
+}
+
+pub fn App.accept_pick(mut a: App, which: u64) {
+    let .Some(p) = a.palette.clone() else { return }
+    let text = p.input.text().trim()
+    a.palette = .None
+    a.focus = if p.kind is .Mention { .Chat } else { .Editor }
+    a.stale = true
+    match p.kind {
+        .Line => {
+            let n = (try std.text.parse_u64(text)).ok() ?? 0
+            if n > 0 && a.here() is .Some(ix) { a.remember(); a.docs[ix].buf.select(Sel.point(Pos.at(n - 1, 0))); a.show_line(ix, a.docs[ix].buf.caret().line) }
+            return
+        }
+        .NewFile => { a.create_file(text); return }
+        _ => ()
+    }
+    if which >= p.picks.len() { if p.kind is .Folder { a.say("There's no folder there") }; return }
+    match p.picks[which].act {
+        .Run(c) => a.run(c)
+        .Go { path, line, col } => if line == std.u64.MAX { a.open_path(path, true) } else { a.go(path, Pos.at(line, col)) }
+        .Mention(path) => a.mention_file(path)
+        .Folder(path) => a.open_folder(path)
+        .Finder => a.ask_for(.Start { job: .Choose, argv: ["/usr/bin/osascript", "-e", "tell me to activate", "-e", "POSIX path of (choose folder with prompt \"Open a project\")"], cwd: "/", input: "", keep_open: false })
+    }
+}
+
+/// Saves the untitled file in front under a name, or makes an empty one.
+priv fn App.create_file(mut a: App, name: str) {
+    if name.is_empty() || name.ends_with("/") { return }
+    let path = a.full(name)
+    if a.tree.any({ e => e.path == name }) { a.say("$name already exists"); a.open_path(path, true); return }
+    if a.here() is .Some(ix) && a.docs[ix].kind is .Scratch {
+        a.docs[ix].kind = .File
+        a.docs[ix].path = path.clone()
+        a.docs[ix].name = base_name(path)
+        a.docs[ix].hl = Highlight.new(lang_of(path))
+        a.save(ix)
+    } else {
+        // A new Blood file starts in the namespace its neighbours use.
+        let ns = if path.ends_with(".blood") { match a.sources.find_index({ s => parent_of(s.path) == parent_of(path) }) { .Some(k) => "namespace ${namespace_of(split_lines(a.sources[k].text))}\n\n", .None => "namespace main\n\n" } } else { "" }
+        a.ask_for(.Write { path: path.clone(), text: ns })
+        a.pending.push(Place { path: path.clone(), at: Pos.at(2, 0) })
+        a.want_pin = true
+        a.ask_for(.Read { path, why: .Open })
+    }
+    a.timers.tree = a.after(100)
+}
+
+pub fn App.mention_file(mut a: App, path: str) {
+    let text = match a.doc_at(path) { .Some(ix) => a.docs[ix].buf.text(), .None => match a.sources.find_index({ s => s.path == path }) { .Some(k) => a.sources[k].text.clone(), .None => "" } }
+    if !a.chat.mentions.any({ m => m.path == path && m.lines is .None }) {
+        a.chat.mentions.push(Mention { path: path.clone(), lines: .None, text: if text.is_empty() { "(read this file)" } else { text } })
+    }
+    // The @ that opened the list has done its job.
+    let t = a.chat.input.text()
+    let c = a.chat.input.caret()
+    if t.contains("@") && c.col > 0 && a.chat.input.lines[c.line].byte(c.col - 1) == '@' { a.chat.input.erase(.Left) }
+}
+
+/// Selected lines become context for the next message.
+pub fn App.mention_selection(mut a: App) -> bool {
+    let .Some(ix) = a.here() else { return false }
+    let s = a.docs[ix].buf.main()
+    if s.is_point() { return false }
+    let first = s.from().line
+    let last = if s.to().col == 0 && s.to().line > first { s.to().line - 1 } else { s.to().line }
+    let text = a.docs[ix].buf.slice(Pos.at(first, 0), Pos.at(last, a.docs[ix].buf.lines[last].len()))
+    let path = if a.docs[ix].path.is_empty() { a.docs[ix].name.clone() } else { a.docs[ix].path.clone() }
+    a.chat.mentions.retain({ m => !(m.path == path && m.lines == Option<(u64, u64)>.Some((first, last))) })
+    a.chat.mentions.push(Mention { path, lines: .Some((first, last)), text })
+    true
+}
+
+// --- settings and session --------------------------------------------------------------------------------------------------------
+
+priv fn App.load_settings(mut a: App, text: str) {
+    let v = parse_json(text)
+    if !v.is_object() { a.say("settings.json isn't valid JSON, so the defaults are in use"); return }
+    let s = Settings {}
+    s.dark = sub_str(v, "theme") != "light"
+    if v.get_view("font_size") is .Some(n) { let pt = (n.as_f64() ?? 13.0).to_f32(); if pt >= 8.0 && pt <= 32.0 { s.code_pt = pt } }
+    s.backend = match sub_str(v, "ai_backend") { "api" => .Api, "claude" => .Claude, _ => if a.tools.claude.is_empty() && a.tools.has_key { .Api } else { .Claude } }
+    s.model = sub_str(v, "ai_model")
+    if !sub_str(v, "tab_model").is_empty() { s.tab_model = sub_str(v, "tab_model") }
+    s.ai_tab = sub_bool(v, "ai_tab")
+    if v.get_view("verify_agent") is .Some(x) { s.verify = x.as_bool() ?? true }
+    s.wrap = sub_bool(v, "word_wrap")
+    a.settings = s.clone()
+    a.theme = if s.dark { Theme.dark() } else { Theme.light() }
+    a.relayout()
+}
+
+pub fn App.settings_text(a: App) -> str {
+    let s = a.settings
+    "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"word_wrap\": ${s.wrap},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
+}
+
+pub fn App.keep_settings(mut a: App) {
+    a.ask_for(.Write { path: a.settings_path(), text: a.settings_text() })
+    a.relayout()
+}
+
+pub fn App.relayout(mut a: App) {
+    for i in 0..a.docs.len() { a.docs[i].laid_rev = 0 }
+    a.metrics_due = true
+    a.stale = true
+}
+
+priv fn App.load_session(mut a: App, text: str) {
+    let v = parse_json(text)
+    let files = list_of(sub(v, "files"))
+    if sub_num(v, "side_w") >= 160 { a.side_w = sub_num(v, "side_w").to_f32() }
+    if sub_num(v, "chat_w") >= 260 { a.chat_w = sub_num(v, "chat_w").to_f32() }
+    if sub_num(v, "panel_h") >= 100 { a.panel_h = sub_num(v, "panel_h").to_f32() }
+    if v.get_view("side_open") is .Some(x) { a.side_open = x.as_bool() ?? true }
+    if v.get_view("chat_open") is .Some(x) { a.chat_open = x.as_bool() ?? true }
+    let front = sub_str(v, "front")
+    let any = false
+    a.want_pin = true
+    for f in files {
+        let path = sub_str(f, "path")
+        if path.is_empty() || path == front { continue }
+        any = true
+        a.pending.push(Place { path: path.clone(), at: Pos.at(sub_num(f, "line"), sub_num(f, "col")) })
+        a.ask_for(.Read { path, why: .Open })
+    }
+    // Last, so that it ends up in front.
+    for f in files {
+        if sub_str(f, "path") == front && !front.is_empty() {
+            any = true
+            a.pending.push(Place { path: front.clone(), at: Pos.at(sub_num(f, "line"), sub_num(f, "col")) })
+            a.ask_for(.Read { path: front.clone(), why: .Open })
+        }
+    }
+    if !any { a.open_something() }
+}
+
+pub fn App.keep_session(mut a: App) {
+    if a.root.is_empty() { return }
+    let files = ""
+    for d in a.docs {
+        if !(d.kind is .File) || d.path.is_empty() || d.preview { continue }
+        if !files.is_empty() { files.push(",") }
+        let p = d.buf.caret()
+        files.push("{\"path\":${q(d.path)},\"line\":${p.line},\"col\":${p.col}}")
+    }
+    let front = match a.here() { .Some(ix) => a.docs[ix].path.clone(), .None => "" }
+    let text = "{\"root\":${q(a.root)},\"front\":${q(front)},\"side_w\":${a.side_w.to_u64()},\"chat_w\":${a.chat_w.to_u64()},\"panel_h\":${a.panel_h.to_u64()},\"side_open\":${a.side_open},\"chat_open\":${a.chat_open},\"files\":[$files]}"
+    a.ask_for(.Write { path: a.session_path(), text })
+}
+
+// --- time ------------------------------------------------------------------------------------------------------------------------------
+
+/// Runs whatever has come due. Called on every turn with the current time.
+pub fn App.tick(mut a: App, now: u64) {
+    a.now = now
+    let t = a.timers
+    if t.lsp != 0 && t.lsp <= now { a.timers.lsp = 0; a.lsp_sync() }
+    if t.symbols != 0 && t.symbols <= now {
+        a.timers.symbols = 0
+        if a.here() is .Some(ix) {
+            let _ = a.lsp_at(ix, Pos {}, .Symbols)
+            let _ = a.lsp_at(ix, Pos {}, .Folds)
+        }
+    }
+    if t.search != 0 && t.search <= now { a.timers.search = 0; a.run_search() }
+    if t.complete != 0 && t.complete <= now { a.timers.complete = 0; if a.here() is .Some(ix) && a.focus is .Editor { a.reach_caret(ix); a.complete(ix, false) } }
+    if t.ghost != 0 && t.ghost <= now { a.timers.ghost = 0; if a.here() is .Some(ix) && a.focus is .Editor && a.suggest is .None { a.predict(ix) } }
+    if t.tree != 0 && t.tree <= now { a.timers.tree = 0; a.ask_for(.Tree) }
+    if t.session != 0 && t.session <= now { a.timers.session = 0; a.keep_session() }
+    if t.hover != 0 && t.hover <= now { a.timers.hover = 0; a.hover_now() }
+    if !a.toast.is_empty() && a.toast_until <= now { a.toast = ""; a.stale = true }
+    let on = (now - a.typed_at) / (530 * MS) % 2 == 0 || !a.focused
+    if on != a.caret_on { a.caret_on = on; a.stale = true }
+}
+
+/// Milliseconds until there is something to do again, so that waiting costs nothing.
+pub fn App.nap(a: App) -> u64 {
+    // With the focus elsewhere only the check for changed files is left.
+    let until = a.now + (if a.focused { 530 - (a.now - a.typed_at) / MS % 530 + 1 } else { 1000 }) * MS
+    let t = a.timers
+    for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, a.toast_until] {
+        if due > a.now && due < until { until = due }
+    }
+    std.num.max((until - a.now) / MS, 5)
+}
+
+/// Completion asks whether the caret is inside a string, so colours have to be up to date first.
+pub fn App.reach_caret(mut a: App, ix: u64) {
+    let line = a.docs[ix].buf.caret().line
+    let lines = a.docs[ix].buf.lines.clone()
+    a.docs[ix].hl.reach(lines, line)
+}
+
+priv fn App.hover_now(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    let e = a.frame().editor
+    let x = a.canvas.mouse_x
+    let y = a.canvas.mouse_y
+    if !inside(e, x, y) || x < e.x + a.gutter_w(ix) || a.grab is .Some(_) || a.palette is .Some(_) { return }
+    let p = a.pos_at(ix, x, y)
+    // Past the end of the line there's nothing to say.
+    let line = a.docs[ix].buf.lines[p.line].clone()
+    if p.col >= line.len() || (!is_word(line.scalar_at(p.col)) && !a.docs[ix].diags.any({ d => !p.before(d.from) && p.before(d.to) })) { return }
+    let asked = Asked { id: 0, want: .Hover, path: a.docs[ix].path.clone(), at: p }
+    if !a.lsp_at(ix, p, .Hover) { a.on_hover(asked, "") }
+}
+
+// --- the terminal ----------------------------------------------------------------------------------------------------------------------------
+
+pub fn App.open_terminal(mut a: App) {
+    a.panel_open = true
+    a.panel = .Terminal
+    a.focus = .Term
+    if !a.term_on {
+        let (rows, cols) = a.term_grid()
+        a.term = .Some(vt.Terminal.new(rows, cols))
+        a.term_rows = rows
+        a.term_cols = cols
+        a.term_on = true
+        a.ask_for(.TermStart { rows, cols })
+    }
+    a.stale = true
+}
+
+pub const TERM_PT: f32 = 12.0
+
+/// Rows and columns that fit the panel.
+pub fn App.term_grid(a: App) -> (u64, u64) {
+    let p = a.frame().panel
+    let cell = a.cell * TERM_PT / a.settings.code_pt
+    let rows = ((p.h - 46.0) / TERM_LINE).to_u64()
+    let cols = ((p.w - 28.0) / cell).to_u64()
+    (if rows < 2 { 2 } else { rows }, if cols < 10 { 10 } else { cols })
+}
+
+pub const TERM_LINE: f32 = 17.0
+
+/// Keeps the shell's idea of its size in step with the panel.
+pub fn App.fit_terminal(mut a: App) {
+    if !a.term_on || !a.panel_open || !(a.panel is .Terminal) { return }
+    let (rows, cols) = a.term_grid()
+    if rows == a.term_rows && cols == a.term_cols { return }
+    a.term_rows = rows
+    a.term_cols = cols
+    let held = std.mem.take(mut a.term)
+    if move held is .Some(t) { let t = t; t.resize(rows, cols); a.term = .Some(t) }
+    a.ask_for(.TermSize { rows, cols })
+}
+
+priv fn App.feed_term(mut a: App, bytes: std.bytes.Bytes) {
+    let held = std.mem.take(mut a.term)
+    if move held is .Some(t) {
+        let t = t
+        t.feed(bytes.view_of())
+        let events: Vec<vt.Event> = []
+        t.drain_events(mut events)
+        for e in events { if e is .Reply(r) { a.ask_for(.TermSend { bytes: std.text.from_utf8_lossy(r.view_of()) }) } }
+        a.term = .Some(t)
+    }
+    a.stale = true
+}

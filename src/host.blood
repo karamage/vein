@@ -1,0 +1,467 @@
+/// The outside world: does what `App` asks for, and hands back what came of it. Everything here is
+/// polled from the main loop, so there are no threads and nothing to lock.
+namespace vein
+
+/// One running child process.
+priv struct Proc {
+    job: Job
+    child: std.sys.IoChild
+    /// Input it hasn't taken yet.
+    todo: std.bytes.Bytes
+    keep_open: bool
+    shut: bool = false
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    err: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_end: bool = false
+    err_end: bool = false
+}
+
+priv struct Stamp { path: str, ns: u64, len: u64 }
+
+pub struct Host {
+    priv procs: Vec<Proc> = Vec.new_linear<Proc>()
+    /// The terminal's shell; at most one.
+    priv shell: Vec<pty.Pty> = Vec.new_linear<pty.Pty>()
+    priv root: str
+    priv home: str
+    /// `PATH` for children, with the compiler's folder in front.
+    priv path: str
+    priv env: Vec<str>
+    priv seen: Map<str, u64> = Map.new()
+    priv snap: Map<str, u64> = Map.new()
+    priv looked: u64 = 0
+    /// When the language server was last asked something, since its answers come unannounced.
+    priv talked: u64 = 0
+    /// Clipboard text for a headless run, where there is no pasteboard to talk to.
+    pub clip: str = ""
+    pub window: u64 = 0
+    pub quit: bool = false
+}
+
+/// Finds the programs Vein drives and prepares the environment they get.
+pub fn find_tools(root: str) -> (Tools, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let blood = std.sys.Env.var_non_empty("VEIN_BLOOD") ?? seek("blood", path)
+    let claude = std.sys.Env.var_non_empty("VEIN_CLAUDE") ?? seek("claude", path)
+    if blood.is_empty() { blood = seek("blood", "$root/.toolchain:$home/.blood/bin:$home/.local/bin:/opt/homebrew/bin:/usr/local/bin") }
+    if claude.is_empty() { claude = seek("claude", "$home/.local/bin:$home/.claude/local:/opt/homebrew/bin:/usr/local/bin") }
+    // Started from the Dock the environment is nearly empty; the login shell knows the real one.
+    if blood.is_empty() || claude.is_empty() {
+        let c = std.sys.command(std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh")
+        c.args = ["-lic", "printf 'vein:%s' \"$$PATH\""]
+        c.timeout_ns = 4000 * MS
+        let ran: Option<std.sys.Output> = try std.sys.Process.run(c)
+        if ran is .Some(o) {
+            let text = std.text.from_utf8_lossy(o.stdout)
+            if (try text.rfind("vein:")) is .Ok(i) {
+                path = text[i + 5..].trim().clone()
+                if blood.is_empty() { blood = seek("blood", path) }
+                if claude.is_empty() { claude = seek("claude", path) }
+            }
+        }
+    }
+    if !blood.is_empty() { path = "${parent_of(blood)}:$path" }
+    (Tools { blood, claude, curl: std.sys.Env.var_non_empty("VEIN_CURL") ?? "/usr/bin/curl", has_key: std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") is .Some(_) }, path)
+}
+
+priv fn seek(name: str, path: str) -> str needs { std.sys.Fs } {
+    for d in path.split(":") {
+        if !d.starts_with("/") { continue }
+        let full = "$d/$name"
+        if (try std.sys.Fs.stat(full)) is .Ok(s) && !(s.kind is .Dir) && s.mode & 0o111 != 0 { return full }
+    }
+    ""
+}
+
+pub fn Host.new(root: str, home: str, path: str) -> Host needs { std.sys.Env } {
+    let env: Vec<str> = ["PATH=$path", "TERM=dumb", "NO_COLOR=1"]
+    for e in std.sys.Env.vars() { if e.0 != "PATH" && e.0 != "TERM" && e.0 != "NO_COLOR" { env.push("${e.0}=${e.1}") } }
+    Host { root: root.clone(), home: home.clone(), path: path.clone(), env }
+}
+
+priv fn why(e: std.sys.IoError) -> str {
+    match e.kind { .NotFound => "it doesn't exist", .Denied | .NotPermitted => "permission denied", .IsDir => "it is a folder", .NotDir => "part of the path isn't a folder", .Exists => "it already exists", .TimedOut => "it took too long", _ => "the system refused" }
+}
+
+/// Does everything `a` has asked for, and collects what running things have to say.
+/// True when something happened.
+pub fn Host.turn(mut h: Host, mut a: App) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    let any = false
+    // Answers lead to more questions; settle them now unless they keep coming.
+    for _ in 0..12 {
+        if a.reqs.is_empty() { break }
+        any = true
+        let reqs = std.mem.take(mut a.reqs)
+        for r in reqs { h.serve(mut a, r.clone()) }
+    }
+    if h.poll(mut a) { any = true }
+    // Files edited elsewhere show up by themselves.
+    if a.now > h.looked + 1500 * MS && a.focused {
+        h.looked = a.now
+        for i in 0..a.docs.len() {
+            if a.docs[i].path.is_empty() || a.docs[i].stamp == 0 || a.docs[i].kind is .Compare { continue }
+            let path = a.docs[i].path.clone()
+            if (try std.sys.Fs.stat(path)) is .Ok(s) && stamp_of(s) != a.docs[i].stamp { a.on_ev(.Touched { path, stamp: stamp_of(s) }); any = true }
+        }
+    }
+    any
+}
+
+priv fn stamp_of(s: std.sys.Stat) -> u64 { if s.modified.ns > 0 { s.modified.ns.to_u64() } else { 1 } }
+
+priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    match move r {
+        .Read { path, why: reason } => match read_file(path) {
+            .Ok((text, stamp)) => a.on_ev(.File { path, text, stamp, why: reason })
+            .Err(e) => a.on_ev(.NoFile { path, error: e, why: reason })
+        }
+        .Write { path, text } => {
+            let error = write_file(path, text)
+            let stamp = match try std.sys.Fs.stat(path) { .Ok(s) => stamp_of(s), .Err(_) => 0 }
+            a.on_ev(.Wrote { path, stamp, error })
+        }
+        .Tree => {
+            let out: Vec<Entry> = []
+            walk(h.root, "", mut out)
+            a.on_ev(.Tree { entries: out })
+        }
+        .Sources => {
+            let out: Vec<Saved> = []
+            let now: Map<str, u64> = Map.new()
+            for e in a.tree {
+                if e.is_dir || !e.path.ends_with(".blood") { continue }
+                let full = "${h.root}/${e.path}"
+                let .Ok(s) = try std.sys.Fs.stat(full) else { continue }
+                now.insert(full.clone(), stamp_of(s))
+                if h.seen.get_cloned(full) == Option<u64>.Some(stamp_of(s)) || s.len > 2_000_000 { continue }
+                if read_file(full) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
+            }
+            for s in a.sources { if now.get_cloned(s.path) is .None { out.push(Saved { path: s.path.clone(), text: "" }) } }
+            h.seen = now
+            a.on_ev(.Sources { files: out })
+        }
+        .Snapshot { first } => {
+            let out: Vec<Saved> = []
+            let now: Map<str, u64> = Map.new()
+            let found: Vec<Entry> = []
+            walk(h.root, "", mut found)
+            for e in found {
+                if e.is_dir || is_binary(e.path) { continue }
+                let full = "${h.root}/${e.path}"
+                let .Ok(s) = try std.sys.Fs.stat(full) else { continue }
+                if s.len > 1_000_000 { continue }
+                now.insert(full.clone(), stamp_of(s))
+                if !first && h.snap.get_cloned(full) == Option<u64>.Some(stamp_of(s)) { continue }
+                if read_file(full) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
+            }
+            if !first { for s in a.chat.before { if now.get_cloned(s.path) is .None && h.snap.get_cloned(s.path) is .Some(_) { out.push(Saved { path: s.path.clone(), text: "" }) } } }
+            h.snap = now
+            a.on_ev(.Snapshot { files: out, first })
+        }
+        .Tool { name, input } => {
+            let (ok, output) = h.tool(name, input, a.tree)
+            a.on_ev(.ToolDone { ok, output })
+        }
+        .Start { job, argv, cwd, input, keep_open } => h.start(mut a, job, argv, cwd, input, keep_open)
+        .Send { job, text } => { h.talked = a.now; for i in 0..h.procs.len() { if h.procs[i].job == job { h.procs[i].todo.push_str(text) } } }
+        .Stop { job } => h.stop(job)
+        .TermStart { rows, cols } => h.start_shell(mut a, rows, cols)
+        .TermSend { bytes } => if h.shell.len() > 0 { let _ = try h.shell[0].write_all(bytes) }
+        .TermSize { rows, cols } => if h.shell.len() > 0 { let _ = try h.shell[0].resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) }
+        .TermStop => h.stop_shell()
+        .ClipSet { text } => { h.clip = text.clone(); if h.window != 0 { let _ = ui.WindowHost.clipboard_write(h.window, text) } }
+        .ClipGet => a.on_ev(.Clip { text: h.read_clip() })
+        .Remove { path } => { let _ = try std.sys.Fs.remove(path); a.timers.tree = a.after(50) }
+        .Move { from, to } => { let _ = try std.sys.Fs.rename(from, to); a.timers.tree = a.after(50) }
+        .MakeDir { path } => { let _ = try std.sys.Fs.make_dir_all(path); a.timers.tree = a.after(50) }
+        .Folders { typed } => a.on_ev(.Folders { typed, found: folders_like(typed) })
+        .Reveal { path } => if path.starts_with("https://") || path.starts_with("/") {
+            let c = std.sys.command("/usr/bin/open")
+            c.args = [path]
+            c.timeout_ns = 3000 * MS
+            let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+        }
+        .Quit => h.quit = true
+    }
+}
+
+priv fn Host.read_clip(h: Host) -> str needs { ui.WindowHost } {
+    if h.window == 0 { return h.clip.clone() }
+    // The first call says how much there is.
+    let buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
+    let n = ui.WindowHost.clipboard_read(h.window, mut buf)
+    if n > buf.len() { buf = Vec.filled<u8>(n, 0u8); n = ui.WindowHost.clipboard_read(h.window, mut buf) }
+    std.text.from_utf8_lossy(buf[0..if n < buf.len() { n } else { buf.len() }])
+}
+
+priv fn read_file(path: str) -> Result<(str, u64), str> needs { std.sys.Fs } {
+    let s = match try std.sys.Fs.stat(path) { .Ok(s) => s, .Err(e) => return .Err(why(e)) }
+    if s.kind is .Dir { return .Err("it is a folder") }
+    if s.len > 20_000_000 { return .Err("it is larger than 20 MB") }
+    let bytes = match try std.sys.Fs.read(path) { .Ok(b) => b, .Err(e) => return .Err(why(e)) }
+    for i in 0..if bytes.len() < 4096 { bytes.len() } else { 4096 } { if bytes[i] == 0 { return .Err("it isn't a text file") } }
+    match try std.text.from_utf8(bytes) { .Ok(t) => .Ok((t.clone(), stamp_of(s))), .Err(_) => .Err("it isn't UTF-8 text") }
+}
+
+/// Writes through a sibling file so a crash can't leave half of it; empty on success.
+priv fn write_file(path: str, text: str) -> str needs { std.sys.Fs } {
+    let dir = parent_of(path)
+    if !dir.is_empty() { if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { return why(e) } }
+    match try std.sys.Fs.write_atomic(path, text) { .Ok(_) => "", .Err(e) => why(e) }
+}
+
+priv fn is_binary(path: str) -> bool {
+    let ext = std.path.extension_view_in(.Posix, path) ?? ""
+    has(["png", "jpg", "jpeg", "gif", "icns", "ico", "pdf", "zip", "gz", "a", "o", "dylib", "so", "woff", "woff2", "ttf", "otf", "mp4", "mov", "wasm", "db", "sqlite"], ext)
+}
+
+/// Folders whose path starts with what was typed, whatever the case; the one typed exactly comes first.
+priv fn folders_like(typed: str) -> Vec<(str, bool)> needs { std.sys.Fs } {
+    let out: Vec<(str, bool)> = []
+    let inside = typed.ends_with("/")
+    let dir = if typed.len() > 1 && inside { typed[0..typed.len() - 1].clone() } else if inside { typed.clone() } else { parent_of(typed) }
+    let start = if inside { "" } else { std.text.lower(base_name(typed)) }
+    // One folder has one name here, however it was reached.
+    if !dir.is_empty() { dir = (try std.sys.Fs.resolve(dir)).ok() ?? dir }
+    if inside && is_dir(dir) { out.push((dir.clone(), is_project(dir))) }
+    let .Ok(found) = try std.sys.Fs.list(if dir.is_empty() { "/" } else { dir.clone() }) else { return out }
+    let names: Vec<str> = []
+    for e in found {
+        if !std.text.lower(e.name).starts_with(start) || (e.name.starts_with(".") && !start.starts_with(".")) { continue }
+        names.push(e.name.clone())
+    }
+    names.sort_by { x, y => std.text.lower(x).cmp(std.text.lower(y)) }
+    for n in names {
+        if out.len() >= 60 { break }
+        let full = if dir.is_empty() || dir == "/" { "/$n" } else { "$dir/$n" }
+        // Asked of the path and not of the listing, so that links to folders count.
+        if is_dir(full) { out.push((full.clone(), is_project(full))) }
+    }
+    out
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
+
+priv fn is_project(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("$dir/package.blood")) == Result<bool, std.sys.IoError>.Ok(true) }
+
+/// Projects opened before that are still there.
+pub fn recent_projects(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if read_file(recent_path(home)) is .Ok((text, _)) {
+        for v in list_of(parse_json(text)) { if v is .Str(s) { if is_dir(s) { out.push(s.clone()) } } }
+    }
+    out
+}
+
+/// Everything below `dir`, folders first, each followed by what's in it.
+priv fn walk(root: str, dir: str, mut out: Vec<Entry>) needs { std.sys.Fs } {
+    if out.len() > 30000 { return }
+    let .Ok(found) = try std.sys.Fs.list(if dir.is_empty() { root.clone() } else { "$root/$dir" }) else { return }
+    let list = found.clone()
+    list.sort_by { x, y => if (x.kind is .Dir) != (y.kind is .Dir) { if x.kind is .Dir { .Less } else { .Greater } } else { std.text.lower(x.name).cmp(std.text.lower(y.name)) } }
+    for e in list {
+        if e.name == ".DS_Store" { continue }
+        let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+        if e.kind is .Dir {
+            if has(SKIP_DIRS, e.name) { continue }
+            out.push(Entry { path: path.clone(), is_dir: true })
+            walk(root, path, mut out)
+        } else { out.push(Entry { path, is_dir: false }) }
+    }
+}
+
+// --- the agent's file tools --------------------------------------------------------------------------
+
+priv fn Host.tool(mut h: Host, name: str, input: std.json.Value, tree: Vec<Entry>) -> (bool, str) needs { std.sys.Fs } {
+    if name == "search" {
+        let what = sub_str(input, "query")
+        if what.is_empty() { return (false, "query is missing") }
+        let out = ""
+        let n: u64 = 0
+        for e in tree {
+            if e.is_dir || is_binary(e.path) || n >= 200 { continue }
+            let .Ok((text, _)) = read_file("${h.root}/${e.path}") else { continue }
+            if !text.contains(what) { continue }
+            let k: u64 = 0
+            for l in split_lines(text) {
+                k += 1
+                if l.contains(what) && n < 200 { out.push("${e.path}:$k:$l\n"); n += 1 }
+            }
+        }
+        return (true, if n == 0 { "No matches" } else { out })
+    }
+    let given = sub_str(input, "path")
+    if given.is_empty() { return (false, "path is missing") }
+    let .Some(path) = inside_root(h.root, given) else { return (false, "$given is outside the project") }
+    match name {
+        "read_file" => match read_file(path) {
+            .Ok((text, _)) => {
+                let out = std.text.Builder.new()
+                let k: u64 = 0
+                for l in split_lines(text) { k += 1; out.push_line("$k\t$l") }
+                (true, out.finish())
+            }
+            .Err(e) => (false, "Can't read $given: $e")
+        }
+        "write_file" => {
+            if input.get_view("text") is .None { return (false, "text is missing") }
+            let e = write_file(path, sub_str(input, "text"))
+            if e.is_empty() { (true, "Wrote $given") } else { (false, "Can't write $given: $e") }
+        }
+        "edit_file" => {
+            if input.get_view("new_text") is .None { return (false, "new_text is missing") }
+            let text = match read_file(path) { .Ok((t, _)) => t, .Err(e) => return (false, "Can't read $given: $e") }
+            match edit_once(text, sub_str(input, "old_text"), sub_str(input, "new_text")) {
+                .Ok(next) => { let e = write_file(path, next); if e.is_empty() { (true, "Edited $given") } else { (false, "Can't write $given: $e") } }
+                .Err(e) => (false, e)
+            }
+        }
+        _ => (false, "There is no tool called $name")
+    }
+}
+
+// --- processes -------------------------------------------------------------------------------------------
+
+priv fn streams(job: Job) -> bool { job is .Lsp | .Task | .Agent | .Inline | .Tab | .Message }
+
+priv fn Host.start(mut h: Host, mut a: App, job: Job, argv: Vec<str>, cwd: str, input: str, keep_open: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    // A newer question replaces the older one, except where every answer counts.
+    if !(job is .GitDo) { h.stop(job) }
+    let c = std.sys.command(argv[0])
+    c.args = Vec.from_fn<str>(argv.len() - 1, { i => argv[i + 1].clone() })
+    c.cwd = cwd.clone()
+    c.env = .Some(h.env.clone())
+    match try std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) {
+        .Ok(child) => {
+            let todo = bytes_of(input)
+            h.procs.push(Proc { job, child: move child, todo, keep_open })
+        }
+        .Err(e) => a.on_ev(.Done { job, code: 127, out: "", err: "Couldn't start ${base_name(argv[0])}: ${why(e)}" })
+    }
+}
+
+priv fn Host.stop(mut h: Host, job: Job) needs { std.sys.Process } {
+    let i = h.procs.len()
+    while i > 0 { i -= 1; if h.procs[i].job == job { end_proc(take_proc(mut h.procs, i)) } }
+}
+
+priv fn take_proc(mut v: Vec<Proc>, i: u64) -> Option<Proc> { try { Option<Proc>.Some(v.remove(i)?) } catch { std.NotFound {} => .None } }
+
+priv fn end_proc(move p: Option<Proc>) needs { std.sys.Process } {
+    if move p is .Some(q) {
+        let Proc { child, .. } = move q
+        child.abort()
+    }
+}
+
+/// Moves bytes both ways for every child, and reports the ones that have ended.
+priv fn Host.poll(mut h: Host, mut a: App) -> bool needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let any = h.poll_shell(mut a)
+    let i: u64 = 0
+    while i < h.procs.len() {
+        h.procs[i].feed()
+        let out_end = h.procs[i].drain()
+        let job = h.procs[i].job
+        if streams(job) && h.procs[i].out.len() > 0 {
+            let bytes = std.mem.take(mut h.procs[i].out)
+            a.on_ev(.Out { job, bytes })
+            any = true
+            // What came of it may have stopped this very process.
+            if i >= h.procs.len() || h.procs[i].job != job { continue }
+        }
+        if job is .Task && h.procs[i].err.len() > 0 {
+            let bytes = std.mem.take(mut h.procs[i].err)
+            a.on_ev(.Errs { bytes })
+            any = true
+            if i >= h.procs.len() || h.procs[i].job != job { continue }
+        }
+        if !out_end { i += 1; continue }
+        let code: Option<i64> = match try h.procs[i].child.try_wait() {
+            .Ok(.Some(x)) => .Some(match x { .Code { code } => code.to_i64(), .Signal { number } => 128 + number.to_i64(), .Unknown => 1 })
+            .Ok(.None) => .None
+            .Err(_) => .Some(1)
+        }
+        let .Some(n) = code else { i += 1; continue }
+        let out = std.text.from_utf8_lossy(h.procs[i].out.view_of())
+        let err = std.text.from_utf8_lossy(h.procs[i].err.view_of())
+        end_proc(take_proc(mut h.procs, i))
+        a.on_ev(.Done { job, code: n, out, err })
+        any = true
+    }
+    any
+}
+
+/// Hands over as much input as the child takes, and closes its end when that was all.
+priv fn Proc.feed(mut p: Proc) needs { std.sys.Process } {
+    while p.todo.len() > 0 {
+        match try p.child.write_some(p.todo.view_of()) {
+            .Ok(n) => { if n == 0 { return }; p.todo.consume(n) }
+            .Err(e) => { if !(e.kind is .WouldBlock) { p.todo = std.bytes.Bytes.new() }; return }
+        }
+    }
+    if !p.keep_open && !p.shut { p.child.close_stdin(); p.shut = true }
+}
+
+/// Reads what's there. True once the child has closed both of its outputs.
+priv fn Proc.drain(mut p: Proc) -> bool {
+    // A chatty child gets a bounded turn so the window stays responsive.
+    for _ in 0..64 {
+        if p.out_end { break }
+        match try p.child.read_stdout_within(mut p.out, 0) { .Ok(n) => if n == 0 { p.out_end = true }, .Err(e) => { if !(e.kind is .TimedOut | .WouldBlock) { p.out_end = true }; break } }
+    }
+    for _ in 0..16 {
+        if p.err_end { break }
+        match try p.child.read_stderr_within(mut p.err, 0) { .Ok(n) => if n == 0 { p.err_end = true }, .Err(e) => { if !(e.kind is .TimedOut | .WouldBlock) { p.err_end = true }; break } }
+    }
+    p.out_end && p.err_end
+}
+
+/// Whether something is running that talks back soon.
+pub fn Host.busy(h: Host, now: u64) -> bool {
+    if now < h.talked + 2000 * MS { return true }
+    for p in h.procs { if !(p.job is .Lsp) || p.todo.len() > 0 { return true } }
+    false
+}
+
+// --- the shell --------------------------------------------------------------------------------------------------
+
+priv fn Host.start_shell(mut h: Host, mut a: App, rows: u64, cols: u64) needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    h.stop_shell()
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh"
+    let opts = pty.SpawnOptions { cwd: h.root.clone(), env: .Overlay { set: [("PATH", h.path.clone()), ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "Vein")], unset: ["NO_COLOR"] }, size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) }
+    match try pty.Pty.spawn(shell, ["-l"], opts) {
+        .Ok(p) => h.shell.push(move p)
+        .Err(e) => { a.say("Couldn't start the shell: ${why(e)}"); a.on_ev(.TermGone) }
+    }
+}
+
+priv fn Host.stop_shell(mut h: Host) needs { pty.PtySys, std.os.Libc } {
+    while h.shell.len() > 0 {
+        let last = try { Option<pty.Pty>.Some(h.shell.pop()?) } catch { std.NotFound {} => .None }
+        if move last is .Some(p) { let _ = pty.Pty.kill_and_close(move p) }
+    }
+}
+
+priv fn Host.poll_shell(mut h: Host, mut a: App) -> bool needs { pty.PtySys, std.os.Libc } {
+    if h.shell.is_empty() { return false }
+    let got = std.bytes.Bytes.new()
+    let gone = false
+    for _ in 0..32 {
+        match try h.shell[0].read_within(mut got, std.time.Duration { ns: 0 }) { .Ok(n) => if n == 0 { gone = h.shell[0].is_eof(); break }, .Err(e) => { if !(e.kind is .TimedOut | .WouldBlock) { gone = true }; break } }
+    }
+    let any = got.len() > 0
+    if any { a.on_ev(.Term { bytes: got }) }
+    if gone { h.stop_shell(); a.on_ev(.TermGone) }
+    any || gone
+}
+
+/// Descriptor to wake up on when the shell prints something.
+pub fn Host.shell_fd(h: Host) -> Option<i32> { if h.shell.is_empty() { .None } else { h.shell[0].wait_handle().as_raw_fd() } }
+
+/// Ends everything that is still running.
+pub fn Host.close(move h: Host) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+    let Host { procs, shell, .. } = move h
+    procs.drain_with({ move p => end_proc(.Some(move p)) })
+    shell.drain_with({ move p => { let _ = pty.Pty.kill_and_close(move p) } })
+}

@@ -1,0 +1,138 @@
+/// Plays keys, clicks and waits from a file, so whole sessions can be tested and photographed.
+///
+///     wait 500            until nothing runs, at least this many milliseconds
+///     open src/a.blood 3 5    line and column, from 1
+///     key ⇧⌘P            type some text      text \n
+///     click 120 300       move 10 20         cmd Problems
+///     real some text      post 7 1 112     through the window's event queue
+///     bench 100           times typing and scrolling, frame included
+///     shot out.png        expect some text   dump
+namespace vein
+
+pub struct Script {
+    lines: Vec<str> = []
+    at: u64 = 0
+    until: u64 = 0
+    pub shot: str = ""
+    /// Raw events to put in the window's queue: kind, modifiers, and two numbers.
+    pub posts: Vec<(u32, u32, i32, i32)> = []
+    started: u64 = 0
+    failed: u64 = 0
+}
+
+pub fn Script.load(path: str) -> Script needs { std.sys.Fs } {
+    let s = Script {}
+    if path.is_empty() { return s }
+    if (try std.sys.Fs.read(path)) is .Ok(b) { for l in split_lines(std.text.from_utf8_lossy(b)) { if !l.trim().is_empty() && !l.starts_with("#") { s.lines.push(l.clone()) } } }
+    s
+}
+
+/// For a single picture: whether things have settled.
+pub fn Script.waited(mut s: Script, a: App, busy: bool) -> bool {
+    if s.started == 0 { s.started = a.now }
+    (a.now > s.started + 1500 * MS && !busy) || a.now > s.started + 20000 * MS
+}
+
+/// Runs lines until one has to wait. True when the script is over.
+pub fn Script.play(mut s: Script, mut a: App, busy: bool) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if s.lines.is_empty() { return false }
+    if s.started == 0 { s.started = a.now }
+    while s.at < s.lines.len() {
+        if !s.shot.is_empty() { return false }
+        let l = s.lines[s.at].clone()
+        let verb = l[0..l.skip_bytes(0, { c => c != ' ' })].clone()
+        let rest = if verb.len() < l.len() { l[verb.len() + 1..].clone() } else { "" }
+        let p = rest.split_whitespace()
+        match verb {
+            "wait" => {
+                if s.until == 0 { s.until = a.after((try std.text.parse_u64(rest)).ok() ?? 0) }
+                if a.now < s.until || (busy && a.now < s.until + 30000 * MS) { return false }
+                s.until = 0
+            }
+            "open" => a.go(a.full(p[0]), Pos.at(back(n_of(p, 1)), back(n_of(p, 2))))
+            "key" => press(mut a, rest)
+            "type" => for c in rest.chars() { a.type_text(std.text.from_scalar(c)) }
+            // The same through the window's own event queue, so focus and routing are tested too.
+            "real" => for c in rest.chars() { s.posts.push(if c == 32 { (7u32, 0u32, 32i32, 49i32) } else { (8u32, 0u32, 0i32, c.to_i32()) }) }
+            "post" => s.posts.push((n_of(p, 0).to_u32(), n_of(p, 1).to_u32(), signed(p, 2), signed(p, 3)))
+            "compose" => a.preedit = rest
+            "paste" => a.paste(rest.replace("\\n", "\n"))
+            "click" => { a.paint(); a.pointer_down(n_of(p, 0).to_f32(), n_of(p, 1).to_f32(), ui.Mods {}, if p.len() > 2 { n_of(p, 2) } else { 1 }, false); a.pointer_up() }
+            "down" => { a.paint(); a.pointer_down(n_of(p, 0).to_f32(), n_of(p, 1).to_f32(), ui.Mods {}, 1, false) }
+            "up" => a.pointer_up()
+            "move" => { a.paint(); a.pointer_move(n_of(p, 0).to_f32(), n_of(p, 1).to_f32()) }
+            "scroll" => { a.paint(); a.wheel(n_of(p, 0).to_f32(), n_of(p, 1).to_f32(), 0.0, 0.0 - n_of(p, 2).to_f32()) }
+            "cmd" => { for c in all_cmds() { if c.title == rest { a.run(c.cmd) } } }
+            "shot" => { s.shot = rest; a.stale = true; s.at += 1; return false }
+            "expect" => { a.paint(); if !shows(a, rest) { s.failed += 1; std.sys.Stdio.eprintln("FAIL line ${s.at + 1}: \"$rest\" isn't on screen") } else { std.sys.Stdio.eprintln("ok   $rest") } }
+            "absent" => { a.paint(); if shows(a, rest) { s.failed += 1; std.sys.Stdio.eprintln("FAIL line ${s.at + 1}: \"$rest\" is on screen") } else { std.sys.Stdio.eprintln("ok   no $rest") } }
+            "bench" => {
+                // Typing and scrolling, each with the frame it causes.
+                let n = n_of(p, 0)
+                for kind in ["type", "scroll"] {
+                    let worst: u64 = 0
+                    let t0 = std.sys.Clock.now()
+                    for i in 0..n {
+                        let t1 = std.sys.Clock.now()
+                        if kind == "type" { a.type_text("x") } else { a.wheel(a.w / 2.0, a.h / 2.0, 0.0, if i % 40 < 20 { -60.0 } else { 60.0 }) }
+                        a.paint()
+                        let took = std.sys.Clock.now() - t1
+                        if took > worst { worst = took }
+                    }
+                    std.sys.Stdio.eprintln("bench $kind: ${(std.sys.Clock.now() - t0) / n / 1000} us each, worst ${worst / 1000} us")
+                }
+            }
+            "dump" => { a.paint(); for y in a.canvas.layers { for t in y.texts { std.sys.Stdio.eprintln("${t.x.to_i64()},${t.y.to_i64()} ${t.text}") } } }
+            _ => std.sys.Stdio.eprintln("unknown line: $l")
+        }
+        s.at += 1
+        // One line per turn: what it asked for is done before the next.
+        return false
+    }
+    true
+}
+
+pub fn Script.failures(s: Script) -> u64 { s.failed }
+
+priv fn back(n: u64) -> u64 { if n > 0 { n - 1 } else { 0 } }
+
+priv fn signed(p: Vec<str>, i: u64) -> i32 {
+    if i < p.len() && p[i].starts_with("-") { 0 - ((try std.text.parse_u64(p[i][1..])).ok() ?? 0).to_i32() } else { n_of(p, i).to_i32() }
+}
+
+priv fn n_of(p: Vec<str>, i: u64) -> u64 { if i < p.len() { (try std.text.parse_u64(p[i])).ok() ?? 0 } else { 0 } }
+
+/// Whether the painted frame has this text, joined line by line.
+pub fn shows(a: App, what: str) -> bool {
+    for l in a.canvas.layers {
+        let y: f32 = 0.0 - 1000.0
+        let line = ""
+        for t in l.texts {
+            if t.y != y { if line.contains(what) { return true }; line = ""; y = t.y }
+            line.push(t.text)
+        }
+        if line.contains(what) { return true }
+    }
+    false
+}
+
+/// Presses a key written the way menus write it: `⇧⌘P`, `⏎`, `F12`, `⌃Space`.
+pub fn press(mut a: App, keys: str) {
+    let m = ui.Mods {}
+    let rest = ""
+    let n: u64 = std.text.char_count(keys)
+    let i: u64 = 0
+    for c in keys.chars() {
+        i += 1
+        let one = std.text.from_scalar(c)
+        if i < n && rest.is_empty() {
+            match one { "⌃" => { m.ctrl = true; continue }, "⇧" => { m.shift = true; continue }, "⌥" => { m.opt = true; continue }, "⌘" => { m.cmd = true; continue }, _ => () }
+        }
+        rest.push(one)
+    }
+    let key: ui.KeyIn = match rest {
+        "⏎" => .Enter, "⇥" => .Tab, "⎋" => .Escape, "⌫" => .Backspace, "⌦" => .Delete, "↑" => .Up, "↓" => .Down, "←" => .Left, "→" => .Right, "Space" => .Space, "Home" => .Home, "End" => .End, "PageUp" => .PageUp, "PageDown" => .PageDown
+        _ => if rest.len() > 1 && rest.starts_with("F") { .F { n: ((try std.text.parse_u64(rest[1..])).ok() ?? 1).to_u8() } } else { .Char { ch: std.text.lower(rest).scalar_at(0) } }
+    }
+    a.key(key, m)
+}

@@ -1,0 +1,409 @@
+/// The editor itself: rows of code and everything drawn in, beside and between them.
+namespace vein
+
+/// Code at a cell position. Tabs and wide characters are placed one by one so the grid holds even
+/// where the fallback font's widths don't.
+pub fn Canvas.code(mut c: Canvas, x: f32, y: f32, line: str, from: u64, to: u64, zero: u64, ty: Type, color: ui.Color) {
+    if from >= to { return }
+    let part = line[from..to].clone()
+    let bytes: [u8] = part
+    let plain = true
+    for b in bytes { if b < 32 || b > 126 { plain = false; break } }
+    let col = vis_col(line, from)
+    if plain { c.text(x + (col.to_f32() - zero.to_f32()) * c.cell, y, part, ty, color); return }
+    let run = ""
+    let start = col
+    for ch in part.chars() {
+        let w = cells(ch, col)
+        if ch == '\t' || w != 1 {
+            c.text(x + (start.to_f32() - zero.to_f32()) * c.cell, y, run, ty, color)
+            run = ""
+            if ch != '\t' { c.text(x + (col.to_f32() - zero.to_f32()) * c.cell, y, std.text.from_scalar(ch), ty, color) }
+            col += w
+            start = col
+            continue
+        }
+        run.push(std.text.from_scalar(ch))
+        col += w
+    }
+    c.text(x + (start.to_f32() - zero.to_f32()) * c.cell, y, run, ty, color)
+}
+
+/// One line of code in colour. `shift` moves everything from byte `at` on, to make room for a ghost.
+priv fn App.code_line(a: App, mut c: Canvas, x: f32, y: f32, line: str, spans: Vec<syntax.Span>, row: Row, at: u64, shift: f32, fade: f32) {
+    let t = a.theme
+    let pt = a.settings.code_pt
+    let mono = Type { face: ui.FACE_MONO, pt }
+    let zero = vis_col(line, row.from)
+    let put = row.from
+    for s in spans {
+        if s.end <= row.from { continue }
+        if s.start >= row.to { break }
+        let lo = if s.start > row.from { s.start } else { row.from }
+        let hi = if s.end < row.to { s.end } else { row.to }
+        if lo < put { continue }
+        a.code_seg(mut c, x, y, line, put, lo, zero, mono, t.text.with_alpha(fade), at, shift)
+        let ty = if s.tone is .Comment { Type { face: FACE_MONO_ITALIC, pt } } else { mono }
+        a.code_seg(mut c, x, y, line, lo, hi, zero, ty, t.tone(s.tone).with_alpha(fade), at, shift)
+        put = hi
+    }
+    a.code_seg(mut c, x, y, line, put, row.to, zero, mono, t.text.with_alpha(fade), at, shift)
+}
+
+priv fn App.code_seg(a: App, mut c: Canvas, x: f32, y: f32, line: str, from: u64, to: u64, zero: u64, ty: Type, color: ui.Color, at: u64, shift: f32) {
+    let _ = a.w
+    if from >= to { return }
+    if shift == 0.0 || to <= at { c.code(x, y, line, from, to, zero, ty, color); return }
+    if from >= at { c.code(x + shift, y, line, from, to, zero, ty, color); return }
+    c.code(x, y, line, from, at, zero, ty, color)
+    c.code(x + shift, y, line, at, to, zero, ty, color)
+}
+
+/// A wavy underline, two pixels tall.
+priv fn Canvas.squiggle(mut c: Canvas, x: f32, y: f32, w: f32, color: ui.Color) {
+    let i: f32 = 0.0
+    let up = false
+    while i < w && i < 600.0 {
+        c.fill(rect(x + i, if up { y } else { y + 1.5 }, 2.0, 1.5), color)
+        up = !up
+        i += 2.0
+    }
+}
+
+pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
+    let t = a.theme
+    let d = a.docs[ix]
+    let lh = a.line_h()
+    let pt = a.settings.code_pt
+    let mono = Type { face: ui.FACE_MONO, pt }
+    let drop = (lh - line_box(mono)) / 2.0
+    let gutter = a.gutter_w(ix)
+    let off = d.scroll_y
+    let cx = e.x + gutter - d.scroll_x
+    let first = a.row_at(ix, off)
+    let last = a.row_at(ix, off + e.h) + 1
+    let main = d.buf.main()
+    let caret = main.caret
+    let mine = a.focus is .Editor
+    c.layer(e, .Some(t.editor))
+    let _ = c.hit(e, .Editor, .Beam)
+    let over_gutter = c.hit(rect(e.x, e.y, gutter - 18.0, e.h), .Gutter, .Arrow) || (c.mouse_x >= e.x && c.mouse_x < e.x + gutter && inside(e, c.mouse_x, c.mouse_y))
+    c.areas.push(Area { at: e, zone: .Editor, content: a.content_h(ix) })
+
+    // Backgrounds and the gutter.
+    for r in first..last {
+        let row = d.rows[r]
+        let y = e.y + a.row_y(ix, r) - off
+        match row.kind {
+            .Removed { .. } => { c.fill(rect(e.x, y, e.w, lh), t.del_bg); c.text(e.x + gutter - 30.0, y + drop, "−", mono, t.bad); continue }
+            .Text => ()
+            _ => continue
+        }
+        let fresh = d.hunks.any({ h => row.line >= h.at && row.line < h.at + h.len })
+        if fresh { c.fill(rect(e.x, y, e.w, lh), t.add_bg) } else if row.line == caret.line && main.is_point() && mine { c.fill(rect(e.x, y, e.w, lh), t.current) }
+        for m in d.marks {
+            if m.at > row.line { break }
+            if row.line < m.at + m.len { c.fill(rect(e.x + 2.0, y, 3.0, lh), if m.old.is_empty() { t.good } else { t.info }) } else if m.len == 0 && m.at == row.line && row.from == 0 { c.fill(rect(e.x + 2.0, y - 2.0, 9.0, 3.0), t.bad, 1.0) }
+        }
+        if row.from > 0 { continue }
+        let worst: Option<Severity> = .None
+        for x in d.diags { if x.from.line == row.line { if x.severity is .Error { worst = .Some(.Error) } else if worst is .None { worst = .Some(x.severity) } } }
+        let n = "${row.line + 1}"
+        let ink = match worst { .Some(.Error) => t.bad, .Some(.Warning) => t.warn, _ => if row.line == caret.line { t.text } else { t.faint } }
+        c.text(e.x + gutter - 26.0 - n.len().to_f32() * a.cell, y + drop, n, mono, ink)
+        let shut = d.folded.contains(row.line)
+        if (over_gutter || shut) && d.foldable.any({ f => f.from == row.line }) {
+            let b = rect(e.x + gutter - 21.0, y, 16.0, lh)
+            let hot = c.hit(b, .Fold(row.line))
+            c.icon(b, if shut { "chevron.right" } else { "chevron.down" }, 7.5, if hot || shut { t.text } else { t.faint })
+        }
+    }
+
+    // The code.
+    let body = rect(e.x + gutter - 4.0, e.y, e.w - gutter + 4.0, e.h)
+    c.layer(body, .None)
+    let word = a.word_under(ix)
+    let pair = d.buf.bracket_pair()
+    let sels = d.buf.sels
+    let ghost_row: Option<u64> = match d.ghost { .Some(g) => if g.jump is .None { .Some(row_of(d.rows, g.at)) } else { .None }, .None => .None }
+    let old_lx = syntax.start(d.hl.lang)
+    for r in first..last {
+        let row = d.rows[r]
+        let y = e.y + a.row_y(ix, r) - off
+        let ty_y = y + drop
+        match row.kind {
+            .Removed { h, k } => {
+                let old = d.hunks[h].old[k]
+                let spans: Vec<syntax.Span> = []
+                let lx = old_lx
+                syntax.lex_line(mut lx, old, mut spans)
+                a.code_line(mut c, cx, ty_y, old, spans, Row { line: 0, from: 0, to: old.len() }, 0, 0.0, 0.62)
+                continue
+            }
+            .Bar { h } => {
+                let x = cx
+                x += c.button(t, x, y + (lh - 18.0) / 2.0, 18.0, "checkmark", "Keep", .Keep(h), .Soft) + 6.0
+                let _ = c.button(t, x, y + (lh - 18.0) / 2.0, 18.0, "xmark", "Undo", .Drop(h), .Plain)
+                continue
+            }
+            .Ghost { k } => {
+                if d.ghost is .Some(g) && k < g.lines.len() { c.code(cx, ty_y, g.lines[k], 0, g.lines[k].len(), 0, Type { face: FACE_MONO_ITALIC, pt }, t.faint) }
+                continue
+            }
+            .Lens => { a.paint_lens(mut c, ix, row.line, cx, y, lh); continue }
+            .Ask => continue
+            .Text => ()
+        }
+        let line = d.buf.lines[row.line]
+        let zero = vis_col(line, row.from)
+        // Guides follow the indentation, and run on through blank lines.
+        if row.from == 0 {
+            let deep = guide_depth(d.buf.lines, row.line)
+            for g in 1..deep { c.fill(rect(cx + (g * TAB).to_f32() * a.cell, y, 1.0, lh), t.line) }
+        }
+        for s in a.find.hits {
+            if !a.find.open || s.from().line != row.line { continue }
+            let at = cell_x(cx, a.cell, line, s.from().col, zero)
+            let at_now = a.find.at < a.find.hits.len() && a.find.hits[a.find.at] == s
+            let box = rect(at, y + 1.0, cell_x(cx, a.cell, line, s.to().col, zero) - at, lh - 2.0)
+            if at_now { c.outline(box, t.match_bg, t.warn, 3.0) } else { c.fill(box, t.match_bg, 3.0) }
+        }
+        if !word.is_empty() && !a.find.open {
+            for h in word_hits(line, word) {
+                let at = cell_x(cx, a.cell, line, h, zero)
+                c.fill(rect(at, y + 1.0, cell_x(cx, a.cell, line, h + word.len(), zero) - at, lh - 2.0), t.hover, 3.0)
+            }
+        }
+        for s in sels {
+            if s.is_point() || row.line < s.from().line || row.line > s.to().line { continue }
+            let lo = if row.line == s.from().line { clip_to(s.from().col, row) } else { row.from }
+            let hi = if row.line == s.to().line { clip_to(s.to().col, row) } else { row.to }
+            let at = cell_x(cx, a.cell, line, lo, zero)
+            let tail: f32 = if row.line < s.to().line && row.to == line.len() { a.cell * 0.6 } else { 0.0 }
+            c.fill(rect(at, y, cell_x(cx, a.cell, line, hi, zero) - at + tail, lh), if mine { t.select } else { t.active })
+        }
+        if mine && pair is .Some((p, q)) {
+            for b in [p, q] { if b.line == row.line && b.col >= row.from && b.col < row.to { c.outline(rect(cell_x(cx, a.cell, line, b.col, zero) - 0.5, y + 1.0, a.cell + 1.0, lh - 2.0), t.hover, t.faint, 3.0) } }
+        }
+        // What goes in at the caret without being part of the text: composition or a ghost.
+        let extra = ""
+        let extra_at: u64 = 0
+        let composing = mine && !a.preedit.is_empty() && r == row_of(d.rows, caret)
+        if composing { extra = a.preedit.clone(); extra_at = caret.col } else if ghost_row == Option<u64>.Some(r) { if d.ghost is .Some(g) { extra = g.lines[0].clone(); extra_at = g.at.col } }
+        let shift = vis_col(extra, extra.len()).to_f32() * a.cell
+        if d.hl.known(row.line) { a.code_line(mut c, cx, ty_y, line, d.hl.line(row.line).clone(), row, extra_at, shift, 1.0) }
+        if !extra.is_empty() {
+            let at = cell_x(cx, a.cell, line, extra_at, zero)
+            c.code(at, ty_y, extra, 0, extra.len(), 0, if composing { mono } else { Type { face: FACE_MONO_ITALIC, pt } }, if composing { t.text } else { t.faint })
+            if composing { c.fill(rect(at, y + lh - 3.0, shift, 1.5), t.text) }
+        }
+        // Where Tab would change something.
+        if d.ghost is .Some(g) && g.jump is .Some(s) && s.from().line == row.line && s.from().col >= row.from && s.from().col <= row.to {
+            let at = cell_x(cx, a.cell, line, s.from().col, zero)
+            let w = cell_x(cx, a.cell, line, s.to().col, zero) - at
+            c.outline(rect(at - 1.0, y + 1.0, w + 2.0, lh - 2.0), t.del_bg, t.wash(t.bad, 0.6), 3.0)
+            let end = cell_x(cx, a.cell, line, row.to, zero) + a.cell * 2.0
+            let gw = g.lines[0].len().to_f32() * a.cell
+            c.outline(rect(end - 6.0, y + 1.0, gw + 12.0, lh - 2.0), t.add_bg, t.wash(t.good, 0.6), 4.0)
+            c.code(end, ty_y, g.lines[0], 0, g.lines[0].len(), 0, mono, t.good)
+            c.outline(rect(end + gw + 12.0, y + 2.0, 30.0, lh - 4.0), t.raised, t.line, 4.0)
+            c.label_center(rect(end + gw + 12.0, y + 2.0, 30.0, lh - 4.0), "Tab", T_SMALL, t.dim)
+        }
+        let right = cell_x(cx, a.cell, line, row.to, zero) + shift
+        if row.to == line.len() {
+            if d.folded.contains(row.line) {
+                let hidden: u64 = 0
+                for f in d.foldable { if f.from == row.line { hidden = f.to - f.from } }
+                let note = "⋯ $hidden lines"
+                let w = c.width(note, T_SMALL) + 12.0
+                let b = rect(right + 6.0, y + 2.0, w, lh - 4.0)
+                let hot = c.hit(b, .Fold(row.line))
+                c.fill(b, if hot { t.active } else { t.hover }, 4.0)
+                c.label_center(b, note, T_SMALL, t.dim)
+                right += w + 12.0
+            }
+        }
+        // Problems: under the code, and in words behind it.
+        let worst: Option<u64> = .None
+        for k in 0..d.diags.len() {
+            let x = d.diags[k]
+            if row.line < x.from.line || row.line > x.to.line { continue }
+            let ink = match x.severity { .Error => t.bad, .Warning => t.warn, .Note => t.info }
+            let lo = if x.from.line == row.line { clip_to(x.from.col, row) } else { std.num.max(row.from, indent_of(line)) }
+            let hi = if x.to.line == row.line { clip_to(x.to.col, row) } else { row.to }
+            let at = cell_x(cx, a.cell, line, lo, zero)
+            c.squiggle(at, y + lh - 3.5, std.f32.max(cell_x(cx, a.cell, line, hi, zero) - at, a.cell), ink)
+            if x.from.line == row.line && (worst is .None || x.severity is .Error) { worst = .Some(k) }
+        }
+        if worst is .Some(k) && row.to == line.len() {
+            let x = d.diags[k]
+            let ink = match x.severity { .Error => t.bad, .Warning => t.warn, .Note => t.info }
+            let at = right + a.cell * 3.0
+            let room = e.x + e.w - at - 24.0
+            if room > 80.0 { let _ = c.label(rect(at, y, room, lh), first_line(x.text), Type { face: FACE_MONO_ITALIC, pt: pt - 1.0 }, ink.with_alpha(0.85)) }
+        }
+        for s in sels {
+            let p = s.caret
+            if p.line != row.line || p.col < row.from || p.col > row.to || (p.col == row.to && r != row_of(d.rows, p)) { continue }
+            let at = cell_x(cx, a.cell, line, p.col, zero) + (if composing { shift } else { 0.0 })
+            if p == caret { c.ime = rect(cell_x(cx, a.cell, line, p.col, zero), y, 1.0, lh) }
+            if mine && a.focused && a.caret_on { c.fill(rect(at - 1.0, y + 1.0, 2.0, lh - 2.0), t.blood) } else if mine && !a.focused { c.fill(rect(at - 1.0, y + 1.0, 1.0, lh - 2.0), t.faint) }
+        }
+    }
+    a.paint_sticky(mut c, e, ix, first)
+    a.paint_ruler(mut c, e, ix)
+    if a.ask is .Some(box) && box.doc == d.id { a.paint_ask(mut c, e, ix) }
+    if d.before is .Some(_) && !(d.kind is .Compare) && !d.hunks.is_empty() { a.paint_review(mut c, e, ix) }
+}
+
+pub fn first_line(s: str) -> str { match try s.find("\n") { .Ok(i) => s[0..i].clone(), .Err(_) => s.clone() } }
+
+priv fn clip_to(col: u64, row: Row) -> u64 { if col < row.from { row.from } else if col > row.to { row.to } else { col } }
+
+priv fn cell_x(x: f32, cell: f32, line: str, col: u64, zero: u64) -> f32 { x + (vis_col(line, floor_at(line, col)).to_f32() - zero.to_f32()) * cell }
+
+/// How many indentation steps a line sits in; a blank line sits as deep as its neighbours.
+priv fn guide_depth(lines: Vec<str>, at: u64) -> u64 {
+    if !lines[at].trim().is_empty() { return (indent_of(lines[at]) + TAB - 1) / TAB }
+    let up: u64 = 0
+    let i = at
+    while i > 0 && at - i < 30 { i -= 1; if !lines[i].trim().is_empty() { up = indent_of(lines[i]); break } }
+    let down: u64 = 0
+    i = at + 1
+    while i < lines.len() && i - at < 30 { if !lines[i].trim().is_empty() { down = indent_of(lines[i]); break }; i += 1 }
+    (std.num.max(up, down) + TAB - 1) / TAB
+}
+
+/// The word the caret touches, when it's worth lighting up everywhere.
+priv fn App.word_under(a: App, ix: u64) -> str {
+    let b = a.docs[ix].buf
+    if !(a.focus is .Editor) || b.sels.len() > 1 || a.now < a.typed_at + 250 * MS { return "" }
+    let s = if b.main().is_point() { b.word_at(b.caret()) } else { b.main() }
+    if s.from().line != s.to().line { return "" }
+    let w = b.slice(s.from(), s.to())
+    if w.len() < 2 || !is_word(w.scalar_at(0)) || std.text.is_ascii_digit(w.byte(0)) || has(KEYWORDS, w) || w.skip_bytes(0, { c => is_word(c.to_u32()) }) != w.len() || a.docs[ix].hl.is_prose(s.to()) { return "" }
+    w
+}
+
+priv fn App.paint_lens(a: App, mut c: Canvas, ix: u64, line: u64, x: f32, y: f32, lh: f32) {
+    let t = a.theme
+    let text = a.docs[ix].buf.lines[line]
+    let is_test = text.starts_with("test \"")
+    let act: Act = .Do(.Run)
+    let label = "Run"
+    let note = ""
+    let ink = t.faint
+    if is_test {
+        label = "Run test"
+        if decl_of(text) is .Some((_, name)) && a.tests.find_index({ r => r.path == a.docs[ix].path && r.line == line }) is .Some(k) {
+            act = .RunTest(a.tests[k].name.clone())
+            match a.tests[k].state { "pass" => { note = "Passed"; ink = t.good }, "fail" => { note = "Failed: ${first_line(a.tests[k].note)}"; ink = t.bad }, "run" => { note = "Running…"; ink = t.warn }, _ => () }
+        }
+    }
+    let w = c.width(label, T_SMALL) + 16.0
+    let hot = c.hit(rect(x, y, w, lh), act)
+    c.icon(rect(x - 1.0, y + 1.0, 12.0, lh), "play.fill", 7.0, if hot { t.text } else { t.dim })
+    let _ = c.label(rect(x + 14.0, y + 1.0, w, lh), label, T_SMALL, if hot { t.text } else { t.dim })
+    if !note.is_empty() { let _ = c.label(rect(x + w + 10.0, y + 1.0, 500.0, lh), note, T_SMALL, ink) }
+}
+
+/// The declaration the top of the view is inside of stays visible above it.
+priv fn App.paint_sticky(a: App, mut c: Canvas, e: ui.Rect, ix: u64, first: u64) {
+    let d = a.docs[ix]
+    if d.scroll_y < 1.0 || !(d.hl.lang == "blood") { return }
+    // The first line the header doesn't cover decides which definition is being read.
+    let top = d.rows[if first + 1 < d.rows.len() { first + 1 } else { first }].line
+    if indent_of(d.buf.lines[top]) == 0 && !d.buf.lines[top].is_empty() && !d.buf.lines[top].starts_with("}") { return }
+    let i = top
+    while i > 0 {
+        i -= 1
+        let l = d.buf.lines[i]
+        if l.is_empty() || l.byte(0) == ' ' || l.byte(0) == '\t' { continue }
+        if !l.trim_end().ends_with("{") || l.starts_with("}") { return }
+        break
+    }
+    if i == 0 && !d.buf.lines[0].trim_end().ends_with("{") { return }
+    if !d.hl.known(i) { return }
+    let t = a.theme
+    let lh = a.line_h()
+    let r = rect(e.x, e.y, e.w, lh + 2.0)
+    c.layer(r, .Some(t.editor))
+    if c.hit(r, .At { path: d.path.clone(), line: i, col: 0 }) { c.fill(r, t.hover) }
+    c.hline(e.x, e.y + lh + 1.0, e.w)
+    let mono = Type { face: ui.FACE_MONO, pt: a.settings.code_pt }
+    let gutter = a.gutter_w(ix)
+    let y = e.y + (lh - line_box(mono)) / 2.0
+    let n = "${i + 1}"
+    c.text(e.x + gutter - 26.0 - n.len().to_f32() * a.cell, y, n, mono, t.faint)
+    let line = d.buf.lines[i]
+    a.code_line(mut c, e.x + gutter, y, line, d.hl.line(i).clone(), Row { line: i, from: 0, to: line.len() }, 0, 0.0, 1.0)
+}
+
+/// The scroll bar, with the whole file's problems, changes and matches marked on it.
+priv fn App.paint_ruler(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
+    let t = a.theme
+    let d = a.docs[ix]
+    let content = a.content_h(ix)
+    let w: f32 = 13.0
+    let r = rect(e.x + e.w - w, e.y, w, e.h)
+    let scale = if content > e.h { e.h / (content + e.h * 0.5) } else { 1.0 }
+    c.layer(r, .None)
+    let lh = a.line_h()
+    for m in d.marks { let y = a.row_y(ix, row_of(d.rows, Pos.at(m.at, 0))) * scale; c.fill(rect(r.x + 1.0, e.y + y, 3.0, std.f32.max(m.len.to_f32() * lh * scale, 3.0)), if m.old.is_empty() { t.good } else if m.len == 0 { t.bad } else { t.info }) }
+    for h in d.hunks { let y = a.row_y(ix, row_of(d.rows, Pos.at(h.at, 0))) * scale; c.fill(rect(r.x + 1.0, e.y + y, 11.0, std.f32.max(h.len.to_f32() * lh * scale, 3.0)), t.wash(t.good, 0.6)) }
+    if a.find.open { for s in a.find.hits { let y = a.row_y(ix, row_of(d.rows, s.from())) * scale; c.fill(rect(r.x + 5.0, e.y + y, 4.0, 3.0), t.warn) } }
+    for x in d.diags { let y = a.row_y(ix, row_of(d.rows, x.from)) * scale; c.fill(rect(r.x + 9.0, e.y + y, 4.0, 4.0), match x.severity { .Error => t.bad, .Warning => t.warn, .Note => t.info }) }
+    if content <= e.h { return }
+    let hot = c.hit(r, .Grab(.Scrollbar(.Editor)), .Arrow) || a.grab == Option<Grab>.Some(.Scrollbar(.Editor))
+    let h = std.f32.max(e.h * scale, 24.0)
+    c.fill(rect(r.x, e.y + d.scroll_y * scale, w, h), if hot { t.wash(t.faint, 0.55) } else { t.wash(t.faint, 0.4) }, 3.0)
+}
+
+/// The prompt over the code.
+priv fn App.paint_ask(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
+    let t = a.theme
+    let .Some(box) = a.ask else { return }
+    let r = a.docs[ix].rows.find_index({ x => x.kind is .Ask }) ?? 0
+    let y = e.y + a.row_y(ix, r) - a.docs[ix].scroll_y
+    if y > e.y + e.h || y + ASK_H < e.y { return }
+    let g = a.gutter_w(ix)
+    c.layer(e, .None)
+    let b = rect(e.x + g, y + 5.0, std.f32.min(e.w - g - 30.0, 640.0), ASK_H - 10.0)
+    let _ = c.hit(b, .Focus(.Ask), .Arrow)
+    c.outline(b, t.raised, t.wash(t.blood, 0.75), 9.0)
+    c.icon(rect(b.x + 8.0, b.y + 8.0, 20.0, 22.0), "sparkles", 12.0, t.blood)
+    a.field(mut c, rect(b.x + 32.0, b.y + 7.0, b.w - 44.0, 24.0), .Ask, box.input, if box.applied { "Ask for a change, or press ⏎ to keep it" } else if box.original.is_empty() { "Describe what to write here" } else { "Describe the change" }, T_BODY, false, false)
+    let by = b.y + b.h - 31.0
+    if box.busy {
+        let _ = c.label(rect(b.x + 12.0, by, 200.0, 22.0), "Writing…", T_UI, t.dim)
+        let _ = c.button(t, b.x + b.w - 74.0, by, 23.0, "stop.fill", "Stop", .Do(.RejectAll), .Soft)
+        return
+    }
+    if !box.error.is_empty() { let _ = c.label(rect(b.x + 12.0, by, b.w - 24.0, 22.0), box.error, T_UI, t.bad); return }
+    if box.applied {
+        let x = b.x + 10.0
+        x += c.button(t, x, by, 23.0, "checkmark", "Keep ⌘⏎", .Do(.AcceptAll), .Primary) + 7.0
+        let _ = c.button(t, x, by, 23.0, "xmark", "Undo ⎋", .Do(.RejectAll), .Soft)
+        return
+    }
+    let _ = c.label(rect(b.x + 12.0, by, b.w - 100.0, 22.0), "⏎ to write, ⎋ to close", T_SMALL, t.faint)
+    let _ = c.label_right(rect(b.x, by, b.w - 12.0, 22.0), if a.ai_ready() { a.model_label() } else { "AI not set up" }, T_SMALL, t.faint)
+}
+
+/// Keep or undo everything the agent did to this file.
+priv fn App.paint_review(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
+    if a.ask is .Some(_) { return }
+    let t = a.theme
+    let n = a.docs[ix].hunks.len()
+    let note = "$n ${if n == 1 { "change" } else { "changes" }}"
+    let kw = c.width("Keep All ⌘⏎", T_UI_M) + 37.0
+    let uw = c.width("Undo All ⌘⌫", T_UI_M) + 20.0
+    let w = c.width(note, T_UI) + kw + uw + 48.0
+    let b = rect(e.x + (e.w - w) / 2.0, e.y + e.h - 54.0, w, 38.0)
+    c.float(b, t.raised, 10.0)
+    let _ = c.hit(b, .Nothing, .Arrow)
+    let x = b.x + 14.0
+    x += c.label(rect(x, b.y, w, b.h), note, T_UI, t.dim) + 14.0
+    x += c.button(t, x, b.y + 6.0, 26.0, "", "Undo All ⌘⌫", .Do(.RejectAll), .Plain) + 6.0
+    let _ = c.button(t, x, b.y + 6.0, 26.0, "checkmark", "Keep All ⌘⏎", .Do(.AcceptAll), .Primary)
+}

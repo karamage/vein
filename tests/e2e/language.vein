@@ -1,0 +1,29 @@
+wait 900
+open src/main.blood 28 42
+key ⌃K
+wait 700
+expect bodies: Vec<Body>
+key ⎋
+key ⌘↓
+key ⏎
+type fn weight(s: Shape) -> f64 {
+key ⏎
+type match s {
+key ⏎
+wait 600
+expect .Square(x) => ()
+key ⇥
+wait 900
+expect expected `f64`, found `()`
+key ⌘↓
+key ⏎
+type fn again() { advance(
+wait 400
+expect advance(mut bodies: Vec<Body>, dt: f64)
+key ⎋
+open src/main.blood 28 34
+key F12
+wait 700
+expect vec2.blood
+expect Ln 11
+wait 10
