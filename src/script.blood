@@ -34,7 +34,7 @@ pub fn Script.waited(mut s: Script, a: App, busy: bool) -> bool {
 }
 
 /// Runs lines until one has to wait. True when the script is over.
-pub fn Script.play(mut s: Script, mut a: App, busy: bool) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn Script.play(mut s: Script, mut a: App, busy: bool) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, MenuBar } {
     if s.lines.is_empty() { return false }
     if s.started == 0 { s.started = a.now }
     while s.at < s.lines.len() {
@@ -56,6 +56,8 @@ pub fn Script.play(mut s: Script, mut a: App, busy: bool) -> bool needs { std.sy
             "real" => for c in rest.chars() { s.posts.push(if c == 32 { (7u32, 0u32, 32i32, 49i32) } else { (8u32, 0u32, 0i32, c.to_i32()) }) }
             "post" => s.posts.push((n_of(p, 0).to_u32(), n_of(p, 1).to_u32(), signed(p, 2), signed(p, 3)))
             "compose" => a.preedit = rest
+            // Settings in the menu bar, which only a real window has: for `--live`.
+            "menu" => if !MenuBar.pick() { s.failed += 1; std.sys.Stdio.eprintln("FAIL line ${s.at + 1}: no Settings in the menu bar") }
             "paste" => a.paste(rest.replace("\\n", "\n"))
             "click" => { a.paint(); a.pointer_down(n_of(p, 0).to_f32(), n_of(p, 1).to_f32(), ui.Mods {}, if p.len() > 2 { n_of(p, 2) } else { 1 }, false); a.pointer_up() }
             "down" => { a.paint(); a.pointer_down(n_of(p, 0).to_f32(), n_of(p, 1).to_f32(), ui.Mods {}, 1, false) }

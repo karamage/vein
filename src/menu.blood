@@ -1,0 +1,18 @@
+/// Vein's own items in the menu bar, from `mac/menu.m`.
+namespace vein
+
+pub extern service MenuBar {
+    /// Adds the items as soon as there is a menu bar. The descriptor to wait on, or -1 before that.
+    fn install() -> i32 = "vein_menu_install"
+    /// Whether Settings was picked since the last call.
+    fn take() -> bool = "vein_menu_take"
+    /// Picks Settings as a click would, for tests.
+    fn pick() -> bool = "vein_menu_pick"
+}
+
+/// What Settings in the menu bar does, and ⌘, too, since the menu sees that key first.
+pub fn App.menu_settings(mut a: App) {
+    // While an input method is composing, the keys are its own.
+    if !a.preedit.is_empty() { return }
+    if a.focus is .Settings { a.focus = .Editor; a.stale = true } else { a.run(.Settings) }
+}

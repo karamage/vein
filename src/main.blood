@@ -110,7 +110,7 @@ priv fn project_of(dir: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc, MenuBar } {
         let args = read_args()
         let root = args.root.clone()
         let file = args.file.clone()
@@ -132,7 +132,7 @@ pub fn main() -> u8 {
 priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("VEIN_HOME") ?? std.sys.Env.var_non_empty("HOME") ?? "" }
 
 /// One project from opening to closing. Returns the folder to open next, if one was chosen.
-priv fn session(args: Args, root: str, file: str, home: str, mut script: Script) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, pty.PtySys, std.os.Libc } {
+priv fn session(args: Args, root: str, file: str, home: str, mut script: Script) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, pty.PtySys, std.os.Libc, MenuBar } {
     let (tools, path) = find_tools(root)
     let h = Host.new(root, home, path)
     defer Host.close(move h)
@@ -153,8 +153,12 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
     let cursor: Pointer = .Arrow
     let title = ""
     let rooted = false
+    let menu: i32 = -1
     while true {
         a.tick(std.sys.Clock.now())
+        // The menu bar comes with the first window.
+        if menu < 0 && !quiet { menu = MenuBar.install() }
+        if menu >= 0 && MenuBar.take() { a.menu_settings() }
         let _ = h.turn(mut a)
         if !a.quitting && played && script.play(mut a, h.busy(a.now)) { a.quitting = true }
         if a.metrics_due && r.with_window(ui.app.MAIN, { mut w => a.measure(mut w) }) { a.metrics_due = false }
@@ -177,6 +181,7 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
             sh.on_change { i => .Sized(i) }
             sh.on_quit(.Quit)
             if fd is .Some(n) { sh.fd(n, .Tick) }
+            if menu >= 0 { sh.fd(menu, .Tick) }
         }, { _w, s, mut v => replay(mut v, s) }, { mut s, move m, mut c =>
             // Nothing in the window takes keys until something has the focus.
             if !rooted { rooted = true; c.focus(ui.key("root")) }
