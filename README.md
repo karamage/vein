@@ -21,6 +21,12 @@ The Blood compiler's language server runs as a separate process with memory of i
 
 ## Install on macOS
 
+**[Download Vein for macOS](https://github.com/karamage/vein/releases/latest/download/Vein.dmg)**, open the disk image and drag Vein to Applications. It is signed and notarized by Apple.
+
+You need macOS 15 or later on Apple silicon, and the [`blood` compiler](https://blood-lang.org) (tested with 0.0.26). Vein looks for it on your `PATH` and in the usual places, such as `~/.blood/bin`. `VEIN_BLOOD` names another one.
+
+### Build it yourself
+
 ```sh
 git clone https://github.com/karamage/vein.git
 cd vein
@@ -28,7 +34,7 @@ scripts/app.sh          # builds build/Vein.app
 open build/Vein.app     # or: build/vein path/to/project
 ```
 
-You need macOS on Apple silicon and the `blood` compiler (tested with 0.0.26). The app remembers where the compiler was when you built it. `VEIN_BLOOD` overrides that. Started without a path, it opens the project you had last.
+An app you build remembers where the compiler was. Started without a path, Vein opens the project you had last.
 
 ## Features
 
@@ -75,6 +81,7 @@ scripts/test.sh                                   # unit tests and whole session
 scripts/bench.sh                                  # size, speed and memory of the built app
 build/vein PROJECT --script FILE.vein             # plays a session in a hidden window
 build/vein PROJECT --shot out.png --size 1440x900 # takes a picture
+NOTARY_PROFILE=vein-notary scripts/release.sh     # signed and notarized dist/Vein-VERSION.dmg
 ```
 
 State lives in `App` (`src/model.blood`) and changes without touching the outside world. What it wants done goes into a queue that `src/host.blood` carries out. Painting (`src/paint*.blood`) turns the state into a plain list of rectangles and texts, which `src/main.blood` replays into the window.
