@@ -1,111 +1,351 @@
-# Vein
+<div align="center">
+  <img src="assets/icon.png" alt="Vein logo" width="120" height="120">
 
-English | [日本語](README.ja.md)
+  <h1>Vein</h1>
 
-> **See what the Blood compiler sees.**
+  <h3>See what the Blood compiler sees.</h3>
+  <p>A native macOS editor for <a href="https://blood-lang.org">Blood</a> with a built-in AI coding agent — written in Blood itself. Follow values across borrows and moves, trace side effects call by call, and review what an AI edit semantically changed before you accept it.</p>
 
-Vein is a native macOS editor for [Blood](https://blood-lang.org) with a built-in AI coding agent. Vein itself is written in Blood. Follow a value, trace a side effect and review what an AI edit changes before you accept it.
+  <p>
+    <a href="https://github.com/karamage/vein/releases/latest/download/Vein.dmg"><strong>Download for macOS</strong></a> ·
+    <a href="https://karamage.github.io/vein/#features">Explore the three features</a> ·
+    <a href="https://karamage.github.io/vein/#agent">Interactive agent demo</a> ·
+    <a href="README.ja.md">日本語</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/macOS-15%2B_(Apple_silicon)-000000?logo=apple&logoColor=white" alt="macOS 15+ Apple silicon">
+    <img src="https://img.shields.io/badge/Written_in-Blood-C83232" alt="Written in Blood">
+    <img src="https://img.shields.io/badge/App_Size-3.0_MB-2ea44f" alt="App Size 3.0 MB">
+    <img src="https://img.shields.io/badge/Claude_Code_%2F_API-optional-555555" alt="Claude Code or API optional">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License"></a>
+  </p>
+
+  <p><a href="https://karamage.github.io/vein/">Website</a> · <a href="https://github.com/karamage/vein/releases/latest">Releases</a></p>
+
+  <p>⭐ <strong>If Vein helps you read, write, or review Blood code faster, a star helps other engineers find it.</strong><br>
+  Follow <a href="https://x.com/kara_mage">@kara_mage</a> on X for updates and early access to new tools.</p>
+</div>
+
+<p align="center">
+  <a href="https://karamage.github.io/vein/">
+    <img src="docs/social.jpg" alt="Vein — See what the Blood compiler sees. Ownership Vision, Effect Map, and Semantic Diff." width="960">
+  </a>
+</p>
+
+> [!NOTE]
+> Vein is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Anthropic. Claude is a trademark of Anthropic, PBC.
+
+## 🌟 Overview
+
+[Blood](https://blood-lang.org) is a statically typed systems language with ownership and an explicit effect system (`needs` for services, `fails` for typed errors). In a typical editor, those guarantees stay hidden behind compiler error messages — and when an AI agent edits your codebase, passing tests alone do not tell you whether a function quietly started needing file access, raising a new error, cloning data, or changing a public API.
+
+**Vein** brings the compiler's own understanding directly into a **3.0 MB native macOS editor** (no Electron, no web view), written in Blood itself:
 
 | Feature | What you can see |
 | --- | --- |
-| [**Ownership Vision**](#ownership-vision) | Where a value is borrowed, cloned or moved |
-| [**Effect Map**](#effect-map) | Which call needs file access and where errors are handled |
-| [**Semantic Diff**](#semantic-diff) | Which services, errors and public APIs changed in an AI edit |
+| [**Ownership Vision**](#1-ownership-vision) | Where a value is owned, borrowed, cloned or moved — and when a borrow ends |
+| [**Effect Map**](#2-effect-map) | Which call needs file access or another service, and where errors are raised or handled |
+| [**Semantic Diff**](#3-semantic-diff) | Which `needs`, `fails`, public APIs, `.clone()` calls and FFI symbols changed in an AI edit |
+| [**Compiler-Verified Agent (`⌘L` / `⌘K`)**](#4-ai-coding-agent-and-inline-edit) | Edits checked automatically with `blood check` and `blood test`, kept in inline review until you Keep or Undo |
 
-[Download for macOS](https://github.com/karamage/vein/releases/latest/download/Vein.dmg) · [Explore the three features](https://karamage.github.io/vein/#features) · [Interactive agent demo](https://karamage.github.io/vein/#agent)
+## 🆚 How it differs
 
-## Features
+| | Vein | General-purpose editors (VS Code / Cursor) | CLI coding agents alone |
+| --- | --- | --- | --- |
+| Ownership & borrows | **Ownership Vision** draws live owner, borrow, clone and move rails from compiler analysis | Diagnostics appear only after you hit a compile error | No inline visual trace while reading code |
+| Side effects & errors | **Effect Map** traces `needs`, `provide`, `fails` and error handlers down to calls and up to callers | Text search across files to guess where an effect originates | Requires asking the agent or reading call chains by hand |
+| Reviewing AI edits | **Semantic Diff** flags changed effects, errors, public signatures, `.clone()` and FFI right above *Keep / Undo* | Line-by-line text diffs only; semantic impact is easy to miss | Terminal diffs with no interactive per-hunk review in the editor |
+| Compiler verification loop | Runs `blood check` and `blood test` automatically after agent edits, feeding errors back up to 3 times | Manual setup or ad-hoc prompts | Depends on agent instructions and manual verification |
+| Footprint & responsiveness | **3.0 MB** native Blood app, 0.27 s launch, 0.3 ms/keystroke in 20,000 lines, 0.1% idle CPU | Hundreds of MB to GB of RAM (Electron / Chromium) | Lightweight CLI, but no visual editing, outline or hover |
 
-### Ownership Vision
+<sub>The other columns describe typical workflows; individual setups differ.</sub>
+
+## 📋 Table of Contents
+
+- [🌟 Overview](#-overview)
+- [🆚 How it differs](#-how-it-differs)
+- [✨ Features](#-features)
+  - [1. Ownership Vision](#1-ownership-vision)
+  - [2. Effect Map](#2-effect-map)
+  - [3. Semantic Diff](#3-semantic-diff)
+  - [4. AI Coding Agent and Inline Edit](#4-ai-coding-agent-and-inline-edit)
+  - [5. Offline Tab Completion & Blood Language Support](#5-offline-tab-completion--blood-language-support)
+  - [6. Vim Mode, Settings & Everyday Editing](#6-vim-mode-settings--everyday-editing)
+- [⚡ Small, fast and light](#-small-fast-and-light)
+- [🚀 Install on macOS](#-install-on-macos)
+  - [Build it yourself](#build-it-yourself)
+- [📖 Usage](#-usage)
+  - [Quick walkthrough with the bundled sample](#quick-walkthrough-with-the-bundled-sample)
+  - [Keyboard shortcuts](#keyboard-shortcuts)
+  - [Settings & environment variables](#settings--environment-variables)
+  - [CLI & headless scripting](#cli--headless-scripting)
+- [AI setup: Claude Code or the Claude API](#ai-setup-claude-code-or-the-claude-api)
+- [🏗 How it works](#-how-it-works)
+- [🔒 Security & privacy](#-security--privacy)
+- [🚧 Limits](#-limits)
+- [🛠 Working on Vein](#-working-on-vein)
+- [🤝 Contributing](#-contributing)
+- [📄 License](#-license)
+- [🙏 Acknowledgments](#-acknowledgments)
+
+## ✨ Features
+
+<a id="ownership-vision"></a>
+### 1. Ownership Vision
 
 **When can I change `names` again?** In [voyage.blood](tests/sample/src/voyage.blood#L10-L17), `first` borrows from `names` on line 11. The blue line ends at `first.len()` on line 12, the last use of that borrow. You can change `names` after that line.
 
-Place the caret on a local variable, a parameter or a `let` line. Vein uses the compiler’s analysis to mark ownership, loans, clones and moves. Select a borrower to see its owner and last use. If the compiler reports an ownership error, Vein connects it to the line that caused it. Toggle the marks with **⌥⌘O**.
+- **Compiler-backed value tracking**: place the caret on a local variable, a parameter or a `let` line. Vein queries the Blood compiler’s analysis to mark ownership (`● owned`), loans (`├ lent to`), last uses (`└ last use`), explicit copies (`◆ cloned`) and moves (`→ moved`).
+- **Reverse lookup from borrowers**: select a borrowing variable (or a borrowed parameter) to see who owns it and where its borrow ends.
+- **Error-linked diagnostics**: when the compiler reports an ownership error, Vein connects it directly to the line that moved or borrowed the value.
+- **Instant toggle**: press **⌥⌘O** (or change *Ownership Vision* in Settings) to show or hide the marks at any time.
 
-![Ownership Vision tracks names from its declaration through two borrows and a clone to the move into Crew.](docs/ownership-vision.webp)
+<p align="center">
+  <img src="docs/ownership-vision.webp" alt="Ownership Vision tracks names from its declaration through two borrows and a clone to the move into Crew." width="880">
+  <br>
+  <sub>Ownership Vision — tracks <code>names</code> in <code>voyage.blood</code> from its declaration through two borrows and a clone to the move into <code>Crew</code>.</sub>
+</p>
 
-### Effect Map
+<a id="effect-map"></a>
+### 2. Effect Map
 
-**Why does `note` need file access?** Open [logbook.blood](tests/sample/src/logbook.blood#L15-L18), click *Effect Map* above `note` or press **⌥⌘E**, and select `Fs`. Follow `note → read_log → Fs.read` to the line that reads the file. Press **Tab** to follow callers back to the test that supplies `MemFs`.
+**Why does `note` need file access?** Open [logbook.blood](tests/sample/src/logbook.blood#L15-L18), click *Effect Map* above `note` or press **⌥⌘E**, and select `Fs`. Follow `note → read_log → Fs.read` to the line that reads the file. Press **Tab** to switch direction and follow callers back up to the test that supplies `MemFs`.
 
-The panel lists the services a function needs or provides and the errors it can raise or handle. Use the arrow keys to explore the tree, ⏎ to jump to a line, ⌥↑ and ⌥↓ to switch services, and ⌥⌘E on a row to start from that function.
+- **Services and errors in one panel**: lists every service a function `needs` or `provides`, and every error it `fails` with or `handles`.
+- **Two-way exploration**: trace *Why it is needed* (downward through calls to concrete service operations and `fail` sites) or *Who it reaches* (upward through callers to `provide` layers and error handlers).
+- **Keyboard-first navigation**: use arrow keys to walk the tree, **⏎** to jump to a call line, **⌥↑** / **⌥↓** to switch services or errors, **Tab** to flip direction, and **⌥⌘E** on any row to re-root the map at that function.
 
-![Effect Map shows the calls from note to Fs.read and Fs.write_atomic.](docs/effect-map.webp)
+<p align="center">
+  <img src="docs/effect-map.webp" alt="Effect Map shows the calls from note to Fs.read and Fs.write_atomic." width="880">
+  <br>
+  <sub>Effect Map — traces file access from <code>note</code> in <code>logbook.blood</code> down to <code>Fs.read</code> and <code>Fs.write_atomic</code>, or flips upward with Tab to see where <code>MemFs</code> is provided.</sub>
+</p>
 
-### Semantic Diff
+<a id="semantic-diff"></a>
+### 3. Semantic Diff
 
-**The tests pass. What did the AI change?** In the example below, the agent added two log readers. Both need `Fs`, but only `first` can fail with `IoError`. Semantic Diff shows that distinction above *Keep* and *Undo*.
+**The tests pass. What did the AI change?** In the example below, the agent added two log readers. Both need `Fs`, but only `first` can fail with `IoError`. Semantic Diff highlights that distinction right above *Keep* and *Undo*.
 
-Vein compares the Blood source before and after an agent or **⌘K** edit. It flags changes to `needs`, `fails`, public function signatures, explicit `.clone()` calls and FFI symbols. Expand a count to pick a function, then click a change to see the line, even if it was removed. The summary updates as you keep or undo edits.
+- **Beyond text diffs**: compares the Blood source before and after an agent (**⌘L**) or inline (**⌘K**) edit across every modified file, even tabs you have not opened yet.
+- **Five semantic signals**: flags added, changed or removed `needs` services, `fails` errors, public function signatures, explicit `.clone()` calls in changed hunks, and named FFI imports/exports (`extern service` and `@export`).
+- **Interactive jump & live updates**: expand a grouped count to pick a function, click any item to jump straight to the line (including removed lines), and watch the summary recalculate as you keep or undo individual hunks.
 
-![Semantic Diff reports two functions requiring Fs and one that can fail with IoError, alongside three passing tests.](docs/semantic-diff.webp)
+<p align="center">
+  <img src="docs/semantic-diff.webp" alt="Semantic Diff reports two functions requiring Fs and one that can fail with IoError, alongside three passing tests." width="880">
+  <br>
+  <sub>Semantic Diff — surfaces two new functions needing <code>Fs</code> and one that can fail with <code>IoError</code> right above Keep / Undo, alongside three passing tests.</sub>
+</p>
 
-## Small, fast and light
+### 4. AI Coding Agent and Inline Edit
 
-The whole app is 3 MB, with no Electron or web view.
+- **Built-in AI coding agent (`⌘L`)**: works in edit mode or read-only Q&A mode using either **Claude Code** or the **Claude API**. Attach the current selection with **⇧⌘A** or run targeted commands like *Fix Problem with AI* (**⇧⌘.**), *Explain Selection*, *Write Tests for Selection*, or *Write Commit Message with AI*.
+- **Automatic compiler & test verification**: once the agent finishes editing, Vein runs `blood check` and `blood test`. If either fails, the exact compiler diagnostics or failing test details are handed back to the agent automatically, up to **3 rounds**.
+- **Safe inline review & full rollback**: every modified file is snapshotted before the agent runs and stays highlighted with per-hunk *Keep* / *Undo* controls (**⌘⏎** to accept all, **⌘⌫** to reject all, or *Restore Files from Before the Last Agent Run* at any time).
+- **Edit in place (`⌘K`)**: select lines — or place the caret to generate new code — describe the change, watch the diff stream in place, and inspect its Semantic Diff before accepting.
 
-| | |
+<p align="center">
+  <img src="docs/vein.png" alt="Vein editor with the AI coding agent adding Vec2.unit, automatically fixing a compiler refusal, passing 3 tests, and awaiting Keep or Undo." width="880">
+  <br>
+  <sub>Compiler-verified agent loop — Claude adds <code>Vec2.unit</code>, Vein catches the compiler refusal, Claude fixes <code>len</code> → <code>length</code>, all 3 tests pass, and the edit waits for Keep / Undo.</sub>
+</p>
+
+### 5. Offline Tab Completion & Blood Language Support
+
+- **Instant offline Tab suggestions**: press **Tab** to accept grey ghost text computed locally with zero network calls — missing arms of a `match`, missing fields of a struct literal, and the next site to carry on an edit or rename. Enable *AI suggestions* in Settings to layer model completions on top.
+- **Full Blood language support**:
+  - Type-aware dot completion derived from the compiler’s symbol map (`blood map`)
+  - Signature help while typing calls, plus types and docs on hover (**⌃K**)
+  - Inline compiler diagnostics next to lines (**F8** / **⇧F8** to step through problems)
+  - Go to definition (**F12**), find callers (**⇧F12**), navigation history (**⌃-** / **⌃⇧-**), project-wide rename (**F2**), outline view, and inline *Run* / *Test* code lenses (**⌘R**, **⌘U**, **⌥⌘U**)
+
+### 6. Vim Mode, Settings & Everyday Editing
+
+- **First-class Vim mode**: enable in Settings or via *Toggle Vim Mode* in **⇧⌘P**. Supports normal, insert, visual and visual line modes, motions, operators (`d`, `c`, `y`, `<`, `>`, `gu`, `gU`, `g~`, `gc`), text objects (`iw`/`aw`, quotes, brackets, paragraphs), counts, registers (`"+` for system clipboard), `.` repeat, `/` and `?` search, folds (`za`/`zo`/`zc`/`zM`/`zR`), jump list (`⌃O`/`⌃I`), and common `:` commands alongside Vein’s `⌘` shortcuts. Normal/visual commands bypass the macOS IME so they work smoothly even with Japanese input enabled.
+- **One-screen Settings (`⌘,`)**: adjust theme (Dark / Light), text size, word wrap, Vim mode, Ownership Vision, AI backend, model, agent verification, and AI suggestions with instant live apply. Stored as plain JSON in `~/.config/vein/settings.json` (*Open Settings File* opens it directly).
+- **Complete native workbench**: fuzzy file palette (**⌘P**), command palette (**⇧⌘P**), symbol search in file (**⇧⌘O**) and project (**⌘T**), multiple carets (**⌥⌘↑/↓**, **⌘D**, **⇧⌘L**), code folding (**⌥⌘[** / **⌥⌘]**), project search & replace (**⇧⌘F**), Git changes / diff comparison / staging / commits (**⌃⇧G**), and a built-in PTY terminal (**⌃`**).
+
+## ⚡ Small, fast and light
+
+The whole app is **3.0 MB**, with no Electron and no web view.
+
+| Metric | Result |
 | --- | --- |
-| **App size** | 3.0 MB, or 1.6 MB zipped |
+| **App size** | 3.0 MB (1.6 MB zipped) |
 | **Typing** | 0.3 ms to lay out and paint a keystroke in a 20,000-line file |
-| **Scrolling** | 0.03 ms a frame in the same file |
-| **Start** | 0.27 s from launch to the first frame |
-| **Left open** | 0.1% CPU: when nothing changes, nothing is drawn |
-| **Memory** | 95 MB with Vein's own source open, about 58 MB of it the window's Retina buffers |
+| **Scrolling** | 0.03 ms per frame in the same 20,000-line file |
+| **Cold start** | 0.27 s from launch to the first frame |
+| **Idle** | 0.1% CPU — when nothing changes, nothing is drawn |
+| **Memory** | 95 MB with Vein's own source open (~58 MB of it is the window's Retina buffers) |
 
-Measured on an Apple M1 with macOS 26 and a 1440 × 900 window. The typing and scrolling times are Vein's own work, before the GPU's. `scripts/bench.sh` repeats the measurements on your Mac.
+Measured on an Apple M1 with macOS 26 in a 1440 × 900 window. Typing and scrolling measurements cover Vein's own layout and display-list work before GPU submission. Run `scripts/bench.sh` to repeat the measurements on your Mac.
 
-The Blood compiler's language server runs as a separate process with memory of its own, about 340 MB for Vein's source.
+The Blood compiler's language server (`blood lsp`) runs as a separate process with its own memory footprint (~340 MB when Vein's own source is open).
 
-## Install on macOS
+## 🚀 Install on macOS
 
-**[Download Vein for macOS](https://github.com/karamage/vein/releases/latest/download/Vein.dmg)**, open the disk image and drag Vein to Applications. It is signed and notarized by Apple.
+### Download release (recommended)
 
-You need macOS 15 or later on Apple silicon, and the [`blood` compiler](https://blood-lang.org) (tested with 0.0.26). Vein looks for it on your `PATH` and in the usual places, such as `~/.blood/bin`. `VEIN_BLOOD` names another one.
+**[Download Vein for macOS (`Vein.dmg`)](https://github.com/karamage/vein/releases/latest/download/Vein.dmg)**, open the disk image, and drag **Vein** into **Applications**. Release builds are signed with a Developer ID and notarized by Apple, so they open without Gatekeeper warnings.
+
+### Prerequisites
+
+- **macOS 15 or later** on **Apple silicon**
+- **[`blood` compiler](https://blood-lang.org)** (tested with `0.0.26`) — Vein finds it on `PATH` and in common locations such as `~/.blood/bin`, `~/.local/bin`, `/opt/homebrew/bin`, or `.toolchain/blood`. Set `VEIN_BLOOD` to point to a specific binary.
+- **[Claude Code](https://claude.com/claude-code)** (`claude`) or **`ANTHROPIC_API_KEY`** — *optional*; only needed if you use the AI coding agent, `⌘K`, AI commands, or *AI suggestions*.
 
 ### Build it yourself
 
 ```sh
 git clone https://github.com/karamage/vein.git
 cd vein
-scripts/app.sh          # builds build/Vein.app
-open build/Vein.app     # or: build/vein path/to/project
+scripts/app.sh          # builds build/Vein.app (size-optimized with --opt z --lto thin)
+open build/Vein.app     # or launch directly: build/vein path/to/project
 ```
 
-An app you build remembers where the compiler was. Started without a path, Vein opens the project you had last.
+- Pass `--dev` (`scripts/app.sh --dev`) for faster debug builds during development.
+- An app built locally embeds the compiler path (`VEIN_BLOOD`) in its `Info.plist` so launching from Finder or the Dock works without extra shell setup.
+- Started without a path, Vein reopens the project you had open last.
 
-## More editor features
+> [!IMPORTANT]
+> Locally built `.app` bundles are ad-hoc signed. If macOS prompts on first launch, allow it in **System Settings → Privacy & Security → Open Anyway**, or run `build/vein path/to/project` directly from the terminal.
 
-The **AI coding agent (⌘L)** uses Claude Code or the Claude API to read and edit the project. When it finishes, Vein runs `blood check` and then the tests. If either fails, the agent gets the message and tries again, up to three times. Every change stays marked in the editor until you keep or undo it, one at a time or all together.
+## 📖 Usage
 
-**Edit in place (⌘K)** rewrites the lines you selected, or fills in at the caret, and shows the difference as it is written.
+```
+Open a Blood project → Trace values (⌥⌘O) & effects (⌥⌘E) → Ask agent (⌘L) or edit inline (⌘K) → Review Semantic Diff → Keep or Undo
+```
 
-**Tab** takes what is suggested in grey: the missing arms of a `match`, the missing fields of a struct, and the next place to carry on a rename. This works offline. *AI suggestions* in the settings adds suggestions from a model.
+### Quick walkthrough with the bundled sample
 
-**Blood language support**: completion that knows the type before the dot, signatures while you type a call, types and docs on hover, errors next to the line, go to definition, find callers, rename across the project, run and test buttons in the code, and an outline.
+Vein ships with a small Blood sample project (`tests/sample`, **Orbit**) so you can try all three compiler-powered views right away:
 
-**Settings (⌘,, the gear, or *Vein ▸ Settings…* in the menu bar)**: theme, text size, word wrap, Vim mode, Ownership Vision, the AI backend and its models, on one screen. Changes apply at once and are kept in `~/.config/vein/settings.json`, which *Open Settings File* opens.
+```sh
+build/vein tests/sample
+# or open the tests/sample folder from Vein via ⌘O
+```
 
-**Vim mode**: turn it on in the settings, or with *Toggle Vim Mode* in ⇧⌘P. Motions, operators, text objects, counts, registers (`"+` is the clipboard), visual and visual line mode, `.`, `/` and the common `:` commands work in the editor, next to Vein's ⌘ shortcuts. Commands go past the input method, so they work with Japanese input switched on.
+1. **Try Ownership Vision**: open [tests/sample/src/voyage.blood](tests/sample/src/voyage.blood#L10-L17) and place the caret on `names` on line 10. Follow its lifecycle from `● owned` through `├ lent to 'first'` and `◆ cloned` to `→ moved` into `Crew`.
+2. **Try Effect Map**: open [tests/sample/src/logbook.blood](tests/sample/src/logbook.blood#L15-L18), click *Effect Map* above `note` (or press **⌥⌘E**), pick `Fs`, and step through `note → append / read_log → Fs.read / Fs.write_atomic`. Press **Tab** to trace callers back up to the test that supplies `MemFs`.
+3. **Try the verified AI agent & Semantic Diff**: open [tests/sample/src/vec2.blood](tests/sample/src/vec2.blood), press **⌘L**, and ask *"Add a unit method to Vec2"*. Watch Vein run `blood check` and `blood test`, surface any new public APIs or effects in Semantic Diff, and let you *Keep* (**⌘⏎**) or *Undo* (**⌘⌫**).
 
-**The rest**: file and command palettes, several carets, folding, project search and replace, git changes and commits, a terminal, dark and light themes.
+> [!TIP]
+> Press **⇧⌘P** at any time to browse every command together with its keyboard shortcut.
 
-⇧⌘P lists every command with its shortcut.
+### Keyboard shortcuts
+
+| Action | Shortcut | Action | Shortcut |
+| --- | --- | --- | --- |
+| Show All Commands | **⇧⌘P** | Go to File | **⌘P** |
+| Toggle Ownership Vision | **⌥⌘O** | Show Effect Map | **⌥⌘E** |
+| Toggle Agent | **⌘L** | Edit with AI (inline) | **⌘K** |
+| Accept All AI Changes | **⌘⏎** | Reject All AI Changes | **⌘⌫** |
+| Fix Problem with AI | **⇧⌘.** | Add Selection to Chat | **⇧⌘A** |
+| Run Program | **⌘R** | Check Project | **⇧⌘C** |
+| Run All Tests | **⌘U** | Run Test at Caret | **⌥⌘U** |
+| Go to Definition / Callers | **F12** / **⇧F12** | Show Type and Docs | **⌃K** |
+| Rename Symbol | **F2** | Next / Prev Problem | **F8** / **⇧F8** |
+| Search in Project | **⇧⌘F** | Show Git Changes | **⌃⇧G** |
+| Toggle Sidebar / Panel | **⌘B** / **⌘J** | Toggle Terminal | **⌃`** |
+| Open Folder | **⌘O** | Settings | **⌘,** |
+
+### Settings & environment variables
+
+Settings live in `~/.config/vein/settings.json` (editable in the **⌘,** Settings card or directly via *Open Settings File*):
+
+```json
+{
+  "theme": "dark",
+  "font_size": 13.0,
+  "word_wrap": false,
+  "vim_mode": false,
+  "ownership_vision": true,
+  "ai_backend": "claude",
+  "ai_model": "",
+  "ai_tab": false,
+  "tab_model": "claude-haiku-5-5",
+  "verify_agent": true
+}
+```
+
+| Environment variable | Purpose |
+| --- | --- |
+| `VEIN_BLOOD` | Explicit path to the `blood` compiler binary |
+| `VEIN_CLAUDE` | Explicit path to the `claude` CLI binary |
+| `ANTHROPIC_API_KEY` | API key used when `ai_backend` is set to `"api"` |
+| `VEIN_HOME` | Override home directory used for `~/.config/vein/` (handy for isolated testing) |
+| `VEIN_CURL` | Override `curl` binary path used by the API backend (default: `/usr/bin/curl`) |
+
+### CLI & headless scripting
+
+The `vein` binary supports launching directly into a project or file, as well as headless automation for tests and screenshots:
+
+```sh
+# Open a project folder (or a specific file inside its Blood project)
+build/vein path/to/project
+build/vein path/to/project/src/main.blood
+
+# Replay an automated session script in a hidden headless window (exits 1 on failed assertions)
+build/vein tests/sample --script tests/e2e/ownership.vein
+
+# Replay a script visibly in a real window
+build/vein tests/sample --script tests/e2e/ownership.vein --live
+
+# Capture a screenshot at a specific window size
+build/vein tests/sample --shot out.png --size 1440x900
+```
 
 ## AI setup: Claude Code or the Claude API
 
 | `ai_backend` | Uses | Needs |
 | --- | --- | --- |
-| `claude` (default) | the Claude Code command line | `claude` installed and signed in |
-| `api` | the Claude API directly | `ANTHROPIC_API_KEY` in the environment Vein starts from |
+| `claude` (default) | The Claude Code CLI (`claude -p --safe-mode`) | `claude` installed and signed in |
+| `api` | The Anthropic Messages API directly via `curl` | `ANTHROPIC_API_KEY` in the environment Vein starts from |
 
-Change it in the settings (⌘,) or with *Switch AI Backend*. The API backend uses Claude Opus 5.6, which needs 30-day data retention on your organization, and turns on the API's server-side fallback for refused requests.
+Switch backends in Settings (**⌘,**) or with *Switch AI Backend* in **⇧⌘P**. If `claude` is not installed but `ANTHROPIC_API_KEY` is set, Vein automatically defaults to `api`.
 
-With the `claude` backend the agent may read and edit files and run `blood check`, `test`, `lint`, `map`, `show` and `guide`. Claude Code refuses other shell commands, apart from the simple file commands its accept-edits mode allows.
+- **Models**: the API backend defaults to **Claude Opus 5.6** (`claude-opus-5-6`), with **Sonnet 5.6** (`claude-sonnet-5-6`) and **Haiku 5.5** (`claude-haiku-5-5`) selectable in Settings (*AI suggestions* defaults to Haiku 5.5 for low latency). Opus 5.6 requires 30-day data retention on your organization and enables the API's server-side fallback for refused requests.
+- **Tool restrictions**:
+  - With the `claude` backend in edit mode, the agent can read and edit files and run `blood check`, `test`, `lint`, `map`, `show` and `guide`. Other shell commands are refused apart from the basic file operations allowed by Claude Code's `acceptEdits` mode. In read-only chat mode, write/edit tools are removed entirely.
+  - With the `api` backend, Vein runs its own tool loop offering `read_file`, `list_files`, `search`, `blood` (restricted to `check`, `test`, `lint`, `map`, `show`, `guide`), plus `edit_file` and `write_file` in edit mode — all confined inside the open project directory.
 
-Your code is sent to the model only when you use the agent, ⌘K, an AI command, or *AI suggestions*.
+Your code is sent to the model only when you use the agent, **⌘K**, an AI command, or enable *AI suggestions*.
 
-## Limits
+## 🏗 How it works
+
+Vein follows a strict **pure-state + single-threaded event loop** architecture with zero threads and zero locks:
+
+```
+Vein.app (~3.0 MB native Blood binary + AppKit menu shim)
+├── Window & Main Loop (src/main.blood, mac/menu.m)
+│   ├── Replays pure Canvas display lists into native macOS views (ui / ui.app)
+│   ├── Drives the same code headlessly for --script and --shot
+│   └── Integrates native macOS menu bar & IME cursor control
+├── Pure Application State (src/model.blood, src/update.blood, src/buffer.blood)
+│   ├── All editor state lives in App without touching the filesystem or processes
+│   ├── Emits side-effect requests into a Req queue and folds Ev responses back in
+│   └── Multi-caret UTF-8 rope/line buffer with grouped undo & Vim state machine (src/vim.blood)
+├── Compiler Intelligence
+│   ├── Ownership Vision (src/sight.blood) — probes blood lsp with synthetic move checks & canary
+│   ├── Effect Map (src/effects.blood) — builds call/effect graph from blood show --callers & signatures
+│   ├── Semantic Diff (src/semantic.blood) — compares Blood source signatures, effects, clones & FFI
+│   └── Offline Completion (src/complete.blood, src/flow.blood) — type-aware dot completion & ghost text
+├── AI Backends (src/ai.blood, src/agent.blood)
+│   ├── Streaming parser for Claude Code stream-json and Anthropic SSE
+│   └── Compiler-in-the-loop verification (blood check → blood test, up to 3 retry rounds)
+├── Immediate-Mode Canvas Painter (src/canvas.blood, src/paint*.blood, src/rows.blood)
+│   └── Produces a flat list of rects, texts, icons and hit targets once per state change
+└── Host Runtime (src/host.blood)
+    └── Polls child processes (blood lsp, blood CLI, git, claude/curl), PTY shell (pty/vt), and atomic file I/O
+```
+
+## 🔒 Security & privacy
+
+1. **No telemetry or background network calls**: Vein never phones home or sends analytics. Network requests happen only when you explicitly invoke the AI agent, **⌘K**, an AI command, or turn on *AI suggestions*.
+2. **Project-scoped tool sandbox**: in the `api` backend, every file tool path is normalized and checked with `inside_root` so paths escaping the open project directory are rejected; the `blood` tool permits only `check`, `test`, `lint`, `map`, `show`, and `guide`. In the `claude` backend, `--safe-mode` and explicit `--tools` / `--allowedTools` restrict capabilities.
+3. **API key never exposed in process arguments**: the `api` backend passes `ANTHROPIC_API_KEY` to `curl` via `--variable %ANTHROPIC_API_KEY --expand-header`, keeping the key out of command-line arguments visible to other processes.
+4. **Atomic writes & pre-agent snapshots**: file saves use atomic write-and-rename so crashes cannot leave half-written files. Before an AI agent run modifies anything, Vein snapshots the project files in memory so you can undo individual hunks or restore every file cleanly.
+
+## 🚧 Limits
 
 - `blood fmt` doesn't exist yet, so *Tidy Indentation* only fixes indentation.
 - Rename and *replace in project* work on whole words, not on meaning. Check the changes when a name is used for two things.
@@ -113,20 +353,90 @@ Your code is sent to the model only when you use the agent, ⌘K, an AI command,
 - Effect Map reads the files as saved. Who calls whom comes from the compiler; the line of a call is the first in the function that fits its name. Calls inside the libraries aren't followed, and an error passed on with `?` from a `Result` is not traced to its source.
 - Semantic Diff compares Blood source within each file. It matches top-level functions and methods by name, so a rename or a move between files can appear as a removal and an addition. It counts explicit clone calls in changed lines and named FFI imports and exports in `extern service` and `@export`. It does not resolve aliases or infer runtime copies.
 - Vim mode has no block selection, macros or marks, and `/` and `:s` look for plain text, not patterns.
-- One window, one project at a time. ⌘O switches to another.
+- One window, one project at a time. **⌘O** switches to another.
 
-## Working on Vein
+## 🛠 Working on Vein
 
-```sh
-scripts/test.sh                                   # unit tests and whole sessions, no AI account needed
-scripts/bench.sh                                  # size, speed and memory of the built app
-build/vein PROJECT --script FILE.vein             # plays a session in a hidden window
-build/vein PROJECT --shot out.png --size 1440x900 # takes a picture
-NOTARY_PROFILE=vein-notary scripts/release.sh     # signed and notarized dist/Vein-VERSION.dmg
+### Tech stack
+
+- **Language**: [Blood](https://blood-lang.org) (`package.blood`)
+- **Blood packages**: `ui`, `ui.app`, `ui.tokens`, `vt`, `pty`, `syntax`, `fuzzy`, `diff`
+- **Native macOS shim**: minimal Objective-C AppKit menu bar bridge (`mac/menu.m`)
+
+### Project structure
+
+```
+vein/
+├── package.blood              # Package manifest, FFI bridge & Blood dependencies
+├── src/
+│   ├── main.blood             # Window loop, CLI args, headless --script / --shot runner
+│   ├── model.blood            # Pure App state, Req / Ev definitions
+│   ├── update.blood           # Event folding, timers, settings & session persistence
+│   ├── host.blood             # Non-blocking process poller, PTY shell, atomic file I/O
+│   ├── buffer.blood           # Multi-caret UTF-8 text engine with grouped undo
+│   ├── vim.blood              # Vim modal editing parser & executor
+│   ├── sight.blood            # Ownership Vision (compiler move-probe analysis)
+│   ├── effects.blood          # Effect Map (call & service/error graph)
+│   ├── semantic.blood         # Semantic Diff (effects, errors, pub API, clones, FFI)
+│   ├── ai.blood               # AI agent, ⌘K inline edit, Tab suggestions & streaming
+│   ├── agent.blood            # Messages API tool loop & project-root path sandbox
+│   ├── lsp.blood              # blood lsp client
+│   ├── complete.blood         # Type-aware dot completion
+│   ├── flow.blood             # Offline ghost-text suggestions (match arms, fields, renames)
+│   ├── canvas.blood           # Pure display list & hit-test layer model
+│   ├── paint*.blood           # Frame, code, panels, and Semantic Diff painters
+│   ├── settings.blood         # In-app Settings screen
+│   ├── cmd.blood              # Command registry & macOS shortcut table
+│   └── *_test.blood           # Blood unit tests (buffer, sight, effects, semantic, vim, settings, logic)
+├── mac/menu.m                 # Native AppKit menu bar integration
+├── tests/
+│   ├── sample/                # Orbit sample Blood project (voyage, logbook, vec2, main)
+│   ├── e2e/*.vein             # End-to-end headless session scripts (15 suites)
+│   └── stub/                  # Deterministic claude / curl stubs for offline E2E tests
+├── scripts/
+│   ├── app.sh                 # Build build/Vein.app (--dev or size-optimized release)
+│   ├── test.sh                # Run unit tests + parallel headless E2E session suites
+│   ├── bench.sh               # Measure size, frame time, startup, idle CPU & memory
+│   └── release.sh             # Build signed & Apple-notarized dist/Vein-VERSION.dmg
+├── assets/icon.png            # Source app icon
+└── docs/                      # GitHub Pages site & README screenshots
 ```
 
-State lives in `App` (`src/model.blood`) and changes without touching the outside world. What it wants done goes into a queue that `src/host.blood` carries out. Painting (`src/paint*.blood`) turns the state into a plain list of rectangles and texts, which `src/main.blood` replays into the window.
+### Commands
 
-## License
+```sh
+scripts/test.sh                                   # unit tests and 15 E2E sessions (no AI account needed)
+scripts/bench.sh                                  # size, speed and memory of the built app
+scripts/app.sh --dev                              # fast debug build of build/Vein.app
+build/vein PROJECT --script FILE.vein             # play a session in a hidden window
+build/vein PROJECT --shot out.png --size 1440x900 # take a screenshot
+NOTARY_PROFILE=vein-notary scripts/release.sh     # build signed and notarized dist/Vein-VERSION.dmg
+```
 
-[MIT](LICENSE)
+## 🤝 Contributing
+
+Issues and pull requests are welcome. Before opening a PR, please run `scripts/test.sh` and make sure all unit tests and headless E2E sessions pass cleanly.
+
+Areas where help is especially welcome:
+- 🐛 Bug reports and Blood code edge cases for Ownership Vision, Effect Map, or Semantic Diff
+- ⌨️ Additional Vim motions/commands and editor ergonomics
+- 🧪 New headless `.vein` E2E test scenarios
+- 📖 Documentation improvements (English and Japanese)
+
+## 📄 License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+
+## 🙏 Acknowledgments
+
+- [Blood](https://blood-lang.org) — the self-hosted systems language, compiler, and native UI stack powering Vein
+- [Claude Code](https://claude.com/claude-code) and the Anthropic Messages API — powering Vein's built-in AI coding agent
+- [CC Harness Studio](https://github.com/karamage/cc-harness-studio) — for README structure inspiration
+
+---
+
+<div align="center">
+  <a href="https://github.com/karamage/vein/issues">Report Bug</a>
+  ·
+  <a href="https://github.com/karamage/vein/issues">Request Feature</a>
+</div>
