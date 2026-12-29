@@ -415,6 +415,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .Output => a.show_panel(.Output)
         .Tests => a.show_panel(.Tests)
         .Effects => a.open_effects()
+        .DerivePeek => a.peek_here()
         .Terminal => if a.panel_open && a.panel is .Terminal && a.focus is .Term { a.panel_open = false; a.focus = .Editor } else { a.open_terminal() }
         .NewTerminal => { a.ask_for(.TermStop); a.term_on = false; a.open_terminal() }
         .ZoomIn => a.choose(.TextSize, 1)
@@ -703,6 +704,8 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .EffectUp(up) => { a.focus = .Effects; a.turn_effects(up) }
         .EffectRoot(name) => { a.focus = .Effects; a.map_of(name, "") }
         .EffectMap(name) => if a.maps(name) { a.panel_open = false; a.focus = .Editor } else { a.show_effects(name, "") }
+        .Peek(name) => { a.focus = .Editor; a.peek(name) }
+        .OpenMade(p, i) => a.open_made(p, i)
         .Link(u) => a.ask_for(.Reveal { path: u })
     }
 }

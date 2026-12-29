@@ -152,6 +152,7 @@
 ### 5. オフライン Tab 補完と Blood 言語サポート
 
 - **オフラインで即座に動く Tab 補完**: ネットワークを使わずにグレーの候補を提示し、**Tab** で確定できます。`match` の足りない分岐、構造体リテラルの足りないフィールド、直前の編集・リネームを次に適用すべき箇所をローカルで補完します。設定で *AI suggestions* を有効にすると、モデルによる補完候補も重ねられます。
+- **Derive Peek（`⌥⌘P`）**: `@derive` をクリックすると、コンパイラが生成したコードを型定義の直下で読めます。必要な実装だけを開いたりコピーしたりでき、閉じると元の位置に戻ります。未保存の編集があるときは、保存済みのファイルに対する結果であることを表示します。
 - **充実した Blood 言語サポート**:
   - コンパイラのシンボルマップ（`blood map`）にもとづく、ドットの前の型を踏まえた補完
   - 関数呼び出し入力中のシグネチャ表示、ホバーでの型とドキュメント表示（**⌃K**）
@@ -237,6 +238,7 @@ build/vein tests/sample
 | --- | --- | --- | --- |
 | コマンドパレット | **⇧⌘P** | ファイルを開く | **⌘P** |
 | Ownership Vision 切り替え | **⌥⌘O** | Effect Map を表示 | **⌥⌘E** |
+| Derive Peek 切り替え | **⌥⌘P** | | |
 | AI エージェント開閉 | **⌘L** | インライン AI 編集 | **⌘K** |
 | AI 変更をすべて Keep | **⌘⏎** | AI 変更をすべて Undo | **⌘⌫** |
 | 問題を AI で修正 | **⇧⌘.** | 選択範囲をチャットへ追加 | **⇧⌘A** |
@@ -329,6 +331,7 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 │   ├── Ownership Vision（src/sight.blood）— 合成 move プローブ＋カナリアで blood lsp に所有権状態を照会
 │   ├── Effect Map（src/effects.blood）— blood show --callers とシグネチャからサービス／エラー経路を構築
 │   ├── Semantic Diff（src/semantic.blood）— 編集前後のソースから副作用・エラー・公開 API・clone・FFI を比較
+│   ├── Derive Peek（src/peek.blood）— blood show --expanded から生成コードを取得
 │   └── オフライン補完（src/complete.blood, src/flow.blood）— 型認識ドット補完とゴーストテキスト提案
 ├── AI バックエンド（src/ai.blood, src/agent.blood）
 │   ├── Claude Code の stream-json と Anthropic SSE を共通イベントへ統合
@@ -379,6 +382,7 @@ vein/
 │   ├── sight.blood            # Ownership Vision（コンパイラへの move プローブ解析）
 │   ├── effects.blood          # Effect Map（呼び出し・サービス／エラーグラフ）
 │   ├── semantic.blood         # Semantic Diff（副作用・エラー・公開 API・clone・FFI）
+│   ├── peek.blood             # Derive Peek（@derive の生成コード）
 │   ├── ai.blood               # AI エージェント・⌘K インライン編集・Tab 補完・ストリーム処理
 │   ├── agent.blood            # Messages API ツールループ＆プロジェクトルート境界チェック
 │   ├── lsp.blood              # blood lsp クライアント
@@ -392,7 +396,7 @@ vein/
 ├── mac/menu.m                 # ネイティブ AppKit メニューバー統合
 ├── tests/
 │   ├── sample/                # Orbit サンプル Blood プロジェクト（voyage / logbook / vec2 / main）
-│   ├── e2e/*.vein             # ヘッドレス E2E セッションテスト（15 スイート）
+│   ├── e2e/*.vein             # ヘッドレス E2E セッションテスト（16 スイート）
 │   └── stub/                  # オフライン E2E 用の claude / curl スタブ
 ├── scripts/
 │   ├── app.sh                 # build/Vein.app をビルド（--dev またはサイズ最適化リリース）
@@ -406,7 +410,7 @@ vein/
 ### コマンド
 
 ```sh
-scripts/test.sh                                   # ユニットテストと 15 件の E2E セッション（AI アカウント不要）
+scripts/test.sh                                   # ユニットテストと 16 件の E2E セッション（AI アカウント不要）
 scripts/bench.sh                                  # ビルド済みアプリのサイズ、速度、メモリを計測
 scripts/app.sh --dev                              # build/Vein.app の高速デバッグビルド
 build/vein PROJECT --script FILE.vein             # 非表示ウィンドウでセッションを再生

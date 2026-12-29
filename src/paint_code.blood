@@ -30,7 +30,7 @@ pub fn Canvas.code(mut c: Canvas, x: f32, y: f32, line: str, from: u64, to: u64,
 }
 
 /// One line of code in colour. `shift` moves everything from byte `at` on, to make room for a ghost.
-priv fn App.code_line(a: App, mut c: Canvas, x: f32, y: f32, line: str, spans: Vec<syntax.Span>, row: Row, at: u64, shift: f32, fade: f32) {
+pub fn App.code_line(a: App, mut c: Canvas, x: f32, y: f32, line: str, spans: Vec<syntax.Span>, row: Row, at: u64, shift: f32, fade: f32) {
     let t = a.theme
     let pt = a.settings.code_pt
     let mono = Type { face: ui.FACE_MONO, pt }
@@ -154,6 +154,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
             }
             .Lens => { a.paint_lens(mut c, ix, row.line, cx, y, lh); continue }
             .Ask => continue
+            .Peek { .. } | .Made { .. } => { a.paint_peek(mut c, ix, row, e, cx, y, lh); continue }
             .Text => ()
         }
         let line = d.buf.lines[row.line]
@@ -224,6 +225,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
                 c.label_center(b, note, T_SMALL, t.dim)
                 right += w + 12.0
             }
+            right += a.paint_derive(mut c, ix, row.line, cx - zero.to_f32() * a.cell, right, y, lh)
         }
         // Problems: under the code, and in words behind it.
         let worst: Option<u64> = .None

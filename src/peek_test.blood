@@ -1,0 +1,140 @@
+namespace vein
+
+const SHAPES: str = "namespace app\n\n/// Where.\n@derive(Copy, Eq, Show)\npub struct Point {\n    pub x: i64 // }\n    pub y: i64\n}\n\n@derive(Copy)\npub enum Turn { Left, Right }\n\npub fn go() {}\n"
+
+/// What `blood --json show --expanded app.Point` says, cut short.
+const POINT: str = "{\"target\":\"app.Point\",\"binding\":\"app.Point\",\"count\":2,\"items\":[{\"name\":\"app.Eq_for_Point\",\"binding\":\"app.Eq_for_Point\",\"source\":\"namespace app;\\n\\nimpl std.Eq for Point {\\n    fn eq(v0: Point, v1: Point) -> bool {\\n        v0.x == v1.x\\n    }\\n}\\n\",\"error\":null},{\"name\":\"app.Show_for_Point\",\"binding\":\"app.Show_for_Point\",\"source\":\"namespace app;\\n\\nimpl std.Show for Point {\\n    fn show(v0: Point, mut v1: str) {\\n    }\\n}\\n\",\"error\":null}]}"
+
+const TURN: str = "{\"target\":\"app.Turn\",\"binding\":\"app.Turn\",\"count\":0,\"items\":[]}"
+
+priv fn shapes_app(line: u64) -> App {
+    let a = App.new("/p", "/h", Tools { blood: "/bin/blood" })
+    a.w = 1400.0
+    a.h = 900.0
+    let ix = a.add_doc("/p/src/shapes.blood", SHAPES, 1)
+    a.docs[ix].buf.mark_saved()
+    a.activate(ix)
+    a.focus = .Editor
+    a.docs[ix].buf.select(Sel.point(Pos.at(line, 0)))
+    a
+}
+
+priv fn answer(mut a: App, out: str) { a.on_ev(.Done { job: .Peek, code: 0, out: out.clone(), err: "" }); a.paint() }
+
+/// The rows between the lines of the file, with the line they are below.
+priv fn between(a: App) -> Vec<(u64, RowKind)> {
+    let out: Vec<(u64, RowKind)> = []
+    for r in a.docs[0].rows { if r.kind is .Peek { .. } | .Made { .. } { out.push((r.line, r.kind)) } }
+    out
+}
+
+/// How often the compiler was asked for `name`.
+priv fn peek_asks(a: App, name: str) -> u64 {
+    let n: u64 = 0
+    for r in a.reqs { if r is .Start { job, argv, .. } { if job is .Peek && argv[argv.len() - 1] == name { n += 1 } } }
+    n
+}
+
+test "peek: a derive is joined to its type and the type's last line" {
+    let all = derives_in(split_lines(SHAPES))
+    assert all.len() == 2
+    assert all[0].name == "app.Point" && all[0].line == 3 && all[0].end == 7 && all[0].traits == ["Copy", "Eq", "Show"]
+    assert all[1].name == "app.Turn" && all[1].end == 10
+    let odd = derives_in(split_lines("namespace a\n@derive(\n    Eq, // not )\n    std.Json,\n)\n/// Doc.\n@align(16)\npriv struct Box<T> { it: T }\nnamespace b.c;\n@align(8) @derive(Eq) pub struct One { x: u8 }\n// @derive(Eq)\nstruct No {}\n@derive(Eq)\nfn no() {}"))
+    assert odd.len() == 2
+    assert odd[0].name == "a.Box" && odd[0].traits == ["Eq", "std.Json"] && odd[0].end == 7
+    assert odd[1].name == "b.c.One" && odd[1].col == 10 && odd[1].end == 9
+    // Half-typed code must neither hang nor swallow what comes next.
+    let cut = derives_in(split_lines("@derive(Eq)\nstruct A {\n    x: u8\n@derive(Eq)\nstruct B {}\n@derive(Eq"))
+    assert cut.len() == 2 && cut[0].end == 2 && cut[1].end == 4
+}
+
+test "peek: answers are read, and refusals say what is wrong" {
+    let (made, failed) = made_from(POINT, "app.Point")
+    assert failed.is_empty() && made.len() == 2
+    assert made[0].lines[0] == "impl std.Eq for Point {" && made[0].lines.len() == 5
+    let (soa, _) = made_from("{\"items\":[{\"name\":\"a.D.new\",\"source\":\"namespace a.D;\\n\\n@inline(always)\\nfn new() {\\n}\\n\",\"error\":null},{\"name\":\"a.Eq_for_D\",\"source\":\"\",\"error\":\"no definition\"}]}", "a.D")
+    assert soa[0].lines[0] == "@inline(always) fn new() {" && soa[1].lines == ["Eq_for_D"] && soa[1].error == "no definition"
+    let (_, gone) = made_from("{\"ok\":false,\"error\":\"not_found\",\"message\":\"\"}", "app.Point")
+    assert gone.contains("“Point” isn't in the files as saved")
+    let (_, broken) = made_from("{\"ok\":false,\"diagnostics\":[\"x\"]}", "app.Point")
+    assert broken.contains("can't read the project")
+}
+
+test "peek: code opens below the type, one definition at a time, and closes again" {
+    let a = shapes_app(5)
+    press(mut a, "⌥⌘P")
+    a.paint()
+    assert peek_asks(a, "app.Point") == 1
+    assert between(a) == [(7, RowKind.Peek { p: 0 })] && shows(a, "Reading the generated code")
+    answer(mut a, POINT)
+    assert between(a).len() == 3 && !shows(a, "fn eq(")
+    assert shows(a, "impl std.Eq for Point {") && shows(a, "5 lines") && shows(a, "Copy generates no code")
+    a.act(.OpenMade(0, 0), 0.0, 0.0, ui.Mods {}, 1)
+    a.paint()
+    assert between(a).len() == 7 && shows(a, "fn eq(v0: Point") && !shows(a, "fn show(")
+    // It is no part of the file.
+    assert a.docs[0].buf.text() == SHAPES && !a.docs[0].buf.is_modified()
+    press(mut a, "⌥⌘P")
+    a.paint()
+    assert between(a).is_empty() && a.docs[0].peeks.is_empty()
+}
+
+test "peek: a type whose traits need no code says so" {
+    let a = shapes_app(9)
+    press(mut a, "⌥⌘P")
+    answer(mut a, TURN)
+    assert between(a).len() == 1 && shows(a, "Copy generates no code")
+    let b = shapes_app(12)
+    press(mut b, "⌥⌘P")
+    assert b.docs[0].peeks.is_empty() && b.toast.contains("@derive")
+}
+
+test "peek: edits are marked, and a save brings new code without closing what is open" {
+    let a = shapes_app(4)
+    press(mut a, "⌥⌘P")
+    answer(mut a, POINT)
+    a.act(.OpenMade(0, 1), 0.0, 0.0, ui.Mods {}, 1)
+    a.docs[0].buf.select(Sel.point(Pos.at(2, 0)))
+    a.type_text("/")
+    a.paint()
+    assert shows(a, "From the file as saved") && !shows(a, "generates no code")
+    a.docs[0].buf.mark_saved()
+    a.peeks_changed()
+    // One more save while that is on its way: the first answer may be about the old text.
+    a.peeks_changed()
+    a.peeks_changed()
+    assert peek_asks(a, "app.Point") == 2 && a.peeking.len() == 2
+    answer(mut a, POINT)
+    assert peek_asks(a, "app.Point") == 3
+    answer(mut a, "{\"ok\":false,\"diagnostics\":[\"x\"]}")
+    assert a.peeking.is_empty() && shows(a, "can't read the project") && shows(a, "fn show(")
+}
+
+test "peek: a compiler that is busy is asked again" {
+    let a = shapes_app(4)
+    press(mut a, "⌥⌘P")
+    answer(mut a, "{\"ok\":false,\"error\":\"query\"}")
+    assert a.peek_lost && a.peeking.len() == 1
+    a.tick(a.now + 700 * MS)
+    assert !a.peek_lost && peek_asks(a, "app.Point") == 2
+    answer(mut a, POINT)
+    assert a.docs[0].peeks[0].ready && a.peeking.is_empty()
+}
+
+test "peek: closing from far down goes back to the type" {
+    let a = shapes_app(4)
+    let more = "$SHAPES${"// more\n".repeat(200)}"
+    a.docs[0].buf.set_text(more)
+    a.edited(0)
+    press(mut a, "⌥⌘P")
+    answer(mut a, POINT)
+    a.act(.OpenMade(0, 0), 0.0, 0.0, ui.Mods {}, 1)
+    a.docs[0].scroll_y = 0.0
+    let row = row_of(a.docs[0].rows, Pos.at(3, 0))
+    let sat = a.row_y(0, row)
+    a.prepare()
+    a.docs[0].scroll_y = sat + 60.0
+    a.act(.Peek("app.Point"), 0.0, 0.0, ui.Mods {}, 1)
+    assert a.docs[0].scroll_y == 0.0
+}

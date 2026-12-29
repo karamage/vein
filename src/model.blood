@@ -6,7 +6,7 @@ namespace vein
 
 /// Which conversation with a child process something belongs to.
 @derive(Copy, Eq)
-pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts }
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek }
 
 /// Why a file was read.
 @derive(Copy, Eq)
@@ -142,6 +142,8 @@ pub struct Doc {
     pub foldable: Vec<Fold> = []
     pub folded: Vec<u64> = []
     pub rows: Vec<Row> = []
+    /// Types whose generated code is open below them.
+    pub peeks: Vec<Peek> = []
     pub ghost: Option<Ghost> = .None
     /// Text revision last laid out and last told to the language server.
     pub laid_rev: u64 = 0
@@ -233,6 +235,9 @@ pub enum Act {
     EffectRoot(str)
     /// Opens the map of a function, or closes it.
     EffectMap(str)
+    /// Opens the code generated for a type, or closes it; and one definition in it.
+    Peek(str)
+    OpenMade(u64, u64)
     Link(str)
 }
 
@@ -532,6 +537,8 @@ pub struct App {
     pub gazed: Option<(u64, u64, Pos)> = .None
     pub gaze_since: u64 = 0
     pub effects: Effects = Effects {}
+    /// Types whose generated code was asked for. The first one is being answered.
+    pub peeking: Vec<str> = []
     pub known: Vec<Known> = []
     pub known_std: Vec<Known> = []
     /// The two symbol maps while they are being read.
@@ -540,6 +547,7 @@ pub struct App {
     /// Answers that didn't come last time, and how often the compiler has been asked again since.
     pub map_lost: bool = false
     pub check_lost: bool = false
+    pub peek_lost: bool = false
     pub map_tries: u64 = 0
     pub shapes: Vec<Shape> = []
     /// Every Blood file of the project, for renames, shapes and tests.

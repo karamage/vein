@@ -152,6 +152,7 @@
 ### 5. Offline Tab Completion & Blood Language Support
 
 - **Instant offline Tab suggestions**: press **Tab** to accept grey ghost text computed locally with zero network calls — missing arms of a `match`, missing fields of a struct literal, and the next site to carry on an edit or rename. Enable *AI suggestions* in Settings to layer model completions on top.
+- **Derive Peek (`⌥⌘P`)**: click `@derive` to read the code the compiler generates for a type right below it. Open only the implementations you want, copy one, and close it to return to where you were. After an unsaved edit it says that it shows the file as saved.
 - **Full Blood language support**:
   - Type-aware dot completion derived from the compiler’s symbol map (`blood map`)
   - Signature help while typing calls, plus types and docs on hover (**⌃K**)
@@ -237,6 +238,7 @@ build/vein tests/sample
 | --- | --- | --- | --- |
 | Show All Commands | **⇧⌘P** | Go to File | **⌘P** |
 | Toggle Ownership Vision | **⌥⌘O** | Show Effect Map | **⌥⌘E** |
+| Toggle Derive Peek | **⌥⌘P** | | |
 | Toggle Agent | **⌘L** | Edit with AI (inline) | **⌘K** |
 | Accept All AI Changes | **⌘⏎** | Reject All AI Changes | **⌘⌫** |
 | Fix Problem with AI | **⇧⌘.** | Add Selection to Chat | **⇧⌘A** |
@@ -328,6 +330,7 @@ Vein.app (~3.0 MB native Blood binary + AppKit menu shim)
 │   ├── Ownership Vision (src/sight.blood) — probes blood lsp with synthetic move checks & canary
 │   ├── Effect Map (src/effects.blood) — builds call/effect graph from blood show --callers & signatures
 │   ├── Semantic Diff (src/semantic.blood) — compares Blood source signatures, effects, clones & FFI
+│   ├── Derive Peek (src/peek.blood) — reads generated code from blood show --expanded
 │   └── Offline Completion (src/complete.blood, src/flow.blood) — type-aware dot completion & ghost text
 ├── AI Backends (src/ai.blood, src/agent.blood)
 │   ├── Streaming parser for Claude Code stream-json and Anthropic SSE
@@ -378,6 +381,7 @@ vein/
 │   ├── sight.blood            # Ownership Vision (compiler move-probe analysis)
 │   ├── effects.blood          # Effect Map (call & service/error graph)
 │   ├── semantic.blood         # Semantic Diff (effects, errors, pub API, clones, FFI)
+│   ├── peek.blood             # Derive Peek (code generated for @derive)
 │   ├── ai.blood               # AI agent, ⌘K inline edit, Tab suggestions & streaming
 │   ├── agent.blood            # Messages API tool loop & project-root path sandbox
 │   ├── lsp.blood              # blood lsp client
@@ -391,7 +395,7 @@ vein/
 ├── mac/menu.m                 # Native AppKit menu bar integration
 ├── tests/
 │   ├── sample/                # Orbit sample Blood project (voyage, logbook, vec2, main)
-│   ├── e2e/*.vein             # End-to-end headless session scripts (15 suites)
+│   ├── e2e/*.vein             # End-to-end headless session scripts (16 suites)
 │   └── stub/                  # Deterministic claude / curl stubs for offline E2E tests
 ├── scripts/
 │   ├── app.sh                 # Build build/Vein.app (--dev or size-optimized release)
@@ -405,7 +409,7 @@ vein/
 ### Commands
 
 ```sh
-scripts/test.sh                                   # unit tests and 15 E2E sessions (no AI account needed)
+scripts/test.sh                                   # unit tests and 16 E2E sessions (no AI account needed)
 scripts/bench.sh                                  # size, speed and memory of the built app
 scripts/app.sh --dev                              # fast debug build of build/Vein.app
 build/vein PROJECT --script FILE.vein             # play a session in a hidden window

@@ -1,0 +1,381 @@
+/// Derive Peek: the code the compiler writes for `@derive`, read right below the type it is for.
+///
+/// `blood show --expanded` answers for the files as saved. Its rows stand between the lines of the file
+/// and are never part of the text, so they can't be edited, saved or found.
+namespace vein
+
+/// An `@derive` and the type it belongs to.
+pub struct Derive {
+    /// The type's full name.
+    pub name: str
+    pub traits: Vec<str>
+    /// Where `@derive` stands, and the last line of the type.
+    pub line: u64
+    pub col: u64
+    pub end: u64
+}
+
+/// One definition the compiler made.
+pub struct Made {
+    pub name: str
+    /// Its first line, by which it is recognised while closed, and the rest of it.
+    pub lines: Vec<str>
+    pub hl: Highlight
+    pub error: str = ""
+    pub open: bool = false
+}
+
+/// What is open below one type.
+pub struct Peek {
+    pub name: str
+    pub made: Vec<Made> = []
+    pub ready: bool = false
+    pub failed: str = ""
+    /// How far below the top of the view `@derive` was when this opened, to go back to.
+    pub sat: f32 = 0.0
+}
+
+pub const PEEK_ICON: str = "curlybraces"
+
+/// How many cells generated code is set in from the code of the file.
+const PEEK_IN: u64 = 3
+
+// --- finding types --------------------------------------------------------------------------------------
+
+/// The `@derive` on line `at`, if a struct or an enum follows it.
+pub fn derive_at(lines: Vec<str>, at: u64) -> Option<Derive> {
+    if !lines[at].starts_with("@") || !lines[at].contains("@derive(") { return .None }
+    let nest: Vec<u64> = []
+    let l = bare_line(lines[at], mut nest)
+    let col = match try l.find("@derive(") { .Ok(c) => c, .Err(_) => return .None }
+    let traits: Vec<str> = []
+    let i = at
+    let rest = l[col + 8..].clone()
+    // The list can take several lines.
+    let list = ""
+    while true {
+        if (try rest.find(")")) is .Ok(k) {
+            list.push(rest[0..k])
+            rest = rest[k + 1..].clone()
+            break
+        }
+        list.push("$rest ")
+        i += 1
+        if i >= lines.len() || i > at + 40 { return .None }
+        rest = bare_line(lines[i], mut nest)
+    }
+    for t in list.split(",") { if !t.trim().is_empty() { traits.push(t.trim().clone()) } }
+    // Comments and other attributes may stand between the list and the type.
+    while true {
+        let t = rest.trim().clone()
+        if t.is_empty() {
+            i += 1
+            if i >= lines.len() || i > at + 80 { return .None }
+            rest = bare_line(lines[i], mut nest)
+            continue
+        }
+        if t.starts_with("@") {
+            let end = t.skip_bytes(1, { c => is_word(c.to_u32()) || c == '.' })
+            if end < t.len() && t.byte(end) == '(' { end = match try t.find_from(")", end) { .Ok(k) => k + 1, .Err(_) => return .None } }
+            rest = t[end..].clone()
+            continue
+        }
+        let .Some((kind, name)) = decl_of(t) else { return .None }
+        if kind != "struct" && kind != "enum" { return .None }
+        let ns = namespace_above(lines, at)
+        return .Some(Derive { name: if ns.is_empty() { name } else { "$ns.$name" }, traits, line: at, col, end: end_of_type(lines, i) })
+    }
+    .None
+}
+
+/// A file can hold several namespaces; the nearest one above counts.
+priv fn namespace_above(lines: Vec<str>, at: u64) -> str {
+    let i = at
+    while i > 0 { i -= 1; if lines[i].starts_with("namespace ") { return lines[i][10..].trim().replace(";", "") } }
+    ""
+}
+
+/// The last line of the type declared on line `at`. While its braces don't match, it ends before the next
+/// declaration.
+priv fn end_of_type(lines: Vec<str>, at: u64) -> u64 {
+    let nest: Vec<u64> = []
+    let depth: u64 = 0
+    for i in at..lines.len() {
+        if i > at && (lines[i].starts_with("@") || decl_of(lines[i]) is .Some(_)) { return i - 1 }
+        let l = bare_line(lines[i], mut nest)
+        let bytes: [u8] = l
+        for c in bytes { if c == '{' || c == '(' { depth += 1 } else if (c == '}' || c == ')') && depth > 0 { depth -= 1 } }
+        if depth == 0 && !(i + 1 < lines.len() && lines[i + 1].starts_with("{")) { return i }
+    }
+    lines.len() - 1
+}
+
+pub fn derives_in(lines: Vec<str>) -> Vec<Derive> {
+    let out: Vec<Derive> = []
+    for i in 0..lines.len() {
+        // Nearly every line is ruled out by its first letter.
+        if lines[i].starts_with("@") { if derive_at(lines, i) is .Some(d) { out.push(d.clone()) } }
+    }
+    out
+}
+
+// --- asking ---------------------------------------------------------------------------------------------
+
+/// What `blood --json show --expanded` printed for one type, or why there is nothing to show.
+pub fn made_from(out: str, name: str) -> (Vec<Made>, str) {
+    let made: Vec<Made> = []
+    let v = parse_json(out)
+    if v.get_view("items") is .None {
+        return (made, if sub_str(v, "error") == "not_found" { "“${last_part(name)}” isn't in the files as saved" } else { UNREADABLE.clone() })
+    }
+    for item in list_of(sub(v, "items")) {
+        // Attributes in front go on the first line, which has to tell what this is.
+        let lead = ""
+        let lines: Vec<str> = []
+        for l in split_lines(sub_str(item, "source").trim_end()) {
+            if !lines.is_empty() { lines.push(l.clone()); continue }
+            if l.trim().is_empty() || l.starts_with("namespace ") { continue }
+            if l.starts_with("@") && l.trim_end().ends_with(")") { lead.push("${l.trim()} ") } else { lines.push("$lead$l") }
+        }
+        let full = sub_str(item, "name")
+        if lines.is_empty() { lines.push(last_part(full)) }
+        let hl = Highlight.new("blood")
+        hl.reach(lines, lines.len())
+        made.push(Made { name: full, lines, hl, error: sub_str(item, "error") })
+    }
+    (made, "")
+}
+
+/// Opens the code below the type at the caret, or closes it.
+pub fn App.peek_here(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if a.docs[ix].hl.lang == "blood" && a.docs[ix].kind is .File {
+        let lines = a.docs[ix].buf.lines.clone()
+        let at = a.docs[ix].buf.caret().line
+        for d in derives_in(lines) {
+            // Its comments count as part of it.
+            let from = d.line
+            while from > 0 && (lines[from - 1].starts_with("///") || lines[from - 1].starts_with("@")) { from -= 1 }
+            if at >= from && at <= d.end { a.peek(d.name); return }
+        }
+    }
+    a.say("Put the caret in a type with @derive to see its generated code")
+}
+
+/// Opens the code below a type of the file in front, or closes it.
+pub fn App.peek(mut a: App, name: str) {
+    let .Some(ix) = a.here() else { return }
+    let all = derives_in(a.docs[ix].buf.lines)
+    let .Some(which) = all.find_index({ d => d.name == name }) else { return }
+    let end = all[which].end
+    a.stale = true
+    a.lay_out(ix)
+    let y = a.row_y(ix, row_of(a.docs[ix].rows, Pos.at(all[which].line, 0)))
+    let room = a.frame().editor.h
+    let seen = y >= a.docs[ix].scroll_y && y < a.docs[ix].scroll_y + room
+    if a.docs[ix].peeks.find_index({ p => p.name == name }) is .Some(k) {
+        let sat = a.docs[ix].peeks[k].sat
+        let _ = try a.docs[ix].peeks.remove(k)
+        a.lay_out(ix)
+        // Whoever read far down comes back to where they started.
+        if !seen { a.docs[ix].scroll_y = y - sat }
+        a.clamp_scroll(ix)
+        return
+    }
+    // Inside a fold there is no place for it.
+    for f in a.docs[ix].foldable.clone() { if f.from <= end && f.to >= end { a.docs[ix].folded.retain({ l => l != f.from }) } }
+    let p = Peek { name: name.clone(), sat: if seen { y - a.docs[ix].scroll_y } else { room / 3.0 } }
+    if a.tools.blood.is_empty() { p.failed = "The blood compiler wasn't found" }
+    a.docs[ix].peeks.push(p)
+    a.docs[ix].preview = false
+    a.map_tries = 0
+    a.want_peek(name)
+    a.lay_out(ix)
+}
+
+/// Opens or closes one definition.
+pub fn App.open_made(mut a: App, p: u64, i: u64) {
+    let .Some(ix) = a.here() else { return }
+    if p >= a.docs[ix].peeks.len() || i >= a.docs[ix].peeks[p].made.len() { return }
+    a.docs[ix].peeks[p].made[i].open = !a.docs[ix].peeks[p].made[i].open
+    a.docs[ix].laid_rev = 0
+}
+
+/// Asks for one type at a time: a new question would call off the one before.
+priv fn App.want_peek(mut a: App, name: str) {
+    if a.tools.blood.is_empty() { return }
+    // The first one is being answered, perhaps from the files as they were.
+    for k in 1..a.peeking.len() { if a.peeking[k] == name { return } }
+    a.peeking.push(name.clone())
+    if a.peeking.len() == 1 { a.next_peek() }
+}
+
+pub fn App.next_peek(mut a: App) {
+    if a.peeking.is_empty() { return }
+    let name = a.peeking[0].clone()
+    a.run_blood(.Peek, ["--json", "show", "--expanded", name])
+}
+
+/// The project was read again, so what is open may have changed.
+pub fn App.peeks_changed(mut a: App) {
+    let names: Vec<str> = []
+    for ix in 0..a.docs.len() {
+        if a.docs[ix].peeks.is_empty() { continue }
+        let there = derives_in(a.docs[ix].buf.lines)
+        a.docs[ix].peeks.retain({ p => there.any({ d => d.name == p.name }) })
+        a.docs[ix].laid_rev = 0
+        for p in a.docs[ix].peeks { if !names.contains(p.name) { names.push(p.name.clone()) } }
+    }
+    for n in names { a.want_peek(n) }
+}
+
+pub fn App.on_peek(mut a: App, out: str) {
+    if a.peeking.is_empty() { return }
+    if turned_away(out) && a.map_again() { a.peek_lost = true; return }
+    let name = a.peeking[0].clone()
+    a.peeking.drop_front(1)
+    let (made, failed) = made_from(out, name)
+    for ix in 0..a.docs.len() {
+        let .Some(k) = a.docs[ix].peeks.find_index({ p => p.name == name }) else { continue }
+        a.docs[ix].laid_rev = 0
+        a.docs[ix].peeks[k].failed = failed.clone()
+        // Old code says more than none.
+        if !failed.is_empty() { continue }
+        let first = !a.docs[ix].peeks[k].ready
+        let next = made.clone()
+        let was = a.docs[ix].peeks[k].made.clone()
+        for i in 0..next.len() {
+            // With a single one there is nothing to choose.
+            next[i].open = (first && next.len() == 1) || was.any({ m => m.open && m.name == next[i].name })
+        }
+        a.docs[ix].peeks[k].made = next
+        a.docs[ix].peeks[k].ready = true
+        if first && a.here() == Option<u64>.Some(ix) { a.show_peek(ix, k) }
+    }
+    a.next_peek()
+}
+
+/// Scrolls just enough to see where the code begins, if the type is still in view.
+priv fn App.show_peek(mut a: App, ix: u64, k: u64) {
+    a.lay_out(ix)
+    let .Some(top) = a.docs[ix].rows.find_index({ r => r.kind == RowKind.Peek { p: k } }) else { return }
+    let e = a.frame().editor
+    let from = a.docs[ix].scroll_y
+    let line = a.docs[ix].rows[top].line
+    let y = a.row_y(ix, row_of(a.docs[ix].rows, Pos.at(line, 0)))
+    if y < from || y > from + e.h { return }
+    let last = top
+    while last + 1 < a.docs[ix].rows.len() && last < top + 10 && a.docs[ix].rows[last + 1].kind is .Made { .. } { last += 1 }
+    let low = a.row_y(ix, last) + a.line_h() * 1.5
+    if low > from + e.h { a.docs[ix].scroll_y = std.f32.min(low - e.h, y) }
+    a.clamp_scroll(ix)
+}
+
+// --- laying out --------------------------------------------------------------------------------------------
+
+/// Which line each open peek stands below. Only looks through the file when there is one.
+pub fn Doc.peek_ends(d: Doc) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if d.peeks.is_empty() { return out }
+    for x in derives_in(d.buf.lines) { if d.peeks.find_index({ p => p.name == x.name }) is .Some(k) { out.push((x.end, k)) } }
+    out
+}
+
+/// The rows of peek `p` below line `line`, wrapped at `cols` if at all.
+pub fn Peek.add_rows(k: Peek, p: u64, line: u64, cols: Option<u64>, mut rows: Vec<Row>) {
+    rows.push(Row { line, kind: .Peek { p } })
+    for i in 0..k.made.len() {
+        let m = k.made[i]
+        for n in 0..(if m.open { m.lines.len() } else { 1 }) {
+            let to = m.lines[n].len()
+            if n > 0 && cols is .Some(w) {
+                for r in wrap_rows([m.lines[n].clone()], if w > PEEK_IN { w - PEEK_IN } else { w }) { rows.push(Row { line, kind: .Made { p, i, n }, from: r.from, to: r.to }) }
+            } else { rows.push(Row { line, kind: .Made { p, i, n }, from: 0, to }) }
+        }
+    }
+}
+
+// --- painting ----------------------------------------------------------------------------------------------
+
+/// The button behind an `@derive`, and the word itself. Returns the room the button takes.
+pub fn App.paint_derive(a: App, mut c: Canvas, ix: u64, line: u64, word_x: f32, x: f32, y: f32, lh: f32) -> f32 {
+    let d = a.docs[ix]
+    if !(d.kind is .File) || d.hl.lang != "blood" || !d.buf.lines[line].starts_with("@") { return 0.0 }
+    let .Some(v) = derive_at(d.buf.lines, line) else { return 0.0 }
+    let t = a.theme
+    let on = d.peeks.any({ p => p.name == v.name })
+    let word = rect(word_x + v.col.to_f32() * a.cell, y, 7.0 * a.cell, lh)
+    if c.hit(word, .Peek(v.name.clone())) { c.fill(rect(word.x, y + lh - 3.0, word.w, 1.0), t.text) }
+    let at = x + a.cell * 2.0
+    let w = c.width("Derive Peek", T_SMALL) + 20.0
+    let hot = c.hit(rect(at, y, w, lh), .Peek(v.name.clone()))
+    let ink = if on || hot { t.text } else { t.dim }
+    c.icon(rect(at, y, 13.0, lh), PEEK_ICON, 8.5, ink)
+    let _ = c.label(rect(at + 17.0, y, w, lh), "Derive Peek", T_SMALL, ink)
+    w + a.cell * 2.0
+}
+
+/// One row of an open peek. `x` is where the code of the file begins, wherever it is scrolled to.
+pub fn App.paint_peek(a: App, mut c: Canvas, ix: u64, row: Row, e: ui.Rect, x: f32, y: f32, lh: f32) {
+    let t = a.theme
+    let left = e.x + a.gutter_w(ix)
+    let right = e.x + e.w - 13.0
+    let r = rect(left - 2.0, y, right - left + 2.0, lh)
+    c.fill(r, t.panel)
+    c.fill(rect(r.x, y, 2.0, lh), t.info.with_alpha(0.6))
+    let mono = Type { face: ui.FACE_MONO, pt: a.settings.code_pt }
+    let ty_y = y + (lh - line_box(mono)) / 2.0
+    match row.kind {
+        .Peek { p } => {
+            // Not a place in the file: a click leaves the caret alone.
+            let _ = c.hit(r, .Nothing, .Arrow)
+            let k = a.docs[ix].peeks[p]
+            c.tool(t, rect(right - 24.0, y, 20.0, lh), "xmark", .Peek(k.name.clone()), false)
+            c.icon(rect(left + 5.0, y, 16.0, lh), PEEK_ICON, 9.0, t.dim)
+            let (said, ink) = a.peek_note(ix, k)
+            let room = right - 34.0 - left - 27.0
+            let w = c.label(rect(left + 27.0, y, room, lh), "Generated for ${last_part(k.name)}", T_SMALL_B, t.dim) + 12.0
+            if !said.is_empty() && room - w > 40.0 { let _ = c.label(rect(left + 27.0 + w, y, room - w, lh), said, T_SMALL, ink) }
+        }
+        .Made { p, i, n } => {
+            let m = a.docs[ix].peeks[p].made[i]
+            let cx = x + a.cell * PEEK_IN.to_f32()
+            if n > 0 {
+                let _ = c.hit(r, .Nothing, .Arrow)
+                a.code_line(mut c, cx, ty_y, m.lines[n], m.hl.line(n).clone(), row, 0, 0.0, 0.86)
+                return
+            }
+            let hot = c.hit(r, .OpenMade(p, i))
+            let over = hot || inside(r, c.mouse_x, c.mouse_y)
+            if over { c.fill(rect(left, y, right - left, lh), t.hover) }
+            c.icon(rect(x + 5.0, y, 16.0, lh), if m.open { "chevron.down" } else { "chevron.right" }, 7.5, t.dim)
+            a.code_line(mut c, cx, ty_y, m.lines[0], m.hl.line(0).clone(), row, 0, 0.0, 1.0)
+            let at = cx + c.width(m.lines[0], mono) + a.cell * 2.0
+            let (said, ink) = if !m.error.is_empty() { (m.error.clone(), t.bad) } else if m.open || m.lines.len() < 2 { ("", t.dim) } else { ("⋯ ${m.lines.len()} lines", t.dim) }
+            // A function says too little about itself without the type it is on.
+            if !m.name.contains("_for_") { said = if said.is_empty() { m.name.clone() } else { "${m.name}  $said" } }
+            let end = right - (if over { 30.0 } else { 6.0 })
+            if !said.is_empty() && end - at > 30.0 { let _ = c.label(rect(at, y, end - at, lh), said, T_SMALL, ink) }
+            if over { c.tool(t, rect(right - 24.0, y, 20.0, lh), "doc.on.doc", .CopyText(std.text.join(m.lines, "\n")), false) }
+        }
+        _ => ()
+    }
+}
+
+/// What to know about the code before reading it.
+priv fn App.peek_note(a: App, ix: u64, k: Peek) -> (str, ui.Color) {
+    let t = a.theme
+    if !k.failed.is_empty() { return (k.failed.clone(), t.bad) }
+    if !k.ready || a.peeking.contains(k.name) { return ("Reading the generated code…", t.dim) }
+    let said: Vec<str> = []
+    let all = derives_in(a.docs[ix].buf.lines)
+    let modified = a.docs[ix].buf.is_modified()
+    // While the list is being edited it doesn't belong to this code.
+    if !modified && all.find_index({ d => d.name == k.name }) is .Some(i) {
+        let none: Vec<str> = []
+        for w in all[i].traits { let word = last_part(w); if !k.made.any({ m => m.name.contains(word) }) { none.push(word) } }
+        if !none.is_empty() { said.push("${std.text.join(none, ", ")} ${if none.len() == 1 { "generates" } else { "generate" }} no code") }
+    }
+    if modified { said.push("From the file as saved") }
+    (std.text.join(said, " · "), t.dim)
+}

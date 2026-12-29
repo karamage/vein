@@ -76,6 +76,7 @@ pub fn App.lay_out(mut a: App, ix: u64) {
     let lens = lens_lines(a.docs[ix].buf.lines, a.docs[ix].hl.lang)
     let next_lens: u64 = 0
     let skip_to: u64 = 0
+    let peeks = a.docs[ix].peek_ends()
     for i in 0..n {
         while h < d.hunks.len() && a.docs[ix].hunks[h].at == i && (a.docs[ix].hunks[h].len > 0 || a.docs[ix].hunks[h].at == i) {
             if !compare { rows.push(Row { line: i, kind: .Bar { h } }) }
@@ -90,6 +91,7 @@ pub fn App.lay_out(mut a: App, ix: u64) {
             for r in wrap_rows([a.docs[ix].buf.lines[i].clone()], cols) { rows.push(Row { line: i, from: r.from, to: r.to }) }
         } else { rows.push(Row { line: i, from: 0, to: a.docs[ix].buf.lines[i].len() }) }
         if d.ghost_line == Option<u64>.Some(i) { for k in 1..d.ghost_len { rows.push(Row { line: i, kind: .Ghost { k } }) } }
+        for (end, p) in peeks { if end == i { a.docs[ix].peeks[p].add_rows(p, i, wrap_at, mut rows) } }
         if a.docs[ix].folded.contains(i) {
             for f in a.docs[ix].foldable { if f.from == i && f.to > skip_to { skip_to = f.to } }
         }

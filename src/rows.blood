@@ -1,5 +1,6 @@
 /// What the editor shows, row by row. Most rows are lines of the file; the rest are things drawn
-/// between them: text a change removed, the bar that accepts or rejects it, ghost text, a lens.
+/// between them: text a change removed, the bar that accepts or rejects it, ghost text, a lens, code
+/// the compiler generated.
 namespace vein
 
 @derive(Copy, Eq)
@@ -14,6 +15,10 @@ pub enum RowKind {
     Lens
     /// Room for the inline prompt.
     Ask
+    /// Above the code generated for a type: what open peek `p` is about.
+    Peek { p: u64 }
+    /// Line `n` of definition `i` in peek `p`.
+    Made { p: u64, i: u64, n: u64 }
 }
 
 /// `from..to` is the part of `line` the row holds; soft wrapping makes several rows of one line.

@@ -1,0 +1,48 @@
+# The code the compiler writes for @derive, below the type it is for, as the real compiler tells it.
+wait 900
+open src/vec2.blood 4 1
+wait 300
+expect Derive Peek
+key ⌥⌘P
+wait 500
+expect Generated for Vec2
+expect Copy generates no code
+expect impl std.Eq for Vec2 {
+expect impl std.Show for Vec2 {
+absent fn eq(
+# A click on a line opens that one only.
+click 480 292
+wait 50
+expect fn eq(v0: Vec2, v1: Vec2) -> bool
+absent fn show(
+click 480 292
+wait 50
+absent fn eq(
+# A click on @derive closes it, and opens it again.
+click 335 160
+wait 50
+absent Generated for Vec2
+click 335 160
+wait 500
+expect Generated for Vec2
+# An unsaved edit is said to be missing, and a save brings it in.
+open src/vec2.blood 3 23
+type , Ord
+expect From the file as saved
+absent impl std.Ord for Vec2
+key ⌘S
+wait 2500
+expect impl std.Ord for Vec2
+absent From the file as saved
+# A type nobody has saved yet, and a place without one.
+open src/voyage.blood 2 1
+type @derive(Eq) pub struct Buoy { pub depth: u64 }
+key ⌥⌘P
+wait 500
+expect isn't in the files as saved
+key ⌘S
+wait 2500
+expect fn eq(v0: Buoy, v1: Buoy) -> bool
+open src/voyage.blood 12 1
+key ⌥⌘P
+expect Put the caret in a type with @derive

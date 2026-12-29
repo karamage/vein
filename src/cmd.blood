@@ -9,7 +9,7 @@ pub enum Cmd {
     ToggleComment, LineUp, LineDown, DuplicateLine, DeleteLine, JoinLines
     CaretUp, CaretDown, NextMatch, AllMatches, Format, Rename, FoldHere, UnfoldAll, FoldAll, Complete
     Definition, References, Hover, Back, Forward, NextProblem, PrevProblem, Bracket
-    Files, Search, Git, Outline, Sidebar, Chat, Panel, Problems, Output, Terminal, NewTerminal, Tests, Effects
+    Files, Search, Git, Outline, Sidebar, Chat, Panel, Problems, Output, Terminal, NewTerminal, Tests, Effects, DerivePeek
     ZoomIn, ZoomOut, ZoomReset, Theme, Wrap, Vim, Ownership
     Run, Build, Check, Test, TestHere, Lint, Stop
     Ask, NewChat, AddToChat, FixProblem, Explain, WriteTests, AcceptAll, RejectAll, StopAi, Restore, Backend, Model
@@ -90,6 +90,7 @@ pub fn all_cmds() -> Vec<CmdInfo> {
         ci(.NewTerminal, "Restart Terminal", ""),
         ci(.Tests, "Show Tests", ""),
         ci(.Effects, "Show Effect Map", "⌥⌘E"),
+        ci(.DerivePeek, "Toggle Derive Peek", "⌥⌘P"),
         ci(.ZoomIn, "Larger Text", "⌘="),
         ci(.ZoomOut, "Smaller Text", "⌘-"),
         ci(.ZoomReset, "Reset Text Size", "⌘0"),
