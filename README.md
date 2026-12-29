@@ -1,15 +1,16 @@
 # Vein
 
-> **See what the Blood compiler sees.**<br>
-> Blood コンパイラが見ている世界を、あなたにも。
+English | [日本語](README.ja.md)
+
+> **See what the Blood compiler sees.**
 
 Vein is a native macOS editor for [Blood](https://blood-lang.org) with a built-in AI coding agent. Vein itself is written in Blood. Follow a value, trace a side effect and review what an AI edit changes before you accept it.
 
 | Feature | What you can see |
 | --- | --- |
-| [**Ownership Vision**](#ownership-vision) | 値の流れが見える<br>Where a value is borrowed, cloned or moved |
-| [**Effect Map**](#effect-map) | 副作用の流れが見える<br>Which call needs file access and where errors are handled |
-| [**Semantic Diff**](#semantic-diff) | AI が変えた意味が見える<br>Which services, errors and public APIs changed in an AI edit |
+| [**Ownership Vision**](#ownership-vision) | Where a value is borrowed, cloned or moved |
+| [**Effect Map**](#effect-map) | Which call needs file access and where errors are handled |
+| [**Semantic Diff**](#semantic-diff) | Which services, errors and public APIs changed in an AI edit |
 
 [Download for macOS](https://github.com/karamage/vein/releases/latest/download/Vein.dmg) · [Explore the three features](https://karamage.github.io/vein/#features) · [Interactive agent demo](https://karamage.github.io/vein/#agent)
 

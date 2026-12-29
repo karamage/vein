@@ -40,11 +40,16 @@ header, .brand, nav, nav a, .repository, .release, .actions, .actions a, .downlo
   display: flex;
   align-items: center;
 }
-header { position: relative; z-index: 3; height: var(--bar); gap: 3vw; font-size: 14px; font-weight: 550 }
+header { position: relative; z-index: 3; height: var(--bar); gap: clamp(16px, 2.6vw, 40px); font-size: 14px; font-weight: 550 }
 .brand { margin-right: auto; font-weight: 720; font-size: 27px; letter-spacing: -.065em; gap: 9px }
-nav { gap: clamp(24px, 3vw, 54px) }
-nav a { color: #dfdcde; padding: 12px 0; gap: 5px; transition: color .25s }
+nav { gap: clamp(16px, 2.4vw, 44px) }
+nav a { color: #dfdcde; padding: 12px 0; gap: 5px; white-space: nowrap; transition: color .25s, background-color .25s, border-color .25s }
 nav a:hover { color: var(--red) }
+nav .lang { color: #fff }
+@media (min-width: 761px) {
+  nav .lang { padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px }
+  nav .lang:hover { color: #fff; background-color: #232325; border-color: #ffffff77 }
+}
 .repository { border-radius: 30px; padding: 11px 18px; border: 1px solid #ffffff40; gap: 9px; background: #0a08094f }
 .repository svg { font-size: 18px }
 nav svg, .repository svg:last-child { font-size: 13px; transition: transform .25s }
@@ -132,6 +137,8 @@ h1::after { content: ""; display: inline-block; margin-left: .125em; height: .79
   .explore { background-color: #0d0d0eee }
 }
 @media (max-width: 900px) {
+  header, nav { gap: 14px }
+  .repository { padding: 10px 14px }
   .art { left: 0 }
   .threads, .art canvas { width: 116%; max-width: none }
   .download, .explore { padding-inline: 19px; font-size: 14px; height: 51px }
@@ -343,4 +350,25 @@ body:has(dialog[open]) { overflow: hidden }
 @keyframes breathe {
   from { transform: scale(1.01) }
   to { transform: translate(1%,2%) rotate(-2deg) scale(1.11) }
+}
+
+:root:lang(ja) {
+  font-family: Jakarta, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
+}
+:root:lang(ja) .release { text-transform: none }
+:root:lang(ja) .intro p { font-size: clamp(20px, 2.1vw, 34px); letter-spacing: -.01em; line-height: 1.5; word-break: auto-phrase }
+:root:lang(ja) h2 { font-size: clamp(32px, 4.2vw, 68px); letter-spacing: -.02em; line-height: 1.24 }
+:root:lang(ja) h3 { font-size: clamp(20px, 1.8vw, 28px); letter-spacing: -.015em; line-height: 1.35 }
+:root:lang(ja) .body, :root:lang(ja) article p { letter-spacing: 0; line-height: 1.75 }
+:root:lang(ja) .views strong { letter-spacing: -.02em }
+:root:lang(ja) .views .lead { font-size: clamp(14px, 1.05vw, 16px); font-weight: 600; color: #dedcdf; margin-top: 6px }
+:root:lang(ja) .views span { max-width: 28em; line-height: 1.65; text-wrap: normal; word-break: auto-phrase }
+:root:lang(ja) .mono { letter-spacing: .06em }
+:root:lang(ja) .download, :root:lang(ja) .explore { letter-spacing: 0 }
+:root:lang(ja) .summary { gap: 12px; flex-wrap: wrap }
+@media (max-width: 760px) {
+  :root:lang(ja) .intro p { font-size: clamp(16px, 4.6vw, 26px) }
+  :root:lang(ja) .views .lead { display: inline-block; margin: 0 0 0 10px; font-size: 12px }
+  :root:lang(ja) #performance h2 { font-size: min(7.2vw, 42px) }
+  :root:lang(ja) .install h2 { font-size: min(8.2vw, 46px) }
 }

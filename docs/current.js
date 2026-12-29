@@ -1,5 +1,6 @@
 // Touch devices and browsers without worker rendering use a CSS animation.
 (() => {
+  const assetBase = new URL('.', document.currentScript?.src || location.href);
   const poster = document.querySelector('.threads');
   const hero = document.querySelector('.hero');
   const toggle = document.querySelector('.motion');
@@ -31,11 +32,11 @@
     if (useCSS) return fallback();
     try {
       const image = new Image();
-      image.src = 'current.webp';
+      image.src = new URL('current.webp', assetBase).href;
       await image.decode();
       const texture = await createImageBitmap(image);
       const surface = canvas.transferControlToOffscreen();
-      worker = new Worker('silk-worker.js');
+      worker = new Worker(new URL('silk-worker.js', assetBase));
       worker.onerror = fallback;
       worker.onmessage = ({ data }) => {
         if (data !== 'ready') return fallback();
