@@ -1,0 +1,21 @@
+namespace orbit
+
+pub struct Crew { pub names: Vec<str>, pub ship: str }
+
+/// Takes the crew for good.
+fn board(move c: Crew) -> u64 { c.names.len() }
+
+/// One value on its whole way: owned, lent, copied, and given away.
+pub fn launch(ship: str) -> u64 {
+    let names: Vec<str> = ["Ada", "Grace", "Mae"]
+    let first = names[0]
+    let size = first.len()
+    let spare = names.clone()
+    for n in names {
+        size += n.len()
+    }
+    let crew = Crew { names, ship: ship.clone() }
+    let lead = crew.names[0..1]
+    size += lead.len()
+    size + spare.len() + board(move crew)
+}

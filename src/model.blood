@@ -88,6 +88,8 @@ pub struct Diag {
     pub severity: Severity
     pub code: str
     pub text: str
+    /// Lines the compiler points back to, such as where a value was moved, and what happened there.
+    pub related: Vec<(u64, str)> = []
 }
 
 pub struct Symbol {
@@ -395,6 +397,7 @@ pub struct Settings {
     pub verify: bool = true
     pub wrap: bool = false
     pub vim: bool = false
+    pub ownership: bool = true
 }
 
 pub struct Find {
@@ -507,6 +510,10 @@ pub struct App {
     pub metrics_due: bool = true
 
     pub lsp: Lsp = Lsp {}
+    /// What Ownership Vision shows, and the document, revision and caret it last looked at.
+    pub sight: Option<Sight> = .None
+    pub gazed: Option<(u64, u64, Pos)> = .None
+    pub gaze_since: u64 = 0
     pub known: Vec<Known> = []
     pub known_std: Vec<Known> = []
     /// The two symbol maps while they are being read.
@@ -561,6 +568,7 @@ pub struct Timers {
     pub lsp: u64 = 0
     pub symbols: u64 = 0
     pub hover: u64 = 0
+    pub sight: u64 = 0
     pub search: u64 = 0
     pub complete: u64 = 0
     pub ghost: u64 = 0

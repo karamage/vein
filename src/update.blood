@@ -708,6 +708,7 @@ priv fn App.load_settings(mut a: App, text: str) {
     if v.get_view("verify_agent") is .Some(x) { s.verify = x.as_bool() ?? true }
     s.wrap = sub_bool(v, "word_wrap")
     s.vim = sub_bool(v, "vim_mode")
+    if v.get_view("ownership_vision") is .Some(x) { s.ownership = x.as_bool() ?? true }
     a.settings = s.clone()
     a.theme = if s.dark { Theme.dark() } else { Theme.light() }
     a.want_guide()
@@ -716,7 +717,7 @@ priv fn App.load_settings(mut a: App, text: str) {
 
 pub fn App.settings_text(a: App) -> str {
     let s = a.settings
-    "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"word_wrap\": ${s.wrap},\n  \"vim_mode\": ${s.vim},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
+    "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"word_wrap\": ${s.wrap},\n  \"vim_mode\": ${s.vim},\n  \"ownership_vision\": ${s.ownership},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
 }
 
 pub fn App.keep_settings(mut a: App) {
@@ -778,6 +779,7 @@ pub fn App.keep_session(mut a: App) {
 /// Runs whatever has come due. Called on every turn with the current time.
 pub fn App.tick(mut a: App, now: u64) {
     a.now = now
+    a.watch_caret()
     let t = a.timers
     if t.lsp != 0 && t.lsp <= now { a.timers.lsp = 0; a.lsp_sync() }
     if t.symbols != 0 && t.symbols <= now {
@@ -792,6 +794,7 @@ pub fn App.tick(mut a: App, now: u64) {
     if t.ghost != 0 && t.ghost <= now { a.timers.ghost = 0; if a.here() is .Some(ix) && a.focus is .Editor && a.suggest is .None { a.predict(ix) } }
     if t.tree != 0 && t.tree <= now { a.timers.tree = 0; a.ask_for(.Tree) }
     if t.session != 0 && t.session <= now { a.timers.session = 0; a.keep_session() }
+    if t.sight != 0 && t.sight <= now { a.timers.sight = 0; a.look() }
     if t.hover != 0 && t.hover <= now { a.timers.hover = 0; a.hover_now() }
     if !a.toast.is_empty() && a.toast_until <= now { a.toast = ""; a.stale = true }
     // While the agent works its dots and seconds move on, and nothing else has to be drawn for them.
@@ -808,7 +811,7 @@ pub fn App.nap(a: App) -> u64 {
     // With the focus elsewhere only the check for changed files is left.
     let until = a.now + (if a.focused && !a.resting() { 530 - (a.now - a.typed_at) / MS % 530 + 1 } else { 1000 }) * MS
     let t = a.timers
-    for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, a.toast_until] {
+    for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, t.sight, a.toast_until] {
         if due > a.now && due < until { until = due }
     }
     std.num.max((until - a.now) / MS, 5)

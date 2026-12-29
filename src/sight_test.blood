@@ -1,0 +1,227 @@
+namespace vein
+
+const CREW: str = "namespace orbit\n\npub fn launch(ship: str, n: u64) -> u64 {\n    let names: Vec<str> = [\"Ada {\", \"Mae\"] // {\n    let first = names[0]\n    let size = first.len()\n    if size > n {\n        size += 1\n    }\n    let crew = Crew {\n        names\n        ship: ship.clone()\n    }\n    let all = crew.names.map { x =>\n        x.len()\n    }\n    size + all.len()\n}\n"
+
+priv fn asked(at: Pos, name: str) -> Gaze {
+    let g = gaze_at(split_lines(CREW), at, name)
+    assert g is .Some(_)
+    g ?? Gaze { doc: 0, rev: 0, name: "", bound: .Nothing, body: Body { from: 0, to: 0, code: [], home: [], closures: [], starts: [] } }
+}
+
+/// The refusal the compiler gives in the copy that asks about `line`.
+priv fn refusal(g: Gaze, name: str, line: u64, code: str, what: str, there: u64) -> (u64, str, str) {
+    for p in g.probes {
+        if p.name != name || p.line != line { continue }
+        let l = p.from + there - g.body.from + (if there >= p.line { 1 } else { 0 })
+        return (p.at, code.clone(), "rejected $code: no\nnote: $what here: at src/crew.blood:${l + 1}:9 (expr 7)")
+    }
+    (0, "", "")
+}
+
+priv fn canary(g: Gaze) -> (u64, str, str) { (g.probes[g.probes.len() - 1].to + 1, "use_after_move", "") }
+
+priv fn says(s: Option<Sight>, line: u64, text: str) -> bool {
+    match s { .Some(x) => x.marks.any({ m => m.line == line && m.text == text }), .None => false }
+}
+
+test "sight: questions go in front of statements and nowhere else" {
+    let b = body_at(split_lines(CREW), 5)
+    assert b is .Some(_)
+    if b is .Some(x) {
+        assert x.from == 2 && x.to == 17
+        let at: Vec<u64> = []
+        for i in 0..x.starts.len() { if x.starts[i] { at.push(i + x.from) } }
+        assert at == [3, 4, 5, 6, 7, 9, 13, 14, 16]
+        assert x.resolve("names", 14) == Bound.Let(1)
+        assert x.resolve("ship", 14) == Bound.Param
+        assert x.resolve("x", 12) == Bound.Other
+        assert x.resolve("x", 14) == Bound.Nothing
+    }
+}
+
+test "sight: the copies keep the file's lines and end in the canary" {
+    let g = asked(Pos.at(2, 15), "ship")
+    let lines = split_lines(CREW)
+    let sent = split_lines(g.text(lines))
+    for i in 0..lines.len() { assert sent[i] == lines[i] }
+    assert g.probes.len() == 8
+    let p = g.probes[0].clone()
+    assert sent[p.from] == "pub fn launch_vein_0(move ship: str, n: u64) -> u64 { let ship = move ship"
+    assert sent[p.at] == "    ship = move ship"
+    assert sent[g.probes[7].to + 1].starts_with("fn vein_canary()")
+}
+
+test "sight: fields, strings, comments and patterns aren't asked about" {
+    let lines = split_lines(CREW)
+    assert gaze_at(lines, Pos.at(13, 21), "names") is .None
+    assert gaze_at(lines, Pos.at(11, 9), "ship") is .None
+    assert gaze_at(lines, Pos.at(3, 29), "Ada") is .None
+    assert gaze_at(lines, Pos.at(14, 8), "x") is .None
+    assert gaze_at(lines, Pos.at(0, 3), "namespace") is .None
+}
+
+test "sight: a loan is drawn from where it starts to the last use" {
+    let g = asked(Pos.at(3, 9), "names")
+    let _ = g.text(split_lines(CREW))
+    let heard: Vec<(u64, str, str)> = [refusal(g, "names", 5, "live_view", "`first` borrows `names`", 4), canary(g)]
+    for l in [13u64, 16u64] { heard.push(refusal(g, "names", l, "use_after_move", "`names` moved", 10)) }
+    let s = g.answer(heard)
+    assert says(s, 3, "● owned")
+    assert says(s, 4, "├ lent to `first`")
+    assert says(s, 5, "└ last use of `first`")
+    assert says(s, 10, "→ moved")
+    if s is .Some(x) {
+        assert x.rail.contains((5, .Lent))
+        assert x.rail.contains((7, .Own))
+        assert !x.rail.any({ r => r.0 > 10 })
+    }
+}
+
+test "sight: a borrower shows whose value it is and for how long" {
+    let g = asked(Pos.at(4, 9), "first")
+    let _ = g.text(split_lines(CREW))
+    assert g.roots == ["names"]
+    let s = g.answer([refusal(g, "names", 5, "live_view", "`first` borrows `names`", 4), canary(g)])
+    assert says(s, 4, "├ borrows `names`")
+    assert says(s, 5, "└ last use")
+    assert !says(s, 4, "● owned")
+}
+
+test "sight: without the canary nothing is claimed" {
+    let g = asked(Pos.at(3, 9), "names")
+    let _ = g.text(split_lines(CREW))
+    assert g.answer([]) is .None
+    // An error of the function's own would be in every copy too.
+    let h = asked(Pos.at(3, 9), "names")
+    let _ = h.text(split_lines(CREW))
+    assert h.answer([canary(h), (4, "type_mismatch", "")]) is .None
+}
+
+test "sight: a copy with some other fault says nothing" {
+    let g = asked(Pos.at(3, 9), "names")
+    let _ = g.text(split_lines(CREW))
+    let heard: Vec<(u64, str, str)> = [canary(g)]
+    for p in g.probes { heard.push((p.at, "type_mismatch", "rejected type_mismatch: no")) }
+    let s = g.answer(heard)
+    assert s is .Some(_)
+    if s is .Some(x) { assert x.rail.is_empty() }
+    assert says(s, 3, "○ the compiler didn't say whose this is")
+    assert !says(s, 3, "● owned")
+}
+
+test "sight: a refused question is never a problem in the file" {
+    let a = app_with(CREW)
+    a.lsp.started = true
+    a.lsp.ready = true
+    a.lsp_sync()
+    assert a.lsp.version == 2
+    a.docs[0].buf.select(Sel.point(Pos.at(3, 9)))
+    a.look()
+    assert a.lsp.gaze is .Some(_)
+    assert a.lsp.version == 3
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p/src/a.blood\",\"version\":3,\"diagnostics\":[{\"range\":{\"start\":{\"line\":900,\"character\":0},\"end\":{\"line\":900,\"character\":1}},\"severity\":1,\"code\":\"use_after_move\",\"message\":\"rejected use_after_move: no\"}]}}"
+    a.on_lsp(std.bytes.Bytes.from_vec(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body")))
+    assert a.diags.is_empty()
+    assert a.docs[0].diags.is_empty()
+    assert a.sight is .Some(_)
+    // The file's own text went back.
+    assert a.lsp.version == 4
+    assert a.docs[0].lsp_rev == Option<u64>.Some(a.docs[0].buf.rev)
+    a.type_text("x")
+    a.tick(a.now + 1)
+    assert a.sight is .None
+}
+
+test "sight: another question first means asking again" {
+    let a = app_with(CREW)
+    a.lsp.ready = true
+    a.docs[0].buf.select(Sel.point(Pos.at(3, 9)))
+    a.look()
+    let _ = a.lsp_at(0, Pos.at(3, 9), .Hover)
+    assert a.lsp.gaze is .None
+    assert a.timers.sight > a.now
+}
+
+test "sight: refusals are told without expression numbers" {
+    let said = "use of moved value `a` (moved at expr 7) — clone it\nnote: `a` moved here: at src/b.blood:9:22 (expr 7)"
+    assert notes_of(said) == [(8, "`a` moved here")]
+    assert plain_refusal(said) == "use of moved value `a` — clone it\nnote: `a` moved here, on line 9"
+}
+
+test "sight: moving on while an answer is due asks once, not forever" {
+    let a = app_with(CREW)
+    a.lsp.ready = true
+    a.docs[0].buf.select(Sel.point(Pos.at(3, 9)))
+    a.tick(MS)
+    a.tick(500 * MS)
+    assert a.lsp.version == 3
+    a.docs[0].buf.select(Sel.point(Pos.at(4, 9)))
+    a.tick(600 * MS)
+    a.tick(1100 * MS)
+    let sent = a.lsp.version
+    if a.lsp.gaze is .Some(g) { assert g.name == "first" }
+    // The server takes its time; nothing is taken back meanwhile.
+    for k in 1..20u64 { a.tick((1100 + k * 300) * MS) }
+    assert a.lsp.version == sent
+    assert a.lsp.gaze is .Some(_)
+}
+
+test "sight: a value made inside a closure can be asked about there" {
+    let text = "namespace app\n\nfn f(all: Vec<str>) -> Vec<u64> {\n    let far = all.clone()\n    all.map { x =>\n        let own = x.clone()\n        let w = own[0..1]\n        w.len()\n    }\n}\n"
+    let lines = split_lines(text)
+    let g = gaze_at(lines, Pos.at(5, 13), "own")
+    assert g is .Some(_)
+    if g is .Some(q) { assert q.probes.len() == 2 && q.probes[0].line == 6 && q.probes[1].line == 7 }
+    // From in there, what is outside can't be written to.
+    let h = gaze_at(lines, Pos.at(3, 9), "far")
+    if h is .Some(q) { assert q.probes.len() == 1 && q.probes[0].line == 4 }
+    assert why_blank(lines, Pos.at(5, 18), "x").contains("closures")
+    assert why_blank(lines, Pos.at(5, 21), "clone").is_empty()
+}
+
+priv fn excused(a: App, why: str) -> bool { match a.sight { .Some(s) => s.marks.any({ m => m.text.contains(why) }), .None => false } }
+
+test "sight: where there is nothing to see it says why" {
+    let a = app_with(CREW)
+    a.lsp.ready = true
+    a.docs[0].buf.select(Sel.point(Pos.at(3, 9)))
+    a.tick(MS)
+    a.tick(500 * MS)
+    assert a.lsp.gaze is .Some(_)
+    a.tick(13_000 * MS)
+    assert a.lsp.gaze is .None
+    assert excused(a, "no answer")
+    a.tree = [Entry { path: "package.blood", is_dir: false }, Entry { path: "src/package.blood", is_dir: false }]
+    a.look()
+    assert excused(a, "another project. ⌘O: src")
+    a.tree = []
+    a.docs[0].diags = [Diag { path: "/p/src/a.blood", from: Pos.at(6, 0), to: Pos.at(6, 1), severity: .Error, code: "", text: "" }]
+    a.look()
+    assert excused(a, "no errors")
+}
+
+test "sight: a caret elsewhere on the line means the value the line is about" {
+    let lines = split_lines(CREW)
+    // On `let`, as after moving down by lines, and behind the end.
+    for col in [0u64, 4, 7, 24] { let (_, name) = value_near(lines, Pos.at(4, col), if col == 4 { "let" } else { "" }); assert name == "first" }
+    let (_, near) = value_near(lines, Pos.at(6, 4), "if")
+    assert near == "size"
+    let (_, own) = value_near(lines, Pos.at(4, 18), "names")
+    assert own == "names"
+    let (_, none) = value_near(lines, Pos.at(8, 4), "")
+    assert none.is_empty()
+}
+
+test "sight: it follows Vim's keys and shows in every mode" {
+    let a = app_with(CREW)
+    a.settings.vim = true
+    a.lsp.ready = true
+    a.docs[0].buf.select(Sel.point(Pos.at(2, 0)))
+    for c in ["j", "w"] { a.type_text(c) }
+    assert a.local_at(0) == "names"
+    a.type_text("v")
+    assert a.local_at(0) == "names"
+    press(mut a, "⎋")
+    a.docs[0].buf.select(a.docs[0].buf.word_at(Pos.at(4, 10)))
+    assert a.local_at(0) == "first"
+}

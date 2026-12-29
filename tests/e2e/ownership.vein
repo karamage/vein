@@ -1,0 +1,32 @@
+# Who owns a value, who borrows it and until when, as the real compiler tells it.
+wait 900
+open src/voyage.blood 10 10
+wait 2500
+expect ● owned
+expect ├ lent to `first`
+expect └ last use of `first`
+expect ◆ cloned
+expect ├ lent to the loop
+expect → moved
+open src/voyage.blood 18 10
+wait 2500
+expect ├ borrows `crew`
+expect └ last use
+absent ● owned
+open src/voyage.blood 9 16
+wait 2500
+expect ○ borrowed from the caller
+absent vein_canary
+cmd Toggle Ownership Vision
+wait 300
+absent ○ borrowed from the caller
+expect Ownership Vision is off
+cmd Toggle Ownership Vision
+# A refusal points back to where it comes from.
+open src/voyage.blood 12 1
+type names.push("Eve")
+key ⏎
+wait 2500
+expect ├ `first` borrows `names` here
+absent (borrowed at expr
+wait 10

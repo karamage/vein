@@ -1,0 +1,860 @@
+/// Ownership Vision: who owns the value under the caret, who it is lent to, and until when.
+///
+/// The language server has no question for that, so Vein asks with code. Below the file's own text it
+/// puts copies of the function, each with one more line somewhere: `x = move x`. That line changes
+/// nothing, but it is refused wherever `x` is lent out or gone, and the refusal names who has it. What
+/// is drawn is what the compiler said in this way; where it said nothing, nothing is drawn.
+namespace vein
+
+/// What the compiler said about a value just before a statement.
+pub enum Hold {
+    Unknown
+    Free
+    /// `to` is empty for a loop, which holds what it walks without a name.
+    Lent { to: str, line: u64 }
+    Gone { line: u64, field: str }
+}
+
+/// One copy of the function. `from..=to` is where it sits in the text that is sent, `at` its extra line.
+pub struct Probe {
+    pub name: str
+    /// The line of the file the extra line stands in front of.
+    pub line: u64
+    pub from: u64
+    pub at: u64
+    pub to: u64
+    pub hold: Hold = .Unknown
+}
+
+/// Where a name comes from, as line of the function.
+@derive(Copy, Eq)
+pub enum Bound {
+    Let(u64)
+    Param
+    /// A pattern or a closure's parameter. Vein leaves those alone.
+    Other
+    Nothing
+}
+
+@derive(Copy, Eq)
+priv enum Way { Read, Mut, Move }
+
+/// A question on its way through the language server.
+pub struct Gaze {
+    pub doc: u64
+    pub rev: u64
+    pub version: u64 = 0
+    pub name: str
+    pub bound: Bound
+    pub body: Body
+    pub probes: Vec<Probe> = []
+    /// What the value was made from, and whether that is everything it could borrow from.
+    pub roots: Vec<str> = []
+    pub sure: bool = true
+    /// Whom the compiler named as the owner when the value turned out to be only a view.
+    pub lender: str = ""
+    /// Whether every statement in the value's scope was asked about.
+    pub whole: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum Tint { Own, Lent, Gone, Copied, Guest }
+
+pub struct Mark {
+    pub line: u64
+    pub text: str
+    pub tint: Tint
+}
+
+/// What is drawn: words behind lines, and a rail beside them.
+pub struct Sight {
+    pub doc: u64
+    pub rev: u64
+    pub name: str
+    pub marks: Vec<Mark> = []
+    pub rail: Vec<(u64, Tint)> = []
+}
+
+/// How many lines the copies may add up to. The server checks this many in a second or two.
+const PROBE_LINES: u64 = 3000
+
+// --- reading a function ----------------------------------------------------------------------------
+
+/// A top-level function or test, with strings and comments blanked out.
+pub struct Body {
+    pub from: u64
+    pub to: u64
+    pub code: Vec<str>
+    /// The brackets each line is inside of, as `line * WIDE + column`.
+    priv home: Vec<Vec<u64>>
+    /// Which of those brackets open closures.
+    priv closures: Vec<u64>
+    /// Lines that begin a statement, so that another can go in front.
+    pub starts: Vec<bool>
+}
+
+const WIDE: u64 = 100000
+
+pub fn body_at(lines: Vec<str>, at: u64) -> Option<Body> {
+    if at >= lines.len() { return .None }
+    let from = at
+    while !is_head(lines[from]) {
+        if from == 0 || (from != at && lines[from].starts_with("}")) { return .None }
+        from -= 1
+    }
+    let to = from + 1
+    while to < lines.len() && !lines[to].starts_with("}") {
+        // Anything else at the margin means this isn't laid out the way it looks.
+        if !lines[to].is_empty() && indent_of(lines[to]) == 0 { return .None }
+        to += 1
+    }
+    if to >= lines.len() || lines[to].trim() != "}" || at > to { return .None }
+    let code: Vec<str> = []
+    let lx = syntax.start("blood")
+    for i in from..to + 1 {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lx, lines[i], mut spans)
+        // In a string that runs over lines, what looks like code isn't.
+        if odd_quotes(lines[i], spans) { return .None }
+        code.push(blanked(lines[i], spans))
+    }
+    let b = Body { from, to, code, home: [], closures: [], starts: [] }
+    b.find_starts()
+    .Some(b)
+}
+
+priv fn is_head(l: str) -> bool {
+    if !l.trim_end().ends_with("{") { return false }
+    match decl_of(l) { .Some((kind, _)) => kind == "fn" || kind == "test", .None => false }
+}
+
+/// Strings become quotes and comments spaces, so that every byte keeps its column.
+priv fn blanked(line: str, spans: Vec<syntax.Span>) -> str {
+    let out: Vec<u8> = std.bytes.of_str(line)
+    for s in spans {
+        let with: u8 = match s.tone { .StringLit => '"', .Comment => ' ', _ => continue }
+        for i in s.start..s.end { if i < out.len() { out[i] = with } }
+    }
+    out.into_str_lossy()
+}
+
+priv fn odd_quotes(line: str, spans: Vec<syntax.Span>) -> bool {
+    let bytes: [u8] = line
+    let n: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != '"' || (i > 0 && (bytes[i - 1] == '\\' || bytes[i - 1] == '\'')) { continue }
+        if !spans.any({ s => s.tone is .Comment && i >= s.start && i < s.end }) { n += 1 }
+    }
+    n % 2 == 1
+}
+
+@derive(Copy, Eq)
+priv enum Brace { Block, Match, Closure, Other }
+
+/// What the brace that ends a line opens.
+priv fn brace_of(line: str) -> Brace {
+    let t = line.trim()
+    for lead in ["if ", "} else", "for ", "while ", "loop", "provide ", "fn ", "pub fn ", "priv fn ", "test "] { if t.starts_with(lead) { return .Block } }
+    if t.starts_with("match ") || t.contains(" match ") { return .Match }
+    if t.ends_with("=> {") || t.ends_with(" else {") { return .Block }
+    let head = t[0..t.len() - 1].trim_end()
+    let name = receiver_before(head, head.len())
+    let last = match try name.rfind(".") { .Ok(i) => name[i + 1..].clone(), .Err(_) => name.clone() }
+    if t.contains(" if ") && (last.is_empty() || name.starts_with(".") || !std.text.is_ascii_upper(last.byte(0))) { return .Block }
+    .Other
+}
+
+priv fn Body.find_starts(mut b: Body) {
+    let open: Vec<(u64, Brace)> = []
+    let before: Option<u64> = .None
+    for i in 0..b.code.len() {
+        let line = b.code[i].clone()
+        let bytes: [u8] = line
+        let end = line.trim_end().len()
+        // Brackets that close at the front of a line don't hold what follows them.
+        let k = indent_of(line)
+        while k < bytes.len() && (bytes[k] == '}' || bytes[k] == ')' || bytes[k] == ']') { let _ = try open.pop(); k += 1 }
+        b.home.push(Vec.from_fn<u64>(open.len(), { n => open[n].0 }))
+        b.starts.push(i > 0 && k == indent_of(line) && end > 0 && begins(line.trim()) && in_block(open) && match before {
+            .Some(p) => open[open.len() - 1].0 / WIDE == p || ends_whole(b.code[p])
+            .None => false
+        })
+        while k < bytes.len() {
+            let c = bytes[k]
+            if c == '{' || c == '(' || c == '[' { 
+                let kind: Brace = if c == '{' && k + 1 == end { brace_of(line) } else if c == '{' && opens_closure(line, k) { .Closure } else { .Other }
+                if kind is .Closure { b.closures.push(i * WIDE + k) }
+                open.push((i * WIDE + k, kind))
+            }
+            if c == '}' || c == ')' || c == ']' { let _ = try open.pop() }
+            k += 1
+        }
+        if end > 0 { before = .Some(i) }
+    }
+}
+
+/// `{ x, y =>` at the end of a line.
+priv fn opens_closure(line: str, k: u64) -> bool {
+    let rest = line[k + 1..].trim()
+    rest.ends_with("=>") && !rest.contains("{") && !rest.contains("}")
+}
+
+/// Inside a literal or brackets there is no room for a statement.
+priv fn in_block(open: Vec<(u64, Brace)>) -> bool {
+    if open.is_empty() || open.any({ o => o.1 is .Other }) { return false }
+    open[open.len() - 1].1 is .Block | .Closure
+}
+
+priv fn begins(t: str) -> bool {
+    let c = t.byte(0)
+    for x in "}])\".+-*/%&|=?<>,".chars() { if c.to_u32() == x { return false } }
+    !(t.starts_with("else") || t.starts_with("catch"))
+}
+
+/// Whether a line can be the end of a statement.
+priv fn ends_whole(line: str) -> bool {
+    let t = line.trim()
+    let c = t.byte(t.len() - 1)
+    for x in "=+-*/%&|,(<.:".chars() { if c.to_u32() == x { return false } }
+    !t.ends_with("??")
+}
+
+/// The name in `let name = …` or `let name: T = …`.
+priv fn let_name(line: str) -> str {
+    let t = line.trim()
+    if !t.starts_with("let ") { return "" }
+    let rest = t[4..].clone()
+    let end = rest.skip_bytes(0, { c => is_word(c.to_u32()) })
+    let after = rest[end..].trim()
+    if end > 0 && (after.starts_with(":") || after.starts_with("=")) { rest[0..end].clone() } else { "" }
+}
+
+/// Whether column `h` is in what an arrow introduces: a closure's parameters or the pattern of a match arm.
+priv fn heads_arrow(line: str, h: u64) -> bool {
+    let i = match try line.find_from("=>", h) { .Ok(i) => i, .Err(_) => return false }
+    let depth: u64 = 0
+    while i > h {
+        i -= 1
+        let c = line.byte(i)
+        if c == '}' || c == ')' { depth += 1 }
+        if c == '(' && depth > 0 { depth -= 1 }
+        if c == '{' { if depth == 0 { return false }; depth -= 1 }
+    }
+    true
+}
+
+/// A name after a dot is a field, but not after the two dots of a range.
+priv fn is_field(line: str, h: u64) -> bool { h > 0 && line.byte(h - 1) == '.' && !(h > 1 && line.byte(h - 2) == '.') }
+
+/// Whether the word at `h` is a name being introduced by a pattern.
+priv fn is_pattern(line: str, h: u64) -> bool {
+    let before = line[0..h].clone()
+    let after = line[h..].clone()
+    if before.contains(" is ") || heads_arrow(line, h) { return true }
+    if (before.trim_start().starts_with("for ") || before.contains(" for ")) && after.contains(" in ") { return true }
+    is_let_pattern(line, h)
+}
+
+priv fn is_let_pattern(line: str, h: u64) -> bool { line.trim_start().starts_with("let ") && !line[0..h].contains(" = ") && line[h..].contains(" = ") }
+
+/// What `name` means at the beginning of line `i` of the function.
+pub fn Body.resolve(b: Body, name: str, i: u64) -> Bound {
+    let k = i
+    while k > 1 {
+        k -= 1
+        let inner = b.home[i].any({ o => o / WIDE == k })
+        if !inner && !is_prefix(b.home[k], b.home[i]) { continue }
+        let hits = word_hits(b.code[k], name)
+        hits.retain({ h => !is_field(b.code[k], h) })
+        if hits.is_empty() { continue }
+        if let_name(b.code[k]) == name { return .Let(k) }
+        // What a closure or an arm introduces is only seen inside of it; what `let` does, also below.
+        if hits.any({ h => if inner { is_pattern(b.code[k], h) } else { is_let_pattern(b.code[k], h) } }) { return .Other }
+    }
+    if b.param(name) is .Some(_) { .Param } else { .Nothing }
+}
+
+priv fn is_prefix(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether a value from line `d` can be written to at line `i`. A closure only borrows what is outside.
+priv fn Body.reaches(b: Body, d: u64, i: u64) -> bool {
+    for k in b.home[d].len()..b.home[i].len() { if b.closures.contains(b.home[i][k]) { return false } }
+    true
+}
+
+/// How a parameter is taken, and its type.
+priv fn Body.param(b: Body, name: str) -> Option<(Way, str)> {
+    for p in params_of(b.code[0]) {
+        let way: Way = if p.starts_with("mut ") { .Mut } else if p.starts_with("move ") { .Move } else { .Read }
+        let rest = match way { .Mut => p[4..].trim(), .Move => p[5..].trim(), .Read => p.clone() }
+        if rest.starts_with("$name:") { return .Some((way, rest[name.len() + 1..].trim())) }
+    }
+    .None
+}
+
+// --- the question ----------------------------------------------------------------------------------------
+
+/// Types that are copied whenever they are used, and so never lent.
+priv fn is_plain(ty: str) -> bool {
+    for t in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool"] { if ty == t { return true } }
+    false
+}
+
+/// Why there is nothing to see for the name at `at`; empty if it isn't a value at all.
+pub fn why_blank(lines: Vec<str>, at: Pos, name: str) -> str {
+    if name.is_empty() || has(KEYWORDS, name) || !(std.text.is_ascii_lower(name.byte(0)) || name.starts_with("_")) { return "" }
+    let .Some(b) = body_at(lines, at.line) else { return "" }
+    let i = at.line - b.from
+    let line = b.code[i].clone()
+    let .Some(h) = word_hits(line, name).find({ h => at.col >= h && at.col <= h + name.len() }) else { return "" }
+    let named_here = i == 0 || let_name(line) == name
+    if is_field(line, h) || (!named_here && line[h + name.len()..].trim_start().starts_with(":")) { return "" }
+    if word_hits(line, name).any({ x => x <= h && is_pattern(line, x) && !is_field(line, x) }) || b.resolve(name, i) is .Other { return "not for names from patterns, loops or closures" }
+    if b.resolve(name, i) is .Nothing && !named_here { return "" }
+    if i == 0 && b.param(name) is .None { return "" }
+    "nothing after this to ask the compiler about"
+}
+
+/// Everything there is to ask about the name at `at`, or nothing if it isn't a local value.
+pub fn gaze_at(lines: Vec<str>, at: Pos, name: str) -> Option<Gaze> {
+    if name.is_empty() || has(KEYWORDS, name) || std.text.is_ascii_digit(name.byte(0)) || std.text.is_ascii_upper(name.byte(0)) { return .None }
+    let .Some(body) = body_at(lines, at.line) else { return .None }
+    let i = at.line - body.from
+    let line = body.code[i].clone()
+    // Not a field, not the name of one in a literal, and not in a string or a comment.
+    let .Some(h) = word_hits(line, name).find({ h => at.col >= h && at.col <= h + name.len() }) else { return .None }
+    if is_field(line, h) { return .None }
+    let bound = if i == 0 { body.resolve(name, 0) } else if let_name(line) == name && h < ((try line.find("=")).ok() ?? line.len()) { Bound.Let(i) } else {
+        if line[h + name.len()..].trim_start().starts_with(":") { return .None }
+        if word_hits(line, name).any({ x => x <= h && is_pattern(line, x) }) { return .None }
+        body.resolve(name, i)
+    }
+    if !(bound is .Let(_) | .Param) { return .None }
+    let g = Gaze { doc: 0, rev: 0, name: name.clone(), bound, body }
+    g.find_roots()
+    g.plan()
+    if g.probes.is_empty() { return .None }
+    .Some(g)
+}
+
+/// What the value may borrow from: the values its first one is made of, and what those are made of.
+priv fn Gaze.find_roots(mut g: Gaze) {
+    let .Let(first) = g.bound else { return }
+    if is_copy_of(g.body.code[first]) { return }
+    let todo: Vec<u64> = [first]
+    let done: u64 = 0
+    while done < todo.len() {
+        let d = todo[done]
+        done += 1
+        let i = d
+        while i < g.body.code.len() && (i == d || !(g.body.starts[i] || g.body.code[i].trim().starts_with("}"))) {
+            let line = g.body.code[i].clone()
+            let from = if i == d { (try line.find("=")).ok() ?? line.len() } else { 0 }
+            for (at, word) in words_of(line, from) {
+                if has(KEYWORDS, word) || g.roots.contains(word) { continue }
+                if is_field(line, at) { continue }
+                let after = line[at + word.len()..].trim_start()
+                if after.starts_with(":") { continue }
+                match g.body.resolve(word, d) {
+                    .Let(k) => {
+                        if is_plain(let_type(g.body.code[k])) { continue }
+                        if word == g.name { g.sure = false; continue }
+                        g.roots.push(word.clone())
+                        todo.push(k)
+                    }
+                    .Param => if g.body.param(word) is .Some((_, ty)) {
+                        if is_plain(ty) { continue }
+                        // What a view shows belongs to somebody this function never sees.
+                        if ty.starts_with("[") || ty.starts_with("view ") || ty.contains("view ") || word == g.name { g.sure = false; continue }
+                        g.roots.push(word.clone())
+                    }
+                    .Other => g.sure = false
+                    .Nothing => ()
+                }
+            }
+            i += 1
+        }
+    }
+    if g.roots.len() > 3 { g.roots.truncate(3); g.sure = false }
+}
+
+/// `let a = b.c.clone()` and nothing else: whatever `b` is, `a` is its own.
+priv fn is_copy_of(line: str) -> bool {
+    let t = line.trim()
+    let eq = (try t.find(" = ")).ok() ?? t.len()
+    for tail in [".clone()", ".to_owned()", ".to_vec()"] {
+        if t.ends_with(tail) && eq + 3 < t.len() { let v = t[eq + 3..].clone(); if receiver_before(v, v.len()) == v { return true } }
+    }
+    false
+}
+
+priv fn let_type(line: str) -> str {
+    let t = line.trim()
+    let colon = (try t.find(":")).ok() ?? t.len()
+    let eq = (try t.find(" = ")).ok() ?? t.len()
+    if colon < eq { t[colon + 1..eq].trim() } else { "" }
+}
+
+/// Lower-case words from a column on, with where they start.
+priv fn words_of(line: str, from: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let bytes: [u8] = line
+    let i = from
+    while i < bytes.len() {
+        if !is_word(bytes[i].to_u32()) { i += 1; continue }
+        let s = i
+        while i < bytes.len() && is_word(bytes[i].to_u32()) { i += 1 }
+        if std.text.is_ascii_lower(bytes[s]) || bytes[s] == '_' { out.push((s, line[s..i].clone())) }
+    }
+    out
+}
+
+/// Chooses the statements to ask about: all of them, or in a long function those that matter most.
+priv fn Gaze.plan(mut g: Gaze) {
+    let first: u64 = match g.bound { .Let(d) => d + 1, _ => 1 }
+    let all: Vec<u64> = []
+    for i in first..g.body.code.len() { if g.body.starts[i] && g.body.resolve(g.name, i) == g.bound && g.body.reaches(first - 1, i) { all.push(i) } }
+    let each = g.roots.len() + 1
+    let room = std.num.max(PROBE_LINES / (g.body.code.len() + 1) / each, 4)
+    if all.len() > room {
+        g.whole = false
+        let step = all.len() / (room / 2) + 1
+        let some: Vec<u64> = []
+        for k in 0..all.len() {
+            let near = !word_hits(g.body.code[all[k]], g.name).is_empty() || (k > 0 && !word_hits(g.body.code[all[k - 1]], g.name).is_empty())
+            if (near || k % step == 0) && some.len() < room { some.push(all[k]) }
+        }
+        all = some
+    }
+    for i in all { g.probes.push(Probe { name: g.name.clone(), line: g.body.from + i, from: 0, at: 0, to: 0 }) }
+    let .Let(d) = g.bound else { return }
+    for r in g.roots {
+        // Out of a closure's reach it can't be asked about, and then it might be the owner.
+        let origin: u64 = match g.body.resolve(r, d) { .Let(k) => k, _ => 0 }
+        if !g.body.reaches(origin, d) { g.sure = false; continue }
+        for i in all { if g.body.resolve(r, i) == g.body.resolve(r, d) && g.body.reaches(origin, i) { g.probes.push(Probe { name: r.clone(), line: g.body.from + i, from: 0, at: 0, to: 0 }) } }
+    }
+}
+
+/// The file with the copies below it. The last one is always refused, which shows that the checker got
+/// as far as ownership: without that, silence would look like an answer.
+pub fn Gaze.text(mut g: Gaze, lines: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    for l in lines { out.push_line(l) }
+    let n = lines.len()
+    for k in 0..g.probes.len() {
+        let p = g.probes[k].clone()
+        p.from = n
+        out.push_line(g.body.copied_head(lines[g.body.from], p.name, k))
+        n += 1
+        for i in g.body.from + 1..g.body.to + 1 {
+            if i == p.line {
+                p.at = n
+                out.push_line("${" ".repeat(indent_of(lines[i]))}${p.name} = move ${p.name}")
+                n += 1
+            }
+            out.push_line(lines[i])
+            n += 1
+        }
+        p.to = n - 1
+        g.probes[k] = p
+    }
+    out.push_line(CANARY)
+    out.finish()
+}
+
+const CANARY: str = "fn vein_canary() { let x: Vec<u64> = []; let _ = move x; let _ = move x }"
+
+/// The first line under another name. A parameter that is only read can't be written to, so in the
+/// copy the function owns it.
+priv fn Body.copied_head(b: Body, head: str, name: str, k: u64) -> str {
+    let out = head.clone()
+    let way: Option<Way> = match b.param(name) { .Some((w, _)) => .Some(w), .None => .None }
+    if way is .Some(w) && !(w is .Mut) {
+        if w is .Read {
+            for h in word_hits(b.code[0], name) { if out[h + name.len()..].starts_with(":") { out = "${out[0..h]}move ${out[h..]}"; break } }
+        }
+        out = "${out.trim_end()} let $name = move $name"
+    }
+    if (try b.code[0].find("fn ")) is .Ok(i) && !b.code[0].starts_with("test ") {
+        let end = out.skip_bytes(i + 3, { c => is_word(c.to_u32()) || c == '.' })
+        return "${out[0..end]}_vein_$k${out[end..]}"
+    }
+    let quote = (try out.find("\"")).ok() ?? 0
+    let end = (try out.find_from("\"", quote + 1)).ok() ?? quote
+    "${out[0..quote + 1]}vein $k${out[end..]}"
+}
+
+// --- the answer ----------------------------------------------------------------------------------------------
+
+/// The places a refusal points back to: `` note: `x` moved here: at src/a.blood:9:22 (expr 7) ``.
+pub fn notes_of(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for l in text.lines() {
+        if !l.starts_with("note: ") { continue }
+        let cut = match try l.rfind(": at ") { .Ok(i) => i, .Err(_) => continue }
+        let place = l[cut + 5..].clone()
+        if (try place.find(" (expr ")) is .Ok(i) { place = place[0..i].clone() }
+        let parts = place.split(":")
+        if parts.len() < 3 { continue }
+        let n = (try std.text.parse_u64(parts[parts.len() - 2])).ok() ?? 0
+        if n > 0 { out.push((n - 1, l[6..cut].clone())) }
+    }
+    out
+}
+
+/// A refusal in words for people, who don't count expressions.
+pub fn plain_refusal(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let s = l.clone()
+        if s.starts_with("note: ") {
+            if notes_of(s).len() == 1 { let (line, what) = notes_of(s)[0].clone(); s = "note: $what, on line ${line + 1}" }
+        }
+        for lead in [" (moved at expr ", " (borrowed at expr "] {
+            if (try s.find(lead)) is .Ok(i) && s.find_byte_from(i, { b => b == ')' }) is .Some(e) { s = "${s[0..i]}${s[e + 1..]}" }
+        }
+        out.push(s)
+    }
+    std.text.join(out, "\n")
+}
+
+/// The name that follows `lead`, up to its closing quote.
+priv fn quoted(text: str, lead: str) -> str {
+    let i = match try text.find(lead) { .Ok(i) => i + lead.len(), .Err(_) => return "" }
+    match try text.find_from("`", i) { .Ok(e) => text[i..e].clone(), .Err(_) => "" }
+}
+
+/// Takes in one refusal, at a line of the text that was sent.
+priv fn Gaze.hear(mut g: Gaze, line: u64, code: str, text: str) {
+    let .Some(k) = g.probes.find_index({ p => line >= p.from && line <= p.to }) else { return }
+    let p = g.probes[k].clone()
+    // A plain answer stands, whatever else is wrong with the copy.
+    if p.hold is .Lent { .. } | .Gone { .. } { return }
+    // A view can't be moved into itself, and the compiler says whose value it is a view of.
+    if p.name == g.name && g.bound is .Let(_) && g.lender.is_empty() {
+        if code == "moved_read_param" { g.lender = quoted(text, "read parameter `") }
+        if code == "view_escapes" && line == p.at { g.lender = quoted(text, " borrows `") }
+        if !g.lender.is_empty() { p.hold = .Free; g.probes[k] = p; return }
+    }
+    if p.name == g.name && !g.lender.is_empty() && (code == "moved_read_param" || code == "view_escapes") { return }
+    p.hold = .Unknown
+    let lent = code == "live_view" || code == "aliased_loop_source"
+    if line == p.at && (lent || code == "use_after_move") {
+        for (l, what) in notes_of(text) {
+            if l < p.from || l > p.to || l == p.at { continue }
+            let there = g.body.from + l - p.from - (if l > p.at { 1 } else { 0 })
+            if lent && what.contains("borrows `") {
+                let to = if what.starts_with("`") { what[1..(try what.find_from("`", 1)).ok() ?? 1].clone() } else { "" }
+                // Who borrows matters; if it has no name and isn't a loop, there's nothing to say.
+                if !to.is_empty() || code == "aliased_loop_source" { p.hold = .Lent { to, line: there } }
+                break
+            }
+            if !lent && what.contains(" moved here") {
+                let field = if what.starts_with("field `") { what[7..(try what.find_from("`", 7)).ok() ?? 7].clone() } else { "" }
+                p.hold = .Gone { line: there, field }
+                break
+            }
+        }
+    }
+    g.probes[k] = p
+}
+
+/// Reads all refusals. Nothing comes out unless the checker got to the end.
+pub fn Gaze.answer(mut g: Gaze, heard: Vec<(u64, str, str)>) -> Option<Sight> {
+    if g.probes.is_empty() { return .None }
+    let last = g.probes[g.probes.len() - 1].to
+    if !heard.any({ d => d.0 > last && d.1 == "use_after_move" }) { return .None }
+    if heard.any({ d => d.0 >= g.body.from && d.0 <= g.body.to }) { return .None }
+    for k in 0..g.probes.len() { g.probes[k].hold = .Free }
+    for (line, code, text) in heard { g.hear(line, code, text) }
+    .Some(g.sight())
+}
+
+priv fn Sight.mark(mut s: Sight, line: u64, text: str, tint: Tint) {
+    if !s.marks.any({ m => m.line == line && m.text == text }) { s.marks.push(Mark { line, text: text.clone(), tint }) }
+}
+
+priv fn Gaze.of(g: Gaze, name: str) -> Vec<Probe> {
+    let out: Vec<Probe> = []
+    for p in g.probes { if p.name == name { out.push(p.clone()) } }
+    out
+}
+
+priv fn Gaze.sight(g: Gaze) -> Sight {
+    let s = Sight { doc: g.doc, rev: g.rev, name: g.name.clone() }
+    let mine = g.of(g.name)
+    // A parameter that isn't lent on is still the caller's.
+    let calm: Tint = .Own
+    match g.bound {
+        .Param => if g.body.param(g.name) is .Some((way, _)) {
+            match way {
+                .Read => { calm = .Guest; s.mark(g.body.from, "○ borrowed from the caller", .Guest) }
+                .Mut => { calm = .Guest; s.mark(g.body.from, "○ borrowed from the caller, to change", .Guest) }
+                .Move => s.mark(g.body.from, "● owned", .Own)
+            }
+        }
+        .Let(d) => {
+            let free = g.sure
+            for r in g.roots {
+                let theirs = g.of(r)
+                if theirs.any({ p => match p.hold { .Lent { to, .. } => to == g.name, _ => false } }) {
+                    // It only looks at something else's value, so what matters is for how long.
+                    s.mark(g.body.from + d, "├ borrows `$r`", .Lent)
+                    g.follow(theirs, g.name, .Lent, mut s)
+                    s.sort()
+                    return s
+                }
+                // Lent to someone else at the time, the refusal would have named only them.
+                if theirs.is_empty() || theirs[0].line != mine[0].line || !(theirs[0].hold is .Free | .Gone { .. }) { free = false }
+            }
+            if !g.lender.is_empty() {
+                calm = .Guest
+                free = false
+                s.mark(g.body.from + d, "├ borrows `${g.lender}`", .Lent)
+            }
+            // A loan that ended at once can't be told from none.
+            let used = false
+            for i in d + 1..g.body.code.len() { if !word_hits(g.body.code[i], g.name).is_empty() { used = true } }
+            if free && used && !(mine[0].hold is .Unknown) { s.mark(g.body.from + d, "● owned", .Own); s.rail.push((g.body.from + d, .Own)) } else { calm = .Guest }
+        }
+        _ => ()
+    }
+    g.follow(mine, "", calm, mut s)
+    g.read_words(mut s)
+    if s.marks.is_empty() { s.mark(g.body.from + d_of(g.bound), "○ the compiler didn't say whose this is", .Guest) }
+    s.sort()
+    s
+}
+
+/// Draws the rail along what was heard, and says where loans begin and end. `only` keeps to the loans
+/// of one borrower, and `calm` is the colour where there is none.
+priv fn Gaze.follow(g: Gaze, seq: Vec<Probe>, only: str, calm: Tint, mut s: Sight) {
+    for k in 0..seq.len() {
+        let p = seq[k]
+        let last = k + 1 == seq.len()
+        let next = if last { g.body.to } else { seq[k + 1].line }
+        match p.hold {
+            .Lent { to, line } => {
+                if !only.is_empty() && to != only { continue }
+                if only.is_empty() { s.mark(line, if to.is_empty() { "├ lent to the loop" } else { "├ lent to `$to`" }, .Lent) }
+                s.rail.push((line, .Lent))
+                let over = if last { g.whole } else { seq[k + 1].hold is .Free | .Gone { .. } }
+                if over && !to.is_empty() {
+                    // The loan ended between two questions. If one line there uses the borrower, it was that one.
+                    let uses: Vec<u64> = []
+                    for l in p.line..next { if !word_hits(g.body.code[l - g.body.from], to).is_empty() { uses.push(l) } }
+                    if uses.len() == 1 { s.mark(uses[0], if only.is_empty() { "└ last use of `$to`" } else { "└ last use" }, .Lent) }
+                }
+            }
+            .Gone { line, field } => { if only.is_empty() { s.mark(line, if field.is_empty() { "→ moved" } else { "→ `$field` moved out" }, .Gone) }; continue }
+            .Unknown => continue
+            .Free => if !only.is_empty() { continue }
+        }
+        let tint: Tint = if p.hold is .Lent { .. } { .Lent } else { calm }
+        s.rail.push((p.line, tint))
+        // Lines between two questions with the same answer had it too.
+        if !last && same(p.hold, seq[k + 1].hold) { for l in p.line + 1..next { s.rail.push((l, tint)) } }
+    }
+}
+
+priv fn d_of(b: Bound) -> u64 { match b { .Let(d) => d, _ => 0 } }
+
+priv fn same(a: Hold, b: Hold) -> bool {
+    match a {
+        .Free => b is .Free
+        .Lent { to, line } => match b { .Lent { to: other, line: there } => to == other && line == there, _ => false }
+        _ => false
+    }
+}
+
+/// `x.clone()` and `move x` say themselves what they do.
+priv fn Gaze.read_words(g: Gaze, mut s: Sight) {
+    let first: u64 = match g.bound { .Let(d) => d + 1, _ => 1 }
+    for i in first..g.body.code.len() {
+        let line = g.body.code[i]
+        for h in word_hits(line, g.name) {
+            if is_field(line, h) || is_pattern(line, h) || g.body.resolve(g.name, i) != g.bound { continue }
+            let after = line[h + g.name.len()..].clone()
+            if after.starts_with(".clone()") { s.mark(g.body.from + i, "◆ cloned", .Copied) }
+            if line[0..h].ends_with("move ") && !after.starts_with(".") { s.mark(g.body.from + i, "→ moved", .Gone) }
+        }
+    }
+}
+
+priv fn Sight.sort(mut s: Sight) { s.marks.sort_by { x, y => if x.line < y.line { .Less } else if x.line > y.line { .Greater } else { .Equal } } }
+
+// --- asking and drawing ------------------------------------------------------------------------------------------
+
+/// Notices where the caret is. Called on every turn, so it only compares.
+pub fn App.watch_caret(mut a: App) {
+    let now: Option<(u64, u64, Pos)> = match a.here() { .Some(ix) => .Some((a.docs[ix].id, a.docs[ix].buf.rev, a.docs[ix].buf.caret())), .None => .None }
+    if now == a.gazed { return }
+    a.gazed = now
+    a.timers.sight = if a.settings.ownership { a.after(400) } else { 0 }
+    if a.sight is .Some(s) {
+        let stays = match a.here() { .Some(ix) => a.docs[ix].id == s.doc && a.docs[ix].buf.rev == s.rev && a.local_at(ix) == s.name, .None => false }
+        if !stays { a.sight = .None; a.stale = true }
+    }
+}
+
+/// The value meant by a caret: the one it is on, or else the one its line is about. Moving by lines, as
+/// one does in Vim, mostly ends on a `let` and not on the name behind it.
+pub fn value_near(lines: Vec<str>, at: Pos, word: str) -> (Pos, str) {
+    if !why_blank(lines, at, word).is_empty() { return (at, word.clone()) }
+    let .Some(b) = body_at(lines, at.line) else { return (at, "") }
+    let i = at.line - b.from
+    let line = b.code[i].clone()
+    let made = let_name(line)
+    let best = (at, "")
+    let least = std.u64.MAX
+    for (h, w) in words_of(line, 0) {
+        if w == made { return (Pos.at(at.line, h), w.clone()) }
+        let far = if h > at.col { h - at.col } else if at.col > h + w.len() { at.col - h - w.len() } else { 0 }
+        if far >= least || is_field(line, h) || has(KEYWORDS, w) || line[h + w.len()..].trim_start().starts_with(":") && i > 0 { continue }
+        if (if i == 0 { b.param(w) is .Some(_) } else { b.resolve(w, i) is .Let(_) | .Param }) { best = (Pos.at(at.line, h), w.clone()); least = far }
+    }
+    best
+}
+
+priv fn App.value_at(a: App, ix: u64) -> (Pos, str) {
+    let b = a.docs[ix].buf
+    if b.sels.len() != 1 { return (b.caret(), "") }
+    // In Vim's visual mode the caret is drawn on the character before where the selection ends.
+    let p = b.clamp(a.cursor(ix))
+    let w = b.word_at(p)
+    value_near(b.lines, p, b.slice(w.from(), w.to()))
+}
+
+pub fn App.local_at(a: App, ix: u64) -> str { let (_, name) = a.value_at(ix); name.clone() }
+
+/// Asks the compiler about the value under the caret.
+pub fn App.look(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if !a.lsp.ready || !(a.docs[ix].kind is .File) || !a.docs[ix].path.ends_with(".blood") || a.ask is .Some(_) { return }
+    let (at, name) = a.value_at(ix)
+    if a.lsp.gaze is .Some(g) && g.doc == a.docs[ix].id && g.rev == a.docs[ix].buf.rev && g.name == name {
+        if !a.lsp_waited() { a.timers.sight = a.gaze_since + ANSWER_MS * MS; return }
+        // The server only speaks up about files that are part of the project.
+        a.lsp.gaze = .None
+        a.lsp_sync()
+        a.excuse(ix, name, "no answer: is this file in the project?")
+        return
+    }
+    let why = why_blank(a.docs[ix].buf.lines, at, name)
+    if !why.is_empty() {
+        let inner = a.package_of(a.docs[ix].path)
+        if !inner.is_empty() { a.excuse(ix, name, "another project. ⌘O: $inner"); return }
+        // With an error in the file the checker doesn't get to ownership, or has said it already.
+        let line = a.docs[ix].buf.caret().line
+        if a.docs[ix].diags.any({ d => d.severity is .Error && d.from.line == line }) { a.sight = .None; return }
+        if a.docs[ix].diags.any({ d => d.severity is .Error }) { a.excuse(ix, name, "ownership shows once the file has no errors"); return }
+    }
+    if gaze_at(a.docs[ix].buf.lines, at, name) is .Some(found) {
+        let g = found.clone()
+        g.doc = a.docs[ix].id
+        g.rev = a.docs[ix].buf.rev
+        let text = g.text(a.docs[ix].buf.lines)
+        a.lsp_probe(ix, text, move g)
+        // Long enough for a check of a big project.
+        a.timers.sight = a.after(ANSWER_MS)
+        a.gaze_since = a.now
+    } else if !why.is_empty() { a.excuse(ix, name, why) } else if a.sight is .Some(_) { a.sight = .None; a.stale = true }
+}
+
+const ANSWER_MS: u64 = 12_000
+
+priv fn App.lsp_waited(a: App) -> bool { a.now >= a.gaze_since + ANSWER_MS * MS }
+
+/// Says at the caret why there is nothing to see. Silence would look like a fault.
+priv fn App.excuse(mut a: App, ix: u64, name: str, why: str) {
+    let s = Sight { doc: a.docs[ix].id, rev: a.docs[ix].buf.rev, name: name.clone() }
+    s.mark(a.docs[ix].buf.caret().line, "○ $why", .Guest)
+    a.sight = .Some(s)
+    a.stale = true
+}
+
+/// The folder of the package a file belongs to, if that is another one inside the open project.
+priv fn App.package_of(a: App, path: str) -> str {
+    let short = a.short(path)
+    let best = ""
+    for e in a.tree {
+        if !e.path.ends_with("/package.blood") { continue }
+        let dir = parent_of(e.path)
+        if short.starts_with("$dir/") && dir.len() > best.len() { best = dir }
+    }
+    best
+}
+
+/// What the compiler said to the last question, unless the caret or the text has moved on.
+pub fn App.on_probe(mut a: App, version: u64, items: Vec<std.json.Value>) {
+    let .Some(asked) = a.lsp.gaze else { return }
+    if asked.version != version { return }
+    let g = asked.clone()
+    a.lsp.gaze = .None
+    a.lsp_sync()
+    let .Some(ix) = a.here() else { return }
+    if a.docs[ix].id != g.doc || a.docs[ix].buf.rev != g.rev || a.local_at(ix) != g.name || !a.settings.ownership { return }
+    let heard: Vec<(u64, str, str)> = []
+    for d in items { if sub_num(d, "severity") == 1 { heard.push((sub_num(sub(sub(d, "range"), "start"), "line"), sub_str(d, "code"), sub_str(d, "message"))) } }
+    a.timers.sight = 0
+    a.sight = g.answer(heard)
+    if a.sight is .None { a.excuse(ix, g.name, "the compiler stopped before ownership. See Problems") }
+    a.stale = true
+}
+
+priv fn Theme.tint(t: Theme, k: Tint) -> ui.Color {
+    match k { .Own => t.good, .Lent => t.info, .Gone => t.warn, .Copied => t.ty, .Guest => t.dim }
+}
+
+/// The rail between the line numbers and the code.
+pub fn App.paint_rail(a: App, mut c: Canvas, ix: u64, line: u64, x: f32, y: f32, lh: f32) {
+    let t = a.theme
+    if a.sight is .Some(s) && s.doc == a.docs[ix].id {
+        let ink: Option<Tint> = .None
+        for (l, k) in s.rail { if l == line && !(ink is .Some(.Lent)) { ink = .Some(k) } }
+        if ink is .Some(k) { c.fill(rect(x, y, 2.0, lh), t.tint(k).with_alpha(if k is .Lent { 0.95 } else { 0.45 })) }
+    }
+    // An error and the line it comes from.
+    for d in a.docs[ix].diags {
+        if !(d.severity is .Error) || d.related.is_empty() { continue }
+        let from = d.related[0].0
+        let (lo, hi) = if from < d.from.line { (from, d.from.line) } else { (d.from.line, from) }
+        if lo == hi || line < lo || line > hi { continue }
+        // From the middle of one line to the middle of the other, with a foot at each end.
+        let top = if line == lo { y + lh / 2.0 } else { y }
+        let end = if line == hi { y + lh / 2.0 } else { y + lh }
+        c.fill(rect(x, top, 2.0, end - top), t.bad.with_alpha(0.8))
+        if line == lo || line == hi { c.fill(rect(x, y + lh / 2.0 - 1.0, 6.0, 2.0), t.bad.with_alpha(0.8)) }
+    }
+}
+
+/// The words behind a line, from `x` on. Returns where they end.
+pub fn App.paint_marks(a: App, mut c: Canvas, ix: u64, line: u64, x: f32, y: f32, room: f32, lh: f32) -> f32 {
+    let t = a.theme
+    let ty = Type { face: FACE_MONO_ITALIC, pt: a.settings.code_pt - 1.0 }
+    let at = x
+    let left = room
+    for d in a.docs[ix].diags {
+        if !(d.severity is .Error) || d.related.is_empty() { continue }
+        // The first is what the refusal is about; more of them only add detail.
+        let (l, what) = d.related[0]
+        if l != line || l == d.from.line || left < 80.0 { continue }
+        let w = c.label(rect(at, y, left, lh), "├ $what", ty, t.bad.with_alpha(0.7)) + a.cell * 2.0
+        at += w
+        left -= w
+    }
+    if a.sight is .Some(s) && s.doc == a.docs[ix].id {
+        for m in s.marks {
+            if m.line != line || left < 60.0 { continue }
+            let w = c.label(rect(at, y, left, lh), m.text, ty, t.tint(m.tint).with_alpha(0.9)) + a.cell * 2.0
+            at += w
+            left -= w
+        }
+    }
+    at
+}

@@ -1,0 +1,26 @@
+# Ownership with Vim's keys: moving by lines leaves the caret on `let`, and it shows in every mode.
+wait 900
+open src/voyage.blood 1 1
+cmd Toggle Vim Mode
+wait 300
+expect NORMAL
+real 9jw
+wait 2500
+expect ● owned
+expect → moved
+real 0wj
+wait 2500
+expect Ln 11, Col 5
+expect ├ borrows `names`
+real v
+wait 1500
+expect VISUAL
+expect ├ borrows `names`
+post 7 0 27 53
+wait 300
+real i
+wait 1500
+expect INSERT
+expect ├ borrows `names`
+post 7 0 27 53
+wait 10

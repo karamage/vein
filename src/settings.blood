@@ -2,10 +2,10 @@
 namespace vein
 
 @derive(Copy, Eq)
-pub enum Setting { Theme, TextSize, Wrap, Vim, Backend, Model, Verify, AiTab, TabModel }
+pub enum Setting { Theme, TextSize, Wrap, Vim, Ownership, Backend, Model, Verify, AiTab, TabModel }
 
 /// In the order they are shown, which is also the order the arrow keys take.
-const SETTINGS: [Setting; 9] = [.Theme, .TextSize, .Wrap, .Vim, .Backend, .Model, .Verify, .AiTab, .TabModel]
+const SETTINGS: [Setting; 10] = [.Theme, .TextSize, .Wrap, .Vim, .Ownership, .Backend, .Model, .Verify, .AiTab, .TabModel]
 
 pub const MODELS: [str; 3] = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
 const TAB_MODELS: [str; 3] = ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"]
@@ -25,7 +25,7 @@ priv fn group_at(s: Setting) -> str {
 
 priv fn title_of(s: Setting) -> str {
     match s {
-        .Theme => "Theme", .TextSize => "Text size", .Wrap => "Word wrap", .Vim => "Vim mode"
+        .Theme => "Theme", .TextSize => "Text size", .Wrap => "Word wrap", .Vim => "Vim mode", .Ownership => "Ownership Vision"
         .Backend => "Backend", .Model => "Model", .Verify => "Check the agent's work", .AiTab => "AI suggestions", .TabModel => "Suggestion model"
     }
 }
@@ -37,6 +37,7 @@ priv fn App.note_of(a: App, s: Setting) -> (str, bool) {
         .TextSize => ("Points, for code", false)
         .Wrap => ("Continue long lines on the next row", false)
         .Vim => ("Normal, insert and visual modes in the editor", false)
+        .Ownership => ("Show who owns and borrows the value at the caret", false)
         .Backend => if a.ai_ready() { ("What the agent and ⌘K run on", false) } else if a.settings.backend is .Claude { ("Claude Code isn't installed", true) } else { ("ANTHROPIC_API_KEY isn't set", true) }
         .Model => ("For the agent and ⌘K", false)
         .Verify => ("Run blood check and the tests after every change", false)
@@ -45,7 +46,7 @@ priv fn App.note_of(a: App, s: Setting) -> (str, bool) {
     }
 }
 
-priv fn is_switch(s: Setting) -> bool { s is .Wrap | .Vim | .Verify | .AiTab }
+priv fn is_switch(s: Setting) -> bool { s is .Wrap | .Vim | .Ownership | .Verify | .AiTab }
 
 /// `models`, and the one in use when the settings file names another.
 priv fn with_current(models: [str], now: str) -> Vec<str> {
@@ -77,7 +78,7 @@ pub fn App.chosen(a: App, s: Setting) -> u64 {
     let on = match s {
         .Theme => !a.settings.dark
         .Backend => a.settings.backend is .Api
-        .Wrap => a.settings.wrap, .Vim => a.settings.vim, .Verify => a.settings.verify, .AiTab => a.settings.ai_tab
+        .Wrap => a.settings.wrap, .Vim => a.settings.vim, .Ownership => a.settings.ownership, .Verify => a.settings.verify, .AiTab => a.settings.ai_tab
         .Model => return a.models().find_index({ m => m == a.settings.model }) ?? 0
         .TabModel => return with_current(TAB_MODELS, a.settings.tab_model).find_index({ m => m == a.settings.tab_model }) ?? 0
         .TextSize => return 0
@@ -94,6 +95,7 @@ pub fn App.choose(mut a: App, s: Setting, i: u64) {
         .TextSize => a.settings.code_pt = std.f32.clamp(a.settings.code_pt + (if i == 0 { -1.0 } else { 1.0 }), MIN_PT, MAX_PT)
         .Wrap => a.settings.wrap = i == 1
         .Vim => { a.settings.vim = i == 1; a.vim = Vim {} }
+        .Ownership => { a.settings.ownership = i == 1; a.sight = .None; a.gazed = .None }
         // A model's name may mean nothing to the other backend.
         .Backend => { a.settings.backend = if i == 0 { .Claude } else { .Api }; a.settings.model = "" }
         .Model => { let m = a.models(); if i < m.len() { a.settings.model = m[i].clone() } }

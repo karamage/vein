@@ -48,7 +48,9 @@ The **AI coding agent (⌘L)** reads and edits the project. When it finishes, Ve
 
 **Blood language support**: completion that knows the type before the dot, signatures while you type a call, types and docs on hover, errors next to the line, go to definition, find callers, rename across the project, run and test buttons in the code, and an outline.
 
-**Settings (⌘,, the gear, or *Vein ▸ Settings…* in the menu bar)**: theme, text size, word wrap, Vim mode, the AI backend and its models, on one screen. Changes apply at once and are kept in `~/.config/vein/settings.json`, which *Open Settings File* opens.
+**Ownership Vision (⌥⌘O turns it off and on)** answers why a value can't be changed here. Rest the caret on a local or a parameter, or anywhere on its `let` line, and Vein marks where it is owned, lent, cloned and moved, with a rail along the lines a loan lasts. On a borrower it shows whose value it is and where its last use is. An ownership error is joined to the line it comes from. All of it is what the compiler says about your code; where that isn't certain, Vein makes no claim.
+
+**Settings (⌘,, the gear, or *Vein ▸ Settings…* in the menu bar)**: theme, text size, word wrap, Vim mode, Ownership Vision, the AI backend and its models, on one screen. Changes apply at once and are kept in `~/.config/vein/settings.json`, which *Open Settings File* opens.
 
 **Vim mode**: turn it on in the settings, or with *Toggle Vim Mode* in ⇧⌘P. Motions, operators, text objects, counts, registers (`"+` is the clipboard), visual and visual line mode, `.`, `/` and the common `:` commands work in the editor, next to Vein's ⌘ shortcuts. Commands go past the input method, so they work with Japanese input switched on.
 
@@ -73,6 +75,7 @@ Your code is sent to the model only when you use the agent, ⌘K, an AI command,
 
 - `blood fmt` doesn't exist yet, so *Tidy Indentation* only fixes indentation.
 - Rename and *replace in project* work on whole words, not on meaning. Check the changes when a name is used for two things.
+- Ownership Vision asks about names from `let` and parameters of top-level functions and tests, not about those from patterns, loops and closure parameters. The file has to be part of the open project and free of errors; if not, Vein says so at the caret. In very long functions it asks about some of the statements only.
 - Vim mode has no block selection, macros or marks, and `/` and `:s` look for plain text, not patterns.
 - One window, one project at a time. ⌘O switches to another.
 

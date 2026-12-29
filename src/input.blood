@@ -419,6 +419,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .Theme => a.choose_next(.Theme)
         .Wrap => a.choose_next(.Wrap)
         .Vim => { a.choose_next(.Vim); a.say(if a.settings.vim { "Vim mode is on" } else { "Vim mode is off" }) }
+        .Ownership => { a.choose_next(.Ownership); a.say(if a.settings.ownership { "Ownership Vision is on" } else { "Ownership Vision is off" }) }
         .Run => a.start_task(.Run, "blood run", ["run"])
         .Build => a.start_task(.Build, "blood build", ["build"])
         .Check => a.start_task(.Check, "blood check", ["check"])
