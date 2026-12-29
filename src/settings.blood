@@ -1,0 +1,253 @@
+/// The settings screen: what can be set, what each thing can be set to, and the card that shows it.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum Setting { Theme, TextSize, Wrap, Vim, Backend, Model, Verify, AiTab, TabModel }
+
+/// In the order they are shown, which is also the order the arrow keys take.
+const SETTINGS: [Setting; 9] = [.Theme, .TextSize, .Wrap, .Vim, .Backend, .Model, .Verify, .AiTab, .TabModel]
+
+pub const MODELS: [str; 3] = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
+const TAB_MODELS: [str; 3] = ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"]
+
+const MIN_PT: f32 = 8.0
+const MAX_PT: f32 = 32.0
+
+const SET_H: f32 = 50.0
+const SET_GROUP_H: f32 = 34.0
+const SET_HEAD: f32 = 50.0
+const SET_FOOT: f32 = 46.0
+
+/// Where a group begins, and its name.
+priv fn group_at(s: Setting) -> str {
+    match s { .Theme => "Appearance", .Vim => "Editing", .Backend => "AI", _ => "" }
+}
+
+priv fn title_of(s: Setting) -> str {
+    match s {
+        .Theme => "Theme", .TextSize => "Text size", .Wrap => "Word wrap", .Vim => "Vim mode"
+        .Backend => "Backend", .Model => "Model", .Verify => "Check the agent's work", .AiTab => "AI suggestions", .TabModel => "Suggestion model"
+    }
+}
+
+/// The line under the title, and whether it is a warning.
+priv fn App.note_of(a: App, s: Setting) -> (str, bool) {
+    match s {
+        .Theme => ("Colors of the whole window", false)
+        .TextSize => ("Points, for code", false)
+        .Wrap => ("Continue long lines on the next row", false)
+        .Vim => ("Normal, insert and visual modes in the editor", false)
+        .Backend => if a.ai_ready() { ("What the agent and ⌘K run on", false) } else if a.settings.backend is .Claude { ("Claude Code isn't installed", true) } else { ("ANTHROPIC_API_KEY isn't set", true) }
+        .Model => ("For the agent and ⌘K", false)
+        .Verify => ("Run blood check and the tests after every change", false)
+        .AiTab => ("Ask a model for more to take with Tab. Sends code as you type", false)
+        .TabModel => ("For AI suggestions. A small one answers sooner", false)
+    }
+}
+
+priv fn is_switch(s: Setting) -> bool { s is .Wrap | .Vim | .Verify | .AiTab }
+
+/// `models`, and the one in use when the settings file names another.
+priv fn with_current(models: [str], now: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in models { out.push(m.clone()) }
+    if !out.contains(now) { out.push(now.clone()) }
+    out
+}
+
+priv fn App.models(a: App) -> Vec<str> {
+    let all: Vec<str> = [""]
+    for m in MODELS { all.push(m.clone()) }
+    with_current(all, a.settings.model)
+}
+
+/// What a setting can be, as shown. Switches and the text size have none.
+priv fn App.choices(a: App, s: Setting) -> Vec<str> {
+    match s {
+        .Theme => ["Dark", "Light"]
+        .Backend => ["Claude Code", "Claude API"]
+        .Model => { let m = a.models(); Vec.from_fn<str>(m.len(), { i => if m[i].is_empty() { "Default" } else { model_title(m[i]) } }) }
+        .TabModel => { let m = with_current(TAB_MODELS, a.settings.tab_model); Vec.from_fn<str>(m.len(), { i => model_title(m[i]) }) }
+        _ => []
+    }
+}
+
+/// Which choice is in force; for a switch, 1 is on.
+pub fn App.chosen(a: App, s: Setting) -> u64 {
+    let on = match s {
+        .Theme => !a.settings.dark
+        .Backend => a.settings.backend is .Api
+        .Wrap => a.settings.wrap, .Vim => a.settings.vim, .Verify => a.settings.verify, .AiTab => a.settings.ai_tab
+        .Model => return a.models().find_index({ m => m == a.settings.model }) ?? 0
+        .TabModel => return with_current(TAB_MODELS, a.settings.tab_model).find_index({ m => m == a.settings.tab_model }) ?? 0
+        .TextSize => return 0
+    }
+    if on { 1 } else { 0 }
+}
+
+/// Puts choice `i` in force and in the settings file. For the text size, 0 is smaller and 1 larger.
+pub fn App.choose(mut a: App, s: Setting, i: u64) {
+    a.stale = true
+    if !(s is .TextSize) && a.chosen(s) == i { return }
+    match s {
+        .Theme => { a.settings.dark = i == 0; a.theme = if a.settings.dark { Theme.dark() } else { Theme.light() } }
+        .TextSize => a.settings.code_pt = std.f32.clamp(a.settings.code_pt + (if i == 0 { -1.0 } else { 1.0 }), MIN_PT, MAX_PT)
+        .Wrap => a.settings.wrap = i == 1
+        .Vim => { a.settings.vim = i == 1; a.vim = Vim {} }
+        // A model's name may mean nothing to the other backend.
+        .Backend => { a.settings.backend = if i == 0 { .Claude } else { .Api }; a.settings.model = "" }
+        .Model => { let m = a.models(); if i < m.len() { a.settings.model = m[i].clone() } }
+        .Verify => a.settings.verify = i == 1
+        .AiTab => a.settings.ai_tab = i == 1
+        .TabModel => { let m = with_current(TAB_MODELS, a.settings.tab_model); if i < m.len() { a.settings.tab_model = m[i].clone() } }
+    }
+    a.keep_settings()
+}
+
+/// On to the next choice, and from the last to the first.
+pub fn App.choose_next(mut a: App, s: Setting) {
+    let n = if is_switch(s) { 2 } else { a.choices(s).len() }
+    if n > 0 { let at = a.chosen(s); a.choose(s, (at + 1) % n) }
+}
+
+pub fn App.open_settings(mut a: App) {
+    a.focus = .Settings
+    a.palette = .None
+    a.suggest = .None
+    a.hover = .None
+    a.rename = .None
+    a.setting_at = 0
+    a.scroll[Region.Settings.index()] = 0.0
+}
+
+/// The settings screen has every key while it is open, so that nothing changes in the file behind it.
+pub fn App.settings_key(mut a: App, c: str) {
+    let n = SETTINGS.len()
+    let s = SETTINGS[a.setting_at]
+    match c {
+        "⎋" | "⌘W" => a.focus = .Editor
+        "↓" | "⌃N" | "⇥" => { a.setting_at = (a.setting_at + 1) % n; a.show_setting() }
+        "↑" | "⌃P" | "⇧⇥" => { a.setting_at = (a.setting_at + n - 1) % n; a.show_setting() }
+        "⏎" | "Space" => a.choose_next(s)
+        "←" => { let at = a.chosen(s); if s is .TextSize || at > 0 { a.choose(s, if at > 0 { at - 1 } else { 0 }) } }
+        "→" => {
+            let last = if is_switch(s) || s is .TextSize { 1 } else { a.choices(s).len() - 1 }
+            let at = a.chosen(s)
+            if s is .TextSize { a.choose(s, 1) } else if at < last { a.choose(s, at + 1) }
+        }
+        _ => if a.keys.get_cloned(c) is .Some(cmd) {
+            if cmd is .Settings { a.focus = .Editor }
+            if cmd is .Palette | .QuickOpen | .OpenFolder | .ZoomIn | .ZoomOut | .ZoomReset | .Wrap { a.run(cmd) }
+        }
+    }
+}
+
+/// Top of row `i` in the list, counting the names of the groups above it.
+priv fn setting_y(i: u64) -> f32 {
+    let y: f32 = 0.0
+    for k in 0..i + 1 { if !group_at(SETTINGS[k]).is_empty() { y += SET_GROUP_H } }
+    y + i.to_f32() * SET_H
+}
+
+priv fn settings_height() -> f32 { setting_y(SETTINGS.len() - 1) + SET_H + 8.0 }
+
+priv fn App.settings_card(a: App) -> ui.Rect {
+    let w = std.f32.min(a.w - 60.0, 680.0)
+    let h = std.f32.min(SET_HEAD + settings_height() + SET_FOOT, a.h - 90.0)
+    rect((a.w - w) / 2.0, std.f32.max((a.h - h) / 2.0, 56.0), w, h)
+}
+
+priv fn App.show_setting(mut a: App) {
+    let k = Region.Settings.index()
+    let room = a.settings_card().h - SET_HEAD - SET_FOOT
+    let y = setting_y(a.setting_at)
+    // The first of a group brings the group's name along.
+    let top = if group_at(SETTINGS[a.setting_at]).is_empty() { y } else { y - SET_GROUP_H }
+    if top < a.scroll[k] { a.scroll[k] = top }
+    if y + SET_H + 8.0 > a.scroll[k] + room { a.scroll[k] = y + SET_H + 8.0 - room }
+}
+
+pub fn App.paint_settings(a: App, mut c: Canvas) {
+    let t = a.theme
+    let all = rect(0.0, 0.0, a.w, a.h)
+    c.layer(all, .None)
+    let _ = c.hit(all, .Dismiss, .Arrow)
+    c.fill(all, ui.Color.from_rgb(0x000000, if t.dark { 0.28 } else { 0.10 }))
+    let r = a.settings_card()
+    c.float(r, t.raised, 12.0)
+    let _ = c.hit(r, .Nothing, .Arrow)
+    let _ = c.label(rect(r.x + 22.0, r.y, r.w - 80.0, SET_HEAD), "Settings", T_TITLE, t.text)
+    c.tool(t, rect(r.x + r.w - 38.0, r.y + 12.0, 26.0, 26.0), "xmark", .Dismiss, false)
+    c.hline(r.x, r.y + SET_HEAD - 1.0, r.w)
+    let foot = r.y + r.h - SET_FOOT
+    c.hline(r.x, foot, r.w)
+    let _ = c.label(rect(r.x + 22.0, foot, 320.0, SET_FOOT), "↑↓ to move, ←→ to change, Esc to close", T_SMALL, t.faint)
+    let label = "Open Settings File"
+    let bw = c.width(label, T_UI_M) + 37.0
+    let _ = c.button(t, r.x + r.w - bw - 14.0, foot + 10.0, 26.0, "curlybraces", label, .Do(.SettingsFile), .Soft)
+    let list = rect(r.x, r.y + SET_HEAD, r.w, r.h - SET_HEAD - SET_FOOT)
+    let content = settings_height()
+    let off = a.offset(.Settings, content, list.h)
+    c.layer(list, .None)
+    for i in 0..SETTINGS.len() {
+        let s = SETTINGS[i]
+        let y = list.y + setting_y(i) - off
+        if !group_at(s).is_empty() { let _ = c.label(rect(r.x + 22.0, y - 24.0, r.w, 20.0), group_at(s), T_SMALL_B, t.dim) }
+        a.paint_setting(mut c, rect(r.x + 10.0, y, r.w - 20.0, SET_H), s, i == a.setting_at)
+    }
+    c.scrollbar(t, list, .Settings, content, off)
+}
+
+priv fn App.paint_setting(a: App, mut c: Canvas, at: ui.Rect, s: Setting, on: bool) {
+    let t = a.theme
+    if on { c.fill(at, t.wash(t.text, if t.dark { 0.11 } else { 0.04 }), 8.0) }
+    // A switch turns with a click anywhere on its row; of the others the row is only selected.
+    let now = a.chosen(s)
+    if is_switch(s) { let _ = c.hit(at, .Set(s, 1 - now)) } else { let _ = c.hit(at, .PickSetting(s), .Arrow) }
+    let right = at.x + at.w - 12.0
+    let left = if is_switch(s) { c.switch(t, right, at, now == 1) } else if s is .TextSize { a.paint_size(mut c, right, at) } else { a.paint_choices(mut c, right, at, s, now) }
+    let (note, warn) = a.note_of(s)
+    let room = left - at.x - 24.0
+    let _ = c.label(rect(at.x + 12.0, at.y + 7.0, room, 18.0), title_of(s), T_BODY, t.text)
+    let _ = c.label(rect(at.x + 12.0, at.y + 25.0, room, 16.0), note, T_SMALL, if warn { t.warn } else { t.dim })
+}
+
+/// A switch that ends at `right`. Like the other controls, returns where it begins.
+priv fn Canvas.switch(mut c: Canvas, t: Theme, right: f32, row: ui.Rect, on: bool) -> f32 {
+    let b = rect(right - 36.0, row.y + (row.h - 20.0) / 2.0, 36.0, 20.0)
+    c.outline(b, if on { t.good } else { t.active }, if on { t.good } else { t.line }, 10.0)
+    c.fill(rect(if on { b.x + 18.0 } else { b.x + 2.0 }, b.y + 2.0, 16.0, 16.0), ui.Color.from_rgb(0xffffff, if on || !t.dark { 1.0 } else { 0.75 }), 8.0)
+    b.x
+}
+
+priv fn App.paint_size(a: App, mut c: Canvas, right: f32, row: ui.Rect) -> f32 {
+    let t = a.theme
+    let b = rect(right - 104.0, row.y + (row.h - 28.0) / 2.0, 104.0, 28.0)
+    c.outline(b, t.base, t.line, 7.0)
+    c.tool(t, rect(b.x + 3.0, b.y + 3.0, 28.0, 22.0), "minus", .Set(.TextSize, 0), false)
+    c.tool(t, rect(b.x + b.w - 31.0, b.y + 3.0, 28.0, 22.0), "plus", .Set(.TextSize, 1), false)
+    let pt = "${a.settings.code_pt}"
+    c.label_center(b, if pt.ends_with(".0") { pt[0..pt.len() - 2].clone() } else { pt }, T_UI_M, t.text)
+    b.x
+}
+
+priv fn App.paint_choices(a: App, mut c: Canvas, right: f32, row: ui.Rect, s: Setting, now: u64) -> f32 {
+    let t = a.theme
+    let names = a.choices(s)
+    let w: f32 = 4.0
+    for n in names { w += c.width(n, T_UI_M) + 22.0 }
+    let b = rect(right - w, row.y + (row.h - 28.0) / 2.0, w, 28.0)
+    c.outline(b, t.base, t.line, 7.0)
+    let x = b.x + 2.0
+    for i in 0..names.len() {
+        let one = rect(x, b.y + 2.0, c.width(names[i], T_UI_M) + 22.0, 24.0)
+        let hot = c.hit(one, .Set(s, i))
+        if i == now { c.fill(one, t.active, 5.0) }
+        c.label_center(one, names[i], T_UI_M, if i == now || hot { t.text } else { t.dim })
+        x += one.w
+    }
+    b.x
+}
+
+/// A click on a setting, which also selects its row.
+pub fn App.press_setting(mut a: App, s: Setting) { a.setting_at = SETTINGS.find_index({ x => x == s }) ?? 0 }

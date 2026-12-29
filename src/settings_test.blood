@@ -1,0 +1,75 @@
+namespace vein
+
+/// Clicks what the last frame shows for this act.
+priv fn click_choice(mut a: App, s: Setting, i: u64) {
+    a.paint()
+    let k = a.canvas.hits.find_index({ h => match h.act { .Set(x, n) => x == s && n == i, _ => false } })
+    assert k is .Some(_)
+    if k is .Some(n) { let r = a.canvas.hits[n].at; a.pointer_down(r.x + 4.0, r.y + r.h / 2.0, ui.Mods {}, 1, false); a.pointer_up() }
+}
+
+test "settings: a click changes one and it survives the file" {
+    let a = app_with("one")
+    press(mut a, "⌘,")
+    assert a.focus is .Settings
+    click_choice(mut a, .Vim, 1)
+    assert a.settings.vim
+    click_choice(mut a, .Vim, 0)
+    assert !a.settings.vim
+    click_choice(mut a, .Vim, 1)
+    click_choice(mut a, .Theme, 1)
+    assert !a.theme.dark
+    click_choice(mut a, .TextSize, 1)
+    assert a.settings.code_pt == 14.0
+    let b = app_with("two")
+    b.on_ev(.File { path: b.settings_path(), text: a.settings_text(), stamp: 1, why: .Settings })
+    assert b.settings.vim && !b.settings.dark && b.settings.code_pt == 14.0
+}
+
+test "settings: keys reach every row and leave the file alone" {
+    let a = app_with("one two")
+    press(mut a, "⌘,")
+    for k in ["↓", "↓", "→"] { press(mut a, k) }
+    assert a.settings.wrap
+    press(mut a, "←")
+    press(mut a, "←")
+    assert !a.settings.wrap
+    press(mut a, "↓")
+    a.key(.Space, ui.Mods {})
+    assert a.settings.vim
+    a.type_text("x")
+    for k in ["⇧⌘K", "⌘/", "⌫"] { press(mut a, k) }
+    assert a.docs[0].buf.text() == "one two"
+    press(mut a, "↑")
+    press(mut a, "↑")
+    press(mut a, "↑")
+    press(mut a, "↑")
+    assert a.setting_at == 8
+    press(mut a, "⎋")
+    assert a.focus is .Editor
+}
+
+test "settings: a model from the file stays among the choices" {
+    let a = app_with("one")
+    a.settings.model = "claude-opus-4-1"
+    press(mut a, "⌘,")
+    a.paint()
+    assert a.canvas.layers.any({ l => l.texts.any({ x => x.text == "Opus 4.1" }) })
+    a.choose_next(.Model)
+    assert a.settings.model.is_empty()
+}
+
+test "settings: every row can be reached in the smallest window" {
+    let a = app_with("one")
+    a.w = 820.0
+    a.h = 520.0
+    press(mut a, "⌘,")
+    a.paint()
+    assert !in_view(a)
+    press(mut a, "↑")
+    a.paint()
+    assert in_view(a)
+}
+
+/// Whether the last row's title is inside the list and not cut off by it.
+priv fn in_view(a: App) -> bool { a.canvas.layers.any({ l => l.texts.any({ x => x.text == "Suggestion model" && x.y + 18.0 < l.clip.y + l.clip.h }) }) }

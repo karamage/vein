@@ -825,7 +825,7 @@ priv fn App.hover_now(mut a: App) {
     let e = a.frame().editor
     let x = a.canvas.mouse_x
     let y = a.canvas.mouse_y
-    if !inside(e, x, y) || x < e.x + a.gutter_w(ix) || a.grab is .Some(_) || a.palette is .Some(_) { return }
+    if !inside(e, x, y) || x < e.x + a.gutter_w(ix) || a.grab is .Some(_) || a.palette is .Some(_) || a.focus is .Settings { return }
     let p = a.pos_at(ix, x, y)
     // Past the end of the line there's nothing to say.
     let line = a.docs[ix].buf.lines[p.line].clone()

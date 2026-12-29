@@ -36,11 +36,13 @@ The **AI coding agent (⌘L)** reads and edits the project. When it finishes, Ve
 
 **Edit in place (⌘K)** rewrites the lines you selected, or fills in at the caret, and shows the difference as it is written.
 
-**Tab** takes what is suggested in grey: the missing arms of a `match`, the missing fields of a struct, and the next place to carry on a rename. This works offline. Setting `ai_tab` to `true` adds suggestions from a model.
+**Tab** takes what is suggested in grey: the missing arms of a `match`, the missing fields of a struct, and the next place to carry on a rename. This works offline. *AI suggestions* in the settings adds suggestions from a model.
 
 **Blood language support**: completion that knows the type before the dot, signatures while you type a call, types and docs on hover, errors next to the line, go to definition, find callers, rename across the project, run and test buttons in the code, and an outline.
 
-**Vim mode**: *Toggle Vim Mode* in ⇧⌘P, or `"vim_mode": true` in the settings file. Motions, operators, text objects, counts, registers (`"+` is the clipboard), visual and visual line mode, `.`, `/` and the common `:` commands work in the editor, next to Vein's ⌘ shortcuts. Commands go past the input method, so they work with Japanese input switched on.
+**Settings (⌘,)**: theme, text size, word wrap, Vim mode, the AI backend and its models, on one screen. Changes apply at once and are kept in `~/.config/vein/settings.json`, which *Open Settings File* opens.
+
+**Vim mode**: turn it on in the settings, or with *Toggle Vim Mode* in ⇧⌘P. Motions, operators, text objects, counts, registers (`"+` is the clipboard), visual and visual line mode, `.`, `/` and the common `:` commands work in the editor, next to Vein's ⌘ shortcuts. Commands go past the input method, so they work with Japanese input switched on.
 
 **The rest**: file and command palettes, several carets, folding, project search and replace, git changes and commits, a terminal, dark and light themes.
 
@@ -53,11 +55,11 @@ The **AI coding agent (⌘L)** reads and edits the project. When it finishes, Ve
 | `claude` (default) | the Claude Code command line | `claude` installed and signed in |
 | `api` | the Claude API directly | `ANTHROPIC_API_KEY` in the environment Vein starts from |
 
-Change it with *Switch AI Backend* or in the settings file (⌘,). The API backend uses Claude Opus 5.6, which needs 30-day data retention on your organization, and turns on the API's server-side fallback for refused requests.
+Change it in the settings (⌘,) or with *Switch AI Backend*. The API backend uses Claude Opus 5.6, which needs 30-day data retention on your organization, and turns on the API's server-side fallback for refused requests.
 
 With the `claude` backend the agent may read and edit files and run `blood check`, `test`, `lint`, `map`, `show` and `guide`. Claude Code refuses other shell commands, apart from the simple file commands its accept-edits mode allows.
 
-Your code is sent to the model only when you use the agent, ⌘K, an AI command, or `ai_tab`.
+Your code is sent to the model only when you use the agent, ⌘K, an AI command, or *AI suggestions*.
 
 ## Limits
 

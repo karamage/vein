@@ -156,7 +156,7 @@ pub fn Doc.new(id: u64, path: str, name: str, text: str) -> Doc {
 
 /// Who gets the keys.
 @derive(Copy, Eq)
-pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree }
+pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree, Settings }
 
 @derive(Copy, Eq)
 pub enum Side { Files, Search, Git, Outline }
@@ -166,12 +166,12 @@ pub enum Tab { Problems, Output, Tests, Terminal }
 
 /// Scrolling areas that are not the editor.
 @derive(Copy, Eq)
-pub enum Region { Editor, Side, Panel, Chat, Palette, Suggest, Hover, ChatInput, Tabs }
+pub enum Region { Editor, Side, Panel, Chat, Palette, Suggest, Hover, ChatInput, Tabs, Settings }
 
-pub const REGIONS: u64 = 9
+pub const REGIONS: u64 = 10
 
 pub fn Region.index(r: Region) -> u64 {
-    match r { .Editor => 0, .Side => 1, .Panel => 2, .Chat => 3, .Palette => 4, .Suggest => 5, .Hover => 6, .ChatInput => 7, .Tabs => 8 }
+    match r { .Editor => 0, .Side => 1, .Panel => 2, .Chat => 3, .Palette => 4, .Suggest => 5, .Hover => 6, .ChatInput => 7, .Tabs => 8, .Settings => 9 }
 }
 
 @derive(Copy, Eq)
@@ -216,6 +216,9 @@ pub enum Act {
     Word
     Regex
     Dismiss
+    /// Puts one of a setting's choices in force.
+    Set(Setting, u64)
+    PickSetting(Setting)
     Link(str)
 }
 
@@ -471,6 +474,8 @@ pub struct App {
     pub heads: Vec<str> = []
     pub word_was: Option<WordWas> = .None
     pub vim: Vim = Vim {}
+    /// The row the settings screen is on.
+    pub setting_at: u64 = 0
 
     pub tree: Vec<Entry> = []
     pub open_dirs: Vec<str> = []

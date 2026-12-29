@@ -221,6 +221,8 @@ priv fn App.paint_title(a: App, mut c: Canvas, at: ui.Rect) {
     let _ = c.label(rect(nx, pill.y, nw + 2.0, pill.h), name, T_UI_M, t.dim)
     let _ = c.label_right(rect(pill.x, pill.y, pill.w - 10.0, pill.h), "⌘P", T_SMALL, t.faint)
     let x = a.w - 38.0
+    c.tool(t, rect(x, y, 26.0, 26.0), "gearshape", .Do(.Settings), a.focus is .Settings)
+    x -= 30.0
     c.tool(t, rect(x, y, 26.0, 26.0), "sidebar.right", .Do(.Chat), a.chat_open)
     x -= 30.0
     c.tool(t, rect(x, y, 26.0, 26.0), "rectangle.bottomthird.inset.filled", .Do(.Panel), a.panel_open)

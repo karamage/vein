@@ -1,0 +1,28 @@
+# The settings screen: opened by its key, changed by keys, written to the file, and closed again.
+wait 900
+open src/vec2.blood 1 1
+absent NORMAL
+key ⌘,
+expect Appearance
+expect Vim mode
+key ↓
+key ↓
+key ↓
+key →
+wait 300
+expect NORMAL
+key ⎋
+absent Appearance
+cmd Settings
+expect Appearance
+key ↑
+key ←
+key ↓
+key →
+wait 300
+cmd Open Settings File
+wait 500
+absent Appearance
+expect "vim_mode": true
+expect "theme": "light"
+wait 10

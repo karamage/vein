@@ -194,6 +194,7 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
 
 /// Lists and cards that sit on top get first pick of the keys.
 priv fn App.overlay_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) -> bool {
+    if a.focus is .Settings { a.settings_key(c); return true }
     if a.focus is .Palette && a.palette is .Some(p) {
         let n = p.picks.len()
         let at = p.at
@@ -412,12 +413,12 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .Tests => a.show_panel(.Tests)
         .Terminal => if a.panel_open && a.panel is .Terminal && a.focus is .Term { a.panel_open = false; a.focus = .Editor } else { a.open_terminal() }
         .NewTerminal => { a.ask_for(.TermStop); a.term_on = false; a.open_terminal() }
-        .ZoomIn => { if a.settings.code_pt < 32.0 { a.settings.code_pt += 1.0 }; a.keep_settings() }
-        .ZoomOut => { if a.settings.code_pt > 8.0 { a.settings.code_pt -= 1.0 }; a.keep_settings() }
+        .ZoomIn => a.choose(.TextSize, 1)
+        .ZoomOut => a.choose(.TextSize, 0)
         .ZoomReset => { a.settings.code_pt = 13.0; a.keep_settings() }
-        .Theme => { a.settings.dark = !a.settings.dark; a.theme = if a.settings.dark { Theme.dark() } else { Theme.light() }; a.keep_settings() }
-        .Wrap => { a.settings.wrap = !a.settings.wrap; a.keep_settings() }
-        .Vim => { a.settings.vim = !a.settings.vim; a.vim = Vim {}; a.keep_settings(); a.say(if a.settings.vim { "Vim mode is on" } else { "Vim mode is off" }) }
+        .Theme => a.choose_next(.Theme)
+        .Wrap => a.choose_next(.Wrap)
+        .Vim => { a.choose_next(.Vim); a.say(if a.settings.vim { "Vim mode is on" } else { "Vim mode is off" }) }
         .Run => a.start_task(.Run, "blood run", ["run"])
         .Build => a.start_task(.Build, "blood build", ["build"])
         .Check => a.start_task(.Check, "blood check", ["check"])
@@ -430,9 +431,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .StopAi => a.stop_agent()
         .Restore => a.restore("")
         .Backend => {
-            a.settings.backend = if a.settings.backend is .Claude { .Api } else { .Claude }
-            a.settings.model = ""
-            a.keep_settings()
+            a.choose_next(.Backend)
             a.say(if a.settings.backend is .Claude { "AI now runs through Claude Code" } else { "AI now runs through the Claude API" })
         }
         .Model => a.next_model()
@@ -443,7 +442,8 @@ pub fn App.run(mut a: App, cmd: Cmd) {
             let staged = a.changes.any({ f => f.staged != ' ' && f.staged != '?' })
             a.ask_for(.Start { job: .Diff, argv: if staged { ["git", "diff", "--staged"] } else { ["git", "diff", "HEAD"] }, cwd: a.root.clone(), input: "", keep_open: false })
         }
-        .Settings => { a.ask_for(.Write { path: a.settings_path(), text: a.settings_text() }); a.open_path(a.settings_path(), true) }
+        .Settings => a.open_settings()
+        .SettingsFile => { a.focus = .Editor; a.ask_for(.Write { path: a.settings_path(), text: a.settings_text() }); a.open_path(a.settings_path(), true) }
         _ => if here is .Some(ix) { a.run_on(ix, cmd) }
     }
 }
@@ -588,10 +588,7 @@ priv fn App.next_problem(mut a: App, back: bool) {
 }
 
 priv fn App.next_model(mut a: App) {
-    let models: Vec<str> = ["", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
-    let at = models.find_index({ m => m == a.settings.model }) ?? 0
-    a.settings.model = models[(at + 1) % models.len()].clone()
-    a.keep_settings()
+    a.choose_next(.Model)
     a.say("Model: ${if a.settings.model.is_empty() { "default" } else { a.settings.model }}")
 }
 
@@ -675,6 +672,8 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Word => { a.search.word = !a.search.word; a.run_search() }
         .Regex => { a.search.regex = !a.search.regex; a.run_search() }
         .Dismiss => { a.focus = if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None }
+        .Set(s, i) => { a.press_setting(s); a.choose(s, i) }
+        .PickSetting(s) => a.press_setting(s)
         .Link(u) => a.ask_for(.Reveal { path: u })
     }
 }

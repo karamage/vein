@@ -14,7 +14,7 @@ pub enum Cmd {
     Run, Build, Check, Test, TestHere, Lint, Stop
     Ask, NewChat, AddToChat, FixProblem, Explain, WriteTests, AcceptAll, RejectAll, StopAi, Restore, Backend, Model
     Commit, StageAll, GitRefresh, OpenChanges, CommitMessage
-    Settings
+    Settings, SettingsFile
 }
 
 pub struct CmdInfo {
@@ -119,7 +119,8 @@ pub fn all_cmds() -> Vec<CmdInfo> {
         ci(.GitRefresh, "Refresh Changes", ""),
         ci(.OpenChanges, "Compare File with Last Commit", ""),
         ci(.CommitMessage, "Write Commit Message with AI", ""),
-        ci(.Settings, "Open Settings File", "⌘,"),
+        ci(.Settings, "Settings", "⌘,"),
+        ci(.SettingsFile, "Open Settings File", ""),
     ]
 }
 

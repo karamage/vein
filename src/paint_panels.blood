@@ -443,6 +443,7 @@ pub fn App.paint_overlays(a: App, mut c: Canvas, f: Frame) {
         }
     }
     if a.palette is .Some(p) { a.paint_palette(mut c, p) }
+    if a.focus is .Settings { a.paint_settings(mut c) }
     if !a.toast.is_empty() {
         let w = std.f32.min(c.width(a.toast, T_UI) + 32.0, 620.0)
         let r = rect(f.editor.x + (f.editor.w - w) / 2.0, f.status.y - 50.0, w, 34.0)
