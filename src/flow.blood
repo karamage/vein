@@ -4,7 +4,7 @@ namespace vein
 
 /// Remembers the word the caret is in before it gets edited.
 pub fn App.note_word(mut a: App, ix: u64) {
-    let b = a.docs[ix].buf.clone()
+    let b = a.docs[ix].buf
     if b.sels.len() > 1 { a.word_was = .None; return }
     let p = b.main().from()
     if a.word_was is .Some(w) && w.doc == a.docs[ix].id && w.line == p.line {

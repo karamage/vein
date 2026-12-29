@@ -115,18 +115,56 @@ pub fn parse_tests(out: str) -> Vec<TestRow> {
     rows
 }
 
-/// The compiler's symbol map. Private names only matter inside the project.
-pub fn parse_map(out: str, with_private: bool) -> Vec<Known> {
-    let all: Vec<Known> = []
-    for e in list_of(parse_json(out)) {
-        let sig = sub_str(e, "sig")
-        let kind = sub_str(e, "kind")
-        if kind == "test" || kind == "impl" { continue }
-        if !with_private && !sig.starts_with("pub ") { continue }
-        all.push(Known { name: sub_str(e, "name"), kind, sig, path: sub_str(e, "file") })
-    }
-    all
+/// Reads the compiler's symbol map as it arrives. It is megabytes of JSON, so nothing but the entry
+/// being read is kept: neither the text nor a tree of it.
+pub struct MapFeed {
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub found: Vec<Known> = []
 }
+
+/// Takes the next piece, wherever it was cut. `project` is for the map of a project.
+pub fn MapFeed.feed(mut m: MapFeed, piece: [u8], project: bool) {
+    m.tail.push_bytes(piece)
+    let all: [u8] = m.tail.view_of()
+    let done: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < all.len() {
+        let c = all[i]
+        if quoted { if c == '\\' { i += 1 } else if c == '"' { quoted = false } } else if c == '"' { quoted = true } else if c == '{' {
+            if depth == 0 { start = i }
+            depth += 1
+        } else if c == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                if known_of(std.json.Cursor.new(all[start..i + 1]), project) is .Some(k) { m.found.push(k) }
+                done = i + 1
+            }
+        }
+        i += 1
+    }
+    m.tail.consume(done)
+}
+
+/// One entry, if completion has a use for it. A project's map repeats the standard library's, and
+/// private names only matter inside the project itself.
+priv fn known_of(e: std.json.Cursor, project: bool) -> Option<Known> {
+    let kind = map_field(e, "kind")
+    if kind == "test" || kind == "impl" { return .None }
+    let sig = map_field(e, "sig")
+    let name = map_field(e, "name")
+    if name.is_empty() { return .None }
+    if project {
+        let file = map_field(e, "file")
+        let from_std = file.starts_with("std/")
+        if (from_std && name.starts_with("std.")) || ((from_std || file.starts_with("/")) && sig.starts_with("priv ")) { return .None }
+    } else if !sig.starts_with("pub ") { return .None }
+    .Some(Known { name, kind, sig })
+}
+
+priv fn map_field(e: std.json.Cursor, key: str) -> str { (try e.str_or(key, "")).ok() ?? "" }
 
 /// Tests declared in Blood source, found without compiling it.
 pub fn scan_tests(path: str, lines: Vec<str>) -> Vec<TestRow> {

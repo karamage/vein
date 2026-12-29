@@ -323,7 +323,7 @@ priv fn Host.tool(mut h: Host, name: str, input: std.json.Value, tree: Vec<Entry
 
 // --- processes -------------------------------------------------------------------------------------------
 
-priv fn streams(job: Job) -> bool { job is .Lsp | .Task | .Agent | .Inline | .Tab | .Message }
+priv fn streams(job: Job) -> bool { job is .Lsp | .Task | .Agent | .Inline | .Tab | .Message | .MapStd | .MapHere }
 
 priv fn Host.start(mut h: Host, mut a: App, job: Job, argv: Vec<str>, cwd: str, input: str, keep_open: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     // A newer question replaces the older one, except where every answer counts.
@@ -383,7 +383,7 @@ priv fn Host.poll(mut h: Host, mut a: App) -> bool needs { std.sys.Process, pty.
             .Err(_) => .Some(1)
         }
         let .Some(n) = code else { i += 1; continue }
-        let out = std.text.from_utf8_lossy(h.procs[i].out.view_of())
+        let out = std.bytes.Bytes.into_vec(std.mem.take(mut h.procs[i].out)).into_str_lossy()
         let err = std.text.from_utf8_lossy(h.procs[i].err.view_of())
         end_proc(take_proc(mut h.procs, i))
         a.on_ev(.Done { job, code: n, out, err })
@@ -406,8 +406,9 @@ priv fn Proc.feed(mut p: Proc) needs { std.sys.Process } {
 /// Reads what's there. True once the child has closed both of its outputs.
 priv fn Proc.drain(mut p: Proc) -> bool {
     // A chatty child gets a bounded turn so the window stays responsive.
+    let most = p.out.len() + 1_000_000
     for _ in 0..64 {
-        if p.out_end { break }
+        if p.out_end || p.out.len() > most { break }
         match try p.child.read_stdout_within(mut p.out, 0) { .Ok(n) => if n == 0 { p.out_end = true }, .Err(e) => { if !(e.kind is .TimedOut | .WouldBlock) { p.out_end = true }; break } }
     }
     for _ in 0..16 {

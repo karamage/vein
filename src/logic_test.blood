@@ -10,7 +10,7 @@ priv fn app_with(text: str) -> App {
     let ix = a.add_doc("/p/src/a.blood", text, 1)
     a.activate(ix)
     a.focus = .Editor
-    a.known.push(Known { name: "app.greet", kind: "fn", path: "/p/src/a.blood", sig: "pub fn app.greet(name: str, loud: bool) -> str" })
+    a.known.push(Known { name: "app.greet", kind: "fn", sig: "pub fn app.greet(name: str, loud: bool) -> str" })
     a
 }
 
@@ -171,4 +171,61 @@ test "a refused request says so instead of looking finished" {
     let ok = false
     for e in st.read("{\"type\":\"result\",\"is_error\":true,\"result\":\"Credit balance is too low\"}") { if e is .Failed(why) { ok = why.contains("Credit") } }
     assert ok
+}
+
+priv fn mapped(text: str, project: bool, piece: u64) -> Vec<Known> {
+    let m = MapFeed {}
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() { let to = std.num.min(i + piece, bytes.len()); m.feed(bytes[i..to], project); i = to }
+    m.found
+}
+
+test "the symbol map keeps what completion can use" {
+    let map = "[{\"name\":\"std.a\",\"kind\":\"fn\",\"file\":\"a.blood\",\"sig\":\"pub fn std.a(s: \\\"x\\\")\",\"doc\":\"d\"},{\"name\":\"std.b\",\"kind\":\"const\",\"file\":\"b.blood\",\"sig\":\"priv const std.b: u64\"},{\"name\":\"std.c\",\"kind\":\"test\",\"file\":\"c.blood\",\"sig\":\"pub test\"}]"
+    let std_only = mapped(map, false, 7)
+    assert std_only.len() == 1
+    assert std_only[0].name == "std.a"
+    assert std_only[0].sig == "pub fn std.a(s: \"x\")"
+    assert mapped("not json", true, 3).is_empty()
+    let here = "[{\"name\":\"std.a\",\"kind\":\"fn\",\"file\":\"std/a.blood\",\"sig\":\"pub fn std.a()\"},{\"name\":\"app.b\",\"kind\":\"fn\",\"file\":\"src/b.blood\",\"sig\":\"priv fn app.b()\"},{\"name\":\"ui.c\",\"kind\":\"fn\",\"file\":\"/pkgs/ui/c.blood\",\"sig\":\"priv fn ui.c()\"},{\"name\":\"ui.d\",\"kind\":\"fn\",\"file\":\"/pkgs/ui/d.blood\",\"sig\":\"fn ui.d()\"}]"
+    // Pieces are cut anywhere, inside an escape too.
+    for n in 1..40 { assert mapped(here, true, n).len() == 2 && mapped(map, false, n)[0].sig == std_only[0].sig }
+    let known = mapped(here, true, 1000)
+    assert known.len() == 2
+    assert known[0].name == "app.b"
+    assert known[1].name == "ui.d"
+}
+
+test "columns count tabs and wide characters" {
+    assert vis_col("let x", 3) == 3
+    assert vis_col("let x", 99) == 5
+    assert vis_col("\tx", 1) == 4
+    assert vis_col("ab\tx", 3) == 4
+    assert vis_col("a日b", 4) == 3
+}
+
+test "laying out again reuses the rows without leaving old ones behind" {
+    let a = app_with("one\ntwo\nthree\nfour")
+    a.lay_out(0)
+    assert a.docs[0].rows.len() == 4
+    a.docs[0].buf.set_text("one\ntwo")
+    a.edited(0)
+    a.prepare()
+    assert a.docs[0].rows.len() == 2
+    assert a.docs[0].hl.known(1)
+}
+
+test "an idle caret stops blinking and lets the window sleep" {
+    let a = app_with("one")
+    a.type_text("x")
+    let t0 = a.now
+    a.tick(t0 + 600 * MS)
+    assert !a.caret_on
+    a.tick(t0 + 10_700 * MS)
+    assert a.caret_on
+    a.stale = false
+    a.tick(t0 + 11_300 * MS)
+    assert !a.stale
+    assert a.nap() >= 900
 }

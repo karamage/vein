@@ -526,8 +526,9 @@ pub fn App.signature(a: App, ix: u64) -> Option<(str, u64)> {
     let d = a.docs[ix]
     if !d.path.ends_with(".blood") || d.hl.is_prose(d.buf.caret()) { return .None }
     let p = d.buf.caret()
-    let .Some(open) = d.buf.match_back(p) else { return .None }
-    if open.line + 6 < p.line || d.buf.lines[open.line].byte(open.col) != '(' || open.col == 0 { return .None }
+    // A call that opened further up isn't what is being typed.
+    let .Some(open) = d.buf.match_back_within(p, 6) else { return .None }
+    if d.buf.lines[open.line].byte(open.col) != '(' || open.col == 0 { return .None }
     let callee = receiver_before(d.buf.lines[open.line], open.col)
     if callee.is_empty() || callee.len() > open.col || d.buf.lines[open.line][0..open.col - callee.len()].trim_end().ends_with("fn") { return .None }
     let arg = split_top(d.buf.slice(Pos.at(open.line, open.col + 1), p)).len()

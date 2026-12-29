@@ -48,6 +48,13 @@ priv fn replay_layer(mut v: ui.View<Msg>, c: Canvas, l: Layer) {
     }
 }
 
+/// Paints the state as it is now, for the window to replay.
+priv fn App.refresh(mut a: App) {
+    a.fit_terminal()
+    a.stale = false
+    a.paint()
+}
+
 /// Folds one message into the state.
 pub fn step(mut a: App, move m: Msg) {
     match move m {
@@ -155,27 +162,33 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
         let _ = h.turn(mut a)
         if !a.quitting && played && script.play(mut a, h.busy(a.now)) { a.quitting = true }
         if a.metrics_due && r.with_window(ui.app.MAIN, { mut w => a.measure(mut w) }) { a.metrics_due = false }
-        if a.stale || a.chat.busy { a.fit_terminal(); a.stale = false; a.paint(); r.invalidate(ui.app.MAIN); r.wake_now() }
+        if a.stale { a.refresh(); r.invalidate(ui.app.MAIN); r.wake_now() }
         if a.quitting || h.quit || !a.open_root.is_empty() { a.keep_session(); let _ = h.turn(mut a); break }
         let fd = h.shell_fd()
         // Fast while something talks, slow enough to sleep when nothing does.
         let pace: u64 = if h.busy(a.now) || a.chat.busy || played { 12 } else if a.grab is .Some(_) { 8 } else { a.nap() }
+        // Only a wait: a timer's message would have the window drawn again with nothing new in it.
+        r.set_idle_wait_ms(pace)
         let name = window_title(a)
         let alive = r.next(mut a, { s, mut sh =>
             sh.window_with(ui.app.MAIN, name, ui.app.WindowSpec {
                 kind: .Standard { initial_size: ui.Size { w: args.w, h: args.h }, min: .Some(ui.Size { w: 820.0, h: 520.0 }), toolbar: .Unified { sidebar_w: 0.0 }, close: .Ask, tabbed: true }
                 theme: if s.theme.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
-                capacity: 8192
+                // Grows by itself; every slot is paid for whether it's used or not.
+                capacity: 512
             })
             sh.on_close(.Quit)
             sh.on_change { i => .Sized(i) }
             sh.on_quit(.Quit)
-            sh.every("tick", std.time.millis(pace.to_i64()), .Tick)
             if fd is .Some(n) { sh.fd(n, .Tick) }
         }, { _w, s, mut v => replay(mut v, s) }, { mut s, move m, mut c =>
             // Nothing in the window takes keys until something has the focus.
             if !rooted { rooted = true; c.focus(ui.key("root")) }
+            // The wait may have been long; what was typed was typed now.
+            s.now = std.sys.Clock.now()
             step(mut s, move m)
+            // The window draws right after this, so it gets the new frame and not the one before.
+            if s.stale { s.refresh() }
         })
         if !alive { break }
         if h.window == 0 && !quiet { h.window = r.window_handle(ui.app.MAIN) }

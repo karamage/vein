@@ -65,9 +65,11 @@ pub fn App.visible_rows(a: App) -> u64 {
 /// Brings a document's derived state in line with its text. Cheap when nothing changed.
 pub fn App.lay_out(mut a: App, ix: u64) {
     let wrap_at = if a.settings.wrap { Option<u64>.Some(((a.frame().editor.w - a.gutter_w(ix) - 20.0) / a.cell).to_u64()) } else { Option<u64>.None }
+    // Keeps the room the last layout had, so typing in a long file allocates nothing here.
+    let rows = std.mem.take(mut a.docs[ix].rows)
+    rows.clear()
     let d = a.docs[ix].clone_shell()
     let ask: Option<u64> = match a.ask { .Some(box) => if box.doc == a.docs[ix].id { .Some(box.from.line) } else { .None }, .None => .None }
-    let rows: Vec<Row> = []
     let compare = a.docs[ix].kind is .Compare
     let n = a.docs[ix].buf.lines.len()
     let h: u64 = 0
@@ -117,6 +119,9 @@ pub fn lens_lines(lines: Vec<str>, lang: str) -> Vec<u64> {
     let out: Vec<u64> = []
     if lang != "blood" { return out }
     for i in 0..lines.len() {
+        // Nearly every line is ruled out by its first letter.
+        let bytes: [u8] = lines[i]
+        if bytes.len() < 6 || (bytes[0] != 'p' && bytes[0] != 't') { continue }
         if lines[i].starts_with("pub fn main(") || lines[i].starts_with("test \"") { out.push(i) }
     }
     out
@@ -147,9 +152,11 @@ pub fn App.prepare(mut a: App) {
     let last = ((a.docs[ix].scroll_y + a.frame().editor.h) / lh).to_u64() + 1
     let n = a.docs[ix].rows.len()
     let line = a.docs[ix].rows[if last < n { last } else { n - 1 }].line
-    let lines = a.docs[ix].buf.lines.clone()
-    a.docs[ix].hl.reach(lines, line)
+    a.docs[ix].color_to(line)
 }
+
+/// Brings the colours up to date down to line `last`, reading the text where it is.
+pub fn Doc.color_to(mut d: Doc, last: u64) { d.hl.reach(d.buf.lines, last) }
 
 pub fn App.content_h(a: App, ix: u64) -> f32 { a.docs[ix].rows.len().to_f32() * a.line_h() + a.ask_room(ix) }
 

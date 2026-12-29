@@ -247,7 +247,6 @@ pub struct Known {
     pub name: str
     pub kind: str
     pub sig: str
-    pub path: str
 }
 
 pub struct Suggestion {
@@ -458,6 +457,8 @@ pub struct App {
     pub grab_x: f32 = 0.0
     pub grab_y: f32 = 0.0
     pub caret_on: bool = true
+    /// Last step of the working agent's animation that was drawn.
+    pub beat: u64 = 0
     pub typed_at: u64 = 0
     pub moved_at: u64 = 0
     pub preedit: str = ""
@@ -499,6 +500,9 @@ pub struct App {
     pub lsp: Lsp = Lsp {}
     pub known: Vec<Known> = []
     pub known_std: Vec<Known> = []
+    /// The two symbol maps while they are being read.
+    pub map_here: MapFeed = MapFeed {}
+    pub map_std: MapFeed = MapFeed {}
     pub shapes: Vec<Shape> = []
     /// Every Blood file of the project, for renames, shapes and tests.
     pub sources: Vec<Saved> = []

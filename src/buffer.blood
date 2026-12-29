@@ -388,10 +388,20 @@ pub fn cells(c: u32, at: u64) -> u64 {
     ui.tokens.scalar_width(c)
 }
 
+/// Bytes from the start of `line` that are one character and one cell each, up to `end`.
+priv fn plain_bytes(line: str, end: u64) -> u64 {
+    let bytes: [u8] = line
+    let n = if end < bytes.len() { end } else { bytes.len() }
+    let i: u64 = 0
+    while i < n && bytes[i] >= 32 && bytes[i] < 127 { i += 1 }
+    i
+}
+
 /// Display column of byte `col`.
 pub fn vis_col(line: str, col: u64) -> u64 {
-    let at: u64 = 0
-    let i: u64 = 0
+    // Up to the first tab or wide character a byte is a column, which is nearly every line of code.
+    let i = plain_bytes(line, col)
+    let at = i
     while i < col && i < line.len() {
         let d = std.text.decode_char(line, i)
         at += cells(d.c, at)
@@ -611,11 +621,14 @@ pub fn Buffer.opener_indent(b: Buffer, at: Pos) -> Option<u64> {
 }
 
 /// The unmatched opening bracket before `at`.
-pub fn Buffer.match_back(b: Buffer, at: Pos) -> Option<Pos> {
+pub fn Buffer.match_back(b: Buffer, at: Pos) -> Option<Pos> { b.match_back_within(at, 4000) }
+
+/// The same, going up no more than `budget` lines.
+pub fn Buffer.match_back_within(b: Buffer, at: Pos, budget: u64) -> Option<Pos> {
     let depth: u64 = 0
     let line = at.line
     let col = at.col
-    let budget: u64 = 4000
+    let budget = budget
     loop {
         let bytes: [u8] = b.lines[line]
         while col > 0 {

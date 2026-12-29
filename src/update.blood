@@ -24,10 +24,14 @@ pub fn App.start(mut a: App) {
     a.git_refresh()
     a.lsp_start()
     if !a.tools.blood.is_empty() {
+        a.map_std = MapFeed {}
         a.run_blood(.MapStd, ["--json", "map", "--all", "std.**"])
-        a.run_blood(.Guide, ["guide", "language"])
+        a.want_guide()
     }
 }
+
+/// The language guide goes to the model when Vein talks to the API itself; Claude Code reads its own.
+pub fn App.want_guide(mut a: App) { if a.settings.backend is .Api && a.guide.is_empty() { a.run_blood(.Guide, ["guide", "language"]) } }
 
 pub fn App.settings_path(a: App) -> str { "${a.home}/.config/vein/settings.json" }
 
@@ -45,6 +49,12 @@ pub fn App.run_blood(mut a: App, job: Job, args: Vec<str>) {
     let argv: Vec<str> = [a.tools.blood.clone()]
     for x in args { argv.push(x.clone()) }
     a.ask_for(.Start { job, argv, cwd: a.root.clone(), input: "", keep_open: false })
+}
+
+/// Asks for the project's symbols again. An answer still on its way is dropped, half read or not.
+priv fn App.map_project(mut a: App) {
+    a.map_here = MapFeed {}
+    a.run_blood(.MapHere, ["--json", "map", "--all", "**"])
 }
 
 pub fn App.git_refresh(mut a: App) {
@@ -68,7 +78,7 @@ pub fn App.on_ev(mut a: App, move e: Ev) {
             a.tree = entries
             a.ask_for(.Sources)
             a.git_refresh()
-            if first && !a.tools.blood.is_empty() { a.run_blood(.MapHere, ["--json", "map", "--all", "**"]) }
+            if first && !a.tools.blood.is_empty() { a.map_project() }
             a.stale = true
         }
         .Sources { files } => a.on_sources(files)
@@ -77,6 +87,8 @@ pub fn App.on_ev(mut a: App, move e: Ev) {
         .Out { job, bytes } => match job {
             .Lsp => a.on_lsp(bytes)
             .Task => a.on_task_bytes(bytes, false)
+            .MapStd => a.map_std.feed(bytes.view_of(), false)
+            .MapHere => a.map_here.feed(bytes.view_of(), true)
             .Agent | .Inline | .Tab | .Message => a.on_ai(job, bytes)
             _ => ()
         }
@@ -156,7 +168,7 @@ priv fn App.on_sources(mut a: App, files: Vec<Saved>) {
     }
     a.tests.sort_by { x, y => if x.path != y.path { x.path.cmp(y.path) } else if x.line < y.line { .Less } else { .Greater } }
     if !first {
-        a.run_blood(.MapHere, ["--json", "map", "--all", "**"])
+        a.map_project()
         a.run_blood(.Check, ["--json", "check"])
     } else { a.run_blood(.Check, ["--json", "check"]) }
     a.stale = true
@@ -213,8 +225,8 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
             a.search.found = parse_grep(out, a.search.asked, a.search.exact || a.search.regex, a.root)
             if code == 2 { a.say(err.trim()) }
         }
-        .MapStd => if code == 0 { a.known_std = parse_map(out, false) }
-        .MapHere => if code == 0 && out.starts_with("[") { a.known = parse_map(out, true) }
+        .MapStd => { let m = std.mem.replace(mut a.map_std, MapFeed {}); if code == 0 { a.known_std = m.found } }
+        .MapHere => { let m = std.mem.replace(mut a.map_here, MapFeed {}); if code == 0 && !m.found.is_empty() { a.known = m.found } }
         .Guide => if code == 0 { a.guide = out.clone() }
         // Closing the window without choosing is an error to osascript and nothing to us.
         .Choose => if code == 0 && !out.trim().is_empty() { a.open_folder(out.trim()) }
@@ -392,7 +404,7 @@ priv fn App.on_callers(mut a: App, out: str) {
 
 /// The compiler's full name for the word at the caret, if it knows one.
 pub fn App.symbol_here(a: App, ix: u64) -> str {
-    let b = a.docs[ix].buf.clone()
+    let b = a.docs[ix].buf
     let w = b.word_at(b.caret())
     let word = b.slice(w.from(), w.to())
     let ns = namespace_of(b.lines)
@@ -695,6 +707,7 @@ priv fn App.load_settings(mut a: App, text: str) {
     s.wrap = sub_bool(v, "word_wrap")
     a.settings = s.clone()
     a.theme = if s.dark { Theme.dark() } else { Theme.light() }
+    a.want_guide()
     a.relayout()
 }
 
@@ -778,14 +791,19 @@ pub fn App.tick(mut a: App, now: u64) {
     if t.session != 0 && t.session <= now { a.timers.session = 0; a.keep_session() }
     if t.hover != 0 && t.hover <= now { a.timers.hover = 0; a.hover_now() }
     if !a.toast.is_empty() && a.toast_until <= now { a.toast = ""; a.stale = true }
-    let on = (now - a.typed_at) / (530 * MS) % 2 == 0 || !a.focused
+    // While the agent works its dots and seconds move on, and nothing else has to be drawn for them.
+    if a.chat.busy && now / (200 * MS) != a.beat { a.beat = now / (200 * MS); a.stale = true }
+    let on = (now - a.typed_at) / (530 * MS) % 2 == 0 || !a.focused || a.resting()
     if on != a.caret_on { a.caret_on = on; a.stale = true }
 }
+
+/// Nobody has typed or clicked for a while: the caret stops blinking and the window stops drawing.
+priv fn App.resting(a: App) -> bool { a.now > a.typed_at + 10_000 * MS }
 
 /// Milliseconds until there is something to do again, so that waiting costs nothing.
 pub fn App.nap(a: App) -> u64 {
     // With the focus elsewhere only the check for changed files is left.
-    let until = a.now + (if a.focused { 530 - (a.now - a.typed_at) / MS % 530 + 1 } else { 1000 }) * MS
+    let until = a.now + (if a.focused && !a.resting() { 530 - (a.now - a.typed_at) / MS % 530 + 1 } else { 1000 }) * MS
     let t = a.timers
     for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, a.toast_until] {
         if due > a.now && due < until { until = due }
@@ -796,8 +814,7 @@ pub fn App.nap(a: App) -> u64 {
 /// Completion asks whether the caret is inside a string, so colours have to be up to date first.
 pub fn App.reach_caret(mut a: App, ix: u64) {
     let line = a.docs[ix].buf.caret().line
-    let lines = a.docs[ix].buf.lines.clone()
-    a.docs[ix].hl.reach(lines, line)
+    a.docs[ix].color_to(line)
 }
 
 priv fn App.hover_now(mut a: App) {

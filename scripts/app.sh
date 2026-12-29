@@ -5,14 +5,16 @@ cd "${0:A:h}/.."
 blood=$(command -v blood || true)
 [ -x .toolchain/blood ] && blood=$PWD/.toolchain/blood
 [ -n "$blood" ] || { echo "blood isn't on PATH. See https://blood-lang.org to install it."; exit 1; }
-"$blood" build $1 -o build/vein
+# Built for size: a frame takes a fraction of a millisecond either way, and the app is a third smaller.
+if [ "$1" = --dev ]; then how=(--dev); else how=(--opt z --lto thin); fi
+"$blood" build $how -o build/vein
 app=build/Vein.app
+rm -rf build/icon.iconset
 mkdir -p $app/Contents/MacOS $app/Contents/Resources build/icon.iconset
 cp build/vein $app/Contents/MacOS/Vein
-for s in 16 32 128 256 512; do
-  sips -z $s $s assets/icon.png --out build/icon.iconset/icon_${s}x$s.png >/dev/null
-  sips -z $((s * 2)) $((s * 2)) assets/icon.png --out build/icon.iconset/icon_${s}x$s@2x.png >/dev/null
-done
+# Each picture once: 16 to 512 pixels. A 1024 pixel one would weigh more than all of these together.
+icon() { sips -z $1 $1 assets/icon.png --out build/icon.iconset/icon_$2.png >/dev/null; }
+icon 16 16x16; icon 32 16x16@2x; icon 64 32x32@2x; icon 128 128x128; icon 256 128x128@2x; icon 512 256x256@2x
 iconutil -c icns build/icon.iconset -o $app/Contents/Resources/Vein.icns
 # An app started from the Dock has almost no environment, so it is told where this compiler is.
 cat > $app/Contents/Info.plist <<PLIST
