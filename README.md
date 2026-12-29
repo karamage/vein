@@ -50,6 +50,8 @@ The **AI coding agent (⌘L)** reads and edits the project. When it finishes, Ve
 
 **Ownership Vision (⌥⌘O turns it off and on)** answers why a value can't be changed here. Rest the caret on a local or a parameter, or anywhere on its `let` line, and Vein marks where it is owned, lent, cloned and moved, with a rail along the lines a loan lasts. On a borrower it shows whose value it is and where its last use is. An ownership error is joined to the line it comes from. All of it is what the compiler says about your code; where that isn't certain, Vein makes no claim.
 
+**Effect Map (⌥⌘E)** answers why a function needs a service. Click *Effect Map* above a function that has `needs` or `fails`, and the panel lists what it needs, provides, fails with and handles. Pick `Fs`, and a tree leads call by call to the operation that touches a file; turn it around, and it leads to the callers, up to the `provide` that supplies the layer or the function that handles the error. Every row goes to its line. ↑↓←→ walk the tree, ⏎ goes there, ⇥ turns it around, ⌥↑ and ⌥↓ pick another service, and ⌥⌘E on a row starts over from that function.
+
 **Settings (⌘,, the gear, or *Vein ▸ Settings…* in the menu bar)**: theme, text size, word wrap, Vim mode, Ownership Vision, the AI backend and its models, on one screen. Changes apply at once and are kept in `~/.config/vein/settings.json`, which *Open Settings File* opens.
 
 **Vim mode**: turn it on in the settings, or with *Toggle Vim Mode* in ⇧⌘P. Motions, operators, text objects, counts, registers (`"+` is the clipboard), visual and visual line mode, `.`, `/` and the common `:` commands work in the editor, next to Vein's ⌘ shortcuts. Commands go past the input method, so they work with Japanese input switched on.
@@ -76,6 +78,7 @@ Your code is sent to the model only when you use the agent, ⌘K, an AI command,
 - `blood fmt` doesn't exist yet, so *Tidy Indentation* only fixes indentation.
 - Rename and *replace in project* work on whole words, not on meaning. Check the changes when a name is used for two things.
 - Ownership Vision asks about names from `let` and parameters of top-level functions and tests, not about those from patterns, loops and closure parameters. The file has to be part of the open project and free of errors; if not, Vein says so at the caret. In very long functions it asks about some of the statements only.
+- Effect Map reads the files as saved. Who calls whom comes from the compiler; the line of a call is the first in the function that fits its name. Calls inside the libraries aren't followed, and an error passed on with `?` from a `Result` is not traced to its source.
 - Vim mode has no block selection, macros or marks, and `/` and `:s` look for plain text, not patterns.
 - One window, one project at a time. ⌘O switches to another.
 

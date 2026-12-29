@@ -6,7 +6,7 @@ namespace vein
 
 /// Which conversation with a child process something belongs to.
 @derive(Copy, Eq)
-pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose }
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts }
 
 /// Why a file was read.
 @derive(Copy, Eq)
@@ -158,22 +158,22 @@ pub fn Doc.new(id: u64, path: str, name: str, text: str) -> Doc {
 
 /// Who gets the keys.
 @derive(Copy, Eq)
-pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree, Settings }
+pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree, Settings, Effects }
 
 @derive(Copy, Eq)
 pub enum Side { Files, Search, Git, Outline }
 
 @derive(Copy, Eq)
-pub enum Tab { Problems, Output, Tests, Terminal }
+pub enum Tab { Problems, Output, Tests, Effects, Terminal }
 
 /// Scrolling areas that are not the editor.
 @derive(Copy, Eq)
-pub enum Region { Editor, Side, Panel, Chat, Palette, Suggest, Hover, ChatInput, Tabs, Settings }
+pub enum Region { Editor, Side, Panel, Chat, Palette, Suggest, Hover, ChatInput, Tabs, Settings, Effects }
 
-pub const REGIONS: u64 = 10
+pub const REGIONS: u64 = 11
 
 pub fn Region.index(r: Region) -> u64 {
-    match r { .Editor => 0, .Side => 1, .Panel => 2, .Chat => 3, .Palette => 4, .Suggest => 5, .Hover => 6, .ChatInput => 7, .Tabs => 8, .Settings => 9 }
+    match r { .Editor => 0, .Side => 1, .Panel => 2, .Chat => 3, .Palette => 4, .Suggest => 5, .Hover => 6, .ChatInput => 7, .Tabs => 8, .Settings => 9, .Effects => 10 }
 }
 
 @derive(Copy, Eq)
@@ -221,6 +221,14 @@ pub enum Act {
     /// Puts one of a setting's choices in force.
     Set(Setting, u64)
     PickSetting(Setting)
+    /// In the Effect Map: goes to a row, opens it, follows another service, turns around, starts from another function.
+    Effect(u64)
+    EffectOpen(u64)
+    EffectPick(u64)
+    EffectUp(bool)
+    EffectRoot(str)
+    /// Opens the map of a function, or closes it.
+    EffectMap(str)
     Link(str)
 }
 
@@ -364,6 +372,8 @@ pub struct Chat {
     pub results: Vec<std.json.Value> = []
     /// Verify once the snapshot that was asked for arrives.
     pub verify_due: bool = false
+    /// How often the compiler was too busy to verify.
+    pub turned: u64 = 0
 }
 
 pub struct ToolCall {
@@ -514,11 +524,16 @@ pub struct App {
     pub sight: Option<Sight> = .None
     pub gazed: Option<(u64, u64, Pos)> = .None
     pub gaze_since: u64 = 0
+    pub effects: Effects = Effects {}
     pub known: Vec<Known> = []
     pub known_std: Vec<Known> = []
     /// The two symbol maps while they are being read.
     pub map_here: MapFeed = MapFeed {}
     pub map_std: MapFeed = MapFeed {}
+    /// Answers that didn't come last time, and how often the compiler has been asked again since.
+    pub map_lost: bool = false
+    pub check_lost: bool = false
+    pub map_tries: u64 = 0
     pub shapes: Vec<Shape> = []
     /// Every Blood file of the project, for renames, shapes and tests.
     pub sources: Vec<Saved> = []
@@ -569,6 +584,7 @@ pub struct Timers {
     pub symbols: u64 = 0
     pub hover: u64 = 0
     pub sight: u64 = 0
+    pub maps: u64 = 0
     pub search: u64 = 0
     pub complete: u64 = 0
     pub ghost: u64 = 0

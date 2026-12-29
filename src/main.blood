@@ -160,7 +160,7 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
         if menu < 0 && !quiet { menu = MenuBar.install() }
         if menu >= 0 && MenuBar.take() { a.menu_settings() }
         let _ = h.turn(mut a)
-        if !a.quitting && played && script.play(mut a, h.busy(a.now)) { a.quitting = true }
+        if !a.quitting && played && script.play(mut a, h.busy(a.now) || a.unsettled()) { a.quitting = true }
         if a.metrics_due && r.with_window(ui.app.MAIN, { mut w => a.measure(mut w) }) { a.metrics_due = false }
         if a.stale { a.refresh(); r.invalidate(ui.app.MAIN); r.wake_now() }
         if a.quitting || h.quit || !a.open_root.is_empty() { a.keep_session(); let _ = h.turn(mut a); break }

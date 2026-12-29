@@ -454,18 +454,25 @@ pub fn App.maybe_verify(mut a: App) {
     if !a.chat.verify_due { return }
     a.chat.verify_due = false
     if a.chat.changed.is_empty() || !a.settings.verify || a.tools.blood.is_empty() { a.chat.busy = false; a.chat.status = ""; return }
-    a.ask_for(.Start { job: .Verify, argv: [a.tools.blood.clone(), "--json", "check"], cwd: a.root.clone(), input: "", keep_open: false })
+    a.chat.turned = 0
+    a.run_blood(.Verify, ["--json", "check"])
 }
 
 pub fn App.on_verify(mut a: App, out: str, err: str) {
     if !a.chat.busy { return }
+    // Another question got in the way. That says nothing about the change.
+    if turned_away(out) && a.chat.turned < 5 {
+        a.chat.turned += 1
+        a.run_blood(.Verify, ["--json", if a.chat.status == "Testing" { "test" } else { "check" }])
+        return
+    }
     let v = parse_json(out)
     if v.get_view("choices") is .Some(_) { a.on_verify_tests(out); return }
     let bad = parse_check(out, a.root)
     a.put_check(bad)
     if sub_bool(v, "ok") {
         a.chat.status = "Testing"
-        a.ask_for(.Start { job: .Verify, argv: [a.tools.blood.clone(), "--json", "test"], cwd: a.root.clone(), input: "", keep_open: false })
+        a.run_blood(.Verify, ["--json", "test"])
         return
     }
     let said = ""

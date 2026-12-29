@@ -8,6 +8,6 @@ key ⏎
 wait 4000
 expect over the API
 absent BAD RESULTS
-expect 2 tests pass
+expect 3 tests pass
 expect pub fn Vec2.flip
 wait 10

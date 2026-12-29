@@ -18,9 +18,9 @@ key ⌘Z
 key ⌘Z
 key ⌘S
 wait 300
-post 3 0 1456 2464
-post 4 0 1456 2464
-post 5 0 1456 2464
+post 3 0 1456 2848
+post 4 0 1456 2848
+post 5 0 1456 2848
 wait 400
 expect Simulates a few bodies
 absent for _ in 0..10

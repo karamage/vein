@@ -1,0 +1,206 @@
+namespace vein
+
+const LOGBOOK: str = "namespace orbit\n\n/// The whole log, one entry a line.\nfn read_log(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {\n    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)\n}\n\n/// Adds an entry with the time in front.\nfn append(path: str, entry: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {\n    let old = read_log(path) ?? \"\"\n    std.sys.Fs.write_atomic(path, \"$$old$${std.sys.Clock.now()} $$entry\\n\")?\n}\n\n/// Writes an entry and says how many there are.\npub fn note(path: str, entry: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {\n    append(path, entry)?\n    read_log(path)?.lines().len()\n}\n\n/// Zero when the log can't be written.\npub fn note_quietly(path: str, entry: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {\n    try { note(path, entry)? } catch { std.sys.IoError { .. } => 0 }\n}\n\ntest \"a note ends up in the log\" {\n    provide { std.sys.MemFs, std.sys.Clock.Fixed } { assert note_quietly(\"log.txt\", \"All well\") == 1 }\n}\n"
+
+/// What `blood --json show --callers --kind calls ..` and `blood --json show ..` say about it, cut short.
+const LOG_CALLS: str = "{\"ok\":true,\"items\":[{\"target\":\"orbit.append\",\"count\":1,\"callers\":[{\"name\":\"orbit.note\",\"kind\":\"fn\",\"file\":\"src/logbook.blood\",\"line\":14,\"depth\":1}]},{\"target\":\"orbit.note\",\"count\":1,\"callers\":[{\"name\":\"orbit.note_quietly\",\"kind\":\"fn\",\"file\":\"src/logbook.blood\",\"line\":20,\"depth\":1}]},{\"target\":\"orbit.note_quietly\",\"count\":1,\"callers\":[{\"name\":\"orbit.a note ends up in the log\",\"kind\":\"test\",\"file\":\"src/logbook.blood\",\"line\":25,\"depth\":1}]},{\"target\":\"orbit.read_log\",\"count\":2,\"callers\":[{\"name\":\"orbit.append\",\"kind\":\"fn\",\"file\":\"src/logbook.blood\",\"line\":8,\"depth\":1},{\"name\":\"orbit.note\",\"kind\":\"fn\",\"file\":\"src/logbook.blood\",\"line\":14,\"depth\":1}]},{\"target\":\"std.sys.Clock\",\"count\":1,\"callers\":[{\"name\":\"orbit.append\",\"kind\":\"fn\",\"file\":\"src/logbook.blood\",\"line\":8,\"depth\":1}]},{\"target\":\"std.sys.Fs\",\"count\":2,\"callers\":[{\"name\":\"orbit.read_log\",\"kind\":\"fn\",\"file\":\"src/logbook.blood\",\"line\":3,\"depth\":1},{\"name\":\"std.fs_ops.walk_dir\",\"kind\":\"fn\",\"file\":\"std/fs_ops.blood\",\"line\":128,\"depth\":1}]},{\"target\":\"std.sys.Fs.write_atomic\",\"count\":1,\"callers\":[{\"name\":\"orbit.append\",\"kind\":\"fn\",\"file\":\"src/logbook.blood\",\"line\":8,\"depth\":1}]}]}"
+
+const LOG_TEXTS: str = "{\"ok\":true,\"items\":[{\"name\":\"std.sys.Fs\",\"text\":\"namespace std;\\n/// Files.\\npub shareable service std.sys.Fs default std.sys.SystemFs {\\n    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError };\\n    /// Says fn and fails { Nothing }.\\n    fn read_text(\\n        path: str,\\n    ) -> str fails { std.sys.IoError, std.Malformed };\\n    fn open_max() -> u64;\\n}\"},{\"name\":\"std.sys.Clock\",\"text\":\"namespace std;\\npub shareable service std.sys.Clock default std.sys.Clock.Live {\\n    fn now() -> u64;\\n}\"},{\"name\":\"std.sys.Host\",\"text\":\"namespace std;\\n/// Every machine layer.\\npub layer std.sys.Host = { std.sys.SystemFs, std.sys.Clock.Live }\"}]}"
+
+priv fn known(name: str, kind: str, sig: str) -> Known { Known { name: name.clone(), kind: kind.clone(), sig: sig.clone() } }
+
+/// An editor on the logbook, before the compiler has said anything about calls.
+priv fn log_app() -> App {
+    let a = App.new("/p", "/h", Tools { blood: "/bin/blood" })
+    a.w = 1400.0
+    a.h = 900.0
+    let ix = a.add_doc("/p/src/logbook.blood", LOGBOOK, 1)
+    a.activate(ix)
+    a.focus = .Editor
+    a.sources = [Saved { path: "/p/src/logbook.blood", text: LOGBOOK.clone() }]
+    a.known = [
+        known("orbit.read_log", "fn", "fn orbit.read_log(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError }"),
+        known("orbit.append", "fn", "fn orbit.append(path: str, entry: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }"),
+        known("orbit.note", "fn", "pub fn orbit.note(path: str, entry: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }"),
+        known("orbit.note_quietly", "fn", "pub fn orbit.note_quietly(path: str, entry: str) -> u64 needs { std.sys.Fs, std.sys.Clock }"),
+    ]
+    a.known_std = [
+        known("std.sys.Fs", "service", "pub shareable service std.sys.Fs default std.sys.SystemFs"),
+        known("std.sys.Clock", "service", "pub shareable service std.sys.Clock default std.sys.Clock.Live"),
+        known("std.sys.IoError", "struct", "pub struct std.sys.IoError"),
+        known("std.Malformed", "struct", "pub struct std.Malformed"),
+        known("std.sys.Fs.write_atomic", "fn", "pub fn std.sys.Fs.write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError }"),
+        known("std.sys.Fs.write_durable", "fn", "pub fn std.sys.Fs.write_durable(path: str) needs { std.sys.Fs }"),
+        known("std.sys.SystemFs", "layer", "pub layer std.sys.SystemFs: std.sys.Fs"),
+        known("std.sys.MemFs", "layer", "pub layer std.sys.MemFs(): std.sys.Fs, std.sys.VolumeSwap"),
+        known("std.sys.Clock.Live", "layer", "pub layer std.sys.Clock.Live: std.sys.Clock"),
+        known("std.sys.Clock.Fixed", "layer", "pub layer std.sys.Clock.Fixed: std.sys.Clock"),
+        known("std.sys.Host", "bundle", "pub layer std.sys.Host"),
+    ]
+    a
+}
+
+/// The same, on the function at `line`, with the compiler's answers in.
+priv fn logged(line: u64, col: u64) -> App {
+    let a = log_app()
+    if a.here() is .Some(ix) { a.docs[ix].buf.select(Sel.point(Pos.at(line, col))) }
+    press(mut a, "⌥⌘E")
+    a.on_ev(.Done { job: .Texts, code: 0, out: LOG_TEXTS, err: "" })
+    a.on_ev(.Done { job: .Calls, code: 0, out: LOG_CALLS, err: "" })
+    a
+}
+
+priv fn tree(a: App) -> Vec<str> { Vec.from_fn<str>(a.effects.rows.len(), { i => "${" ".repeat(a.effects.rows[i].depth)}${a.effects.rows[i].label}:${a.effects.rows[i].line + 1}" }) }
+
+test "effects: signatures are read past closures and generics" {
+    assert row_of_sig("fn a.f(g: |str| -> () needs { X }) -> u8 needs { std.sys.Fs, B } fails { E }", "needs") == ["std.sys.Fs", "B"]
+    assert row_of_sig("fn a.f(g: |str| -> () needs { X }) -> u8 fails { E }", "needs").is_empty()
+    let names: Map<str, bool> = Map.new()
+    for n in ["pty.PtySys", "std.NotFound", "std.sys.Fs"] { names.insert(n.clone(), true) }
+    assert full_name(names, "pty.Pty.kill", "PtySys") == "pty.PtySys"
+    assert full_name(names, "app.f", "NotFound") == "std.NotFound"
+    assert full_name(names, "std.Vec.map", "E") == ""
+}
+
+test "effects: calls and layers are found in the text, not in strings or comments" {
+    let code = code_of(split_lines("fn go(s: Shell) needs { S } {\n    // stop()\n    say(\"stop()\")\n    s.restop()\n    provide { S = Mine(1, 2), std.sys.Host } { s.stop() }\n}\nfn stop() {}"), 0)
+    assert code.len() == 6
+    assert call_in(code, "app.Shell.stop") == Option<(u64, u64)>.Some((4, 47))
+    assert call_in(code, "app.go") is .None
+    let said = code_of(["fn f() { g(\"$$old$${h(\"} x\", '\"')} $$$$i(1)\") } // k()"], 0)
+    for (name, there) in [("a.g", true), ("a.h", true), ("a.i", false), ("a.k", false)] { assert (call_in(said, name) is .Some(_)) == there }
+    let layers = provided_in(code)
+    assert layers.len() == 2 && layers[0].name == "Mine" && layers[1].name == "std.sys.Host"
+    assert code_of(split_lines("fn one() -> u8 needs { S } { 1 }\nfn two() {}"), 0).len() == 1
+    assert code_of(split_lines("fn one() -> u8\n    needs { S }\n    fails { E }\n{\n    1\n}\nfn two() {}"), 0).len() == 6
+}
+
+test "effects: only names the project uses are asked about" {
+    let a = log_app()
+    press(mut a, "⌥⌘E")
+    let (calls, texts) = effect_targets(a.known, a.known_std, a.sources)
+    assert calls == ["orbit.read_log", "orbit.append", "orbit.note", "orbit.note_quietly", "std.sys.Fs", "std.sys.Clock", "std.sys.Fs.write_atomic"]
+    assert texts == ["std.sys.Fs", "std.sys.Clock", "std.sys.Host"]
+}
+
+test "effects: a service is followed down to who touches it" {
+    let a = logged(16, 8)
+    assert a.effects.root == "orbit.note" && a.effects.pick == "std.sys.Fs"
+    assert tree(a) == ["append:16", "read_log:17"]
+    press(mut a, "→")
+    assert tree(a) == ["append:16", " read_log:10", " std.sys.Fs.write_atomic:11", "read_log:17"] || tree(a) == ["append:16", " read_log:10", "  Fs.read:5", " std.sys.Fs.write_atomic:11", "read_log:17"]
+    press(mut a, "←")
+    assert tree(a).len() == 2
+}
+
+test "effects: callers end where a layer is provided or an error is caught" {
+    let a = logged(3, 5)
+    press(mut a, "⇥")
+    assert a.effects.rows.any({ r => r.name == "orbit.note" && r.note == "needs it too" })
+    a.map_of("orbit.note_quietly", "")
+    assert a.effects.rows.len() == 1 && a.effects.rows[0].note == "provides it with std.sys.MemFs" && a.effects.rows[0].ends
+    a.map_of("orbit.note", "IoError")
+    assert a.effects.fault && a.effects.rows.len() == 1 && a.effects.rows[0].note == "handles it" && a.effects.rows[0].line == 21
+}
+
+test "effects: the keys of the map leave the file alone" {
+    let a = logged(16, 8)
+    for k in ["⌥↓", "⌥↓", "⇥", "→", "↓", "⌥↑"] { press(mut a, k) }
+    a.type_text("x")
+    assert a.effects.pick == "std.sys.Clock" && a.effects.up
+    assert a.here() is .Some(ix) && !a.docs[ix].buf.is_modified()
+    press(mut a, "⎋")
+    assert a.focus is .Editor
+}
+
+test "effects: functions with effects have a button above them" {
+    let lines: Vec<str> = ["fn plain() -> u64 { 1 }", "fn read() needs { std.sys.Fs } {", "}", "pub fn long(", "    a: str,", ") -> str fails { std.NotFound } {", "}", "fn say() -> str { \" needs { \" }", "pub fn none(", "    a: str,", ") {", "    fn_with(\"x\") needs {", "pub fn main() -> u8 {", "test \"t\" {"]
+    assert lens_lines(lines, "blood") == [1, 3, 12, 13]
+    assert lens_lines(lines, "text").is_empty()
+}
+
+test "effects: the button opens the map of its function and closes it" {
+    let a = logged(16, 8)
+    assert a.maps("orbit.note") && a.maps(a.at_caret())
+    a.show_effects("orbit.read_log", "")
+    assert a.maps("orbit.read_log") && !a.maps("orbit.note") && a.focus is .Effects
+    // The caret stays where it was.
+    assert a.at_caret() == "orbit.note"
+}
+
+test "effects: errors come from operations that declare them" {
+    let a = logged(4, 5)
+    a.map_of("orbit.read_log", "IoError")
+    a.turn_effects(false)
+    assert tree(a) == ["Fs.read:5"]
+    a.map_of("orbit.append", "Clock")
+    assert tree(a) == ["Clock.now:11"]
+}
+
+test "effects: a test shows its layers and what it keeps to itself" {
+    let a = logged(25, 10)
+    let items = a.effects.graph.items(a.effects.root)
+    assert items.len() == 2 && items[0].0 is .Provides && items[1].1 == "std.sys.Clock"
+    assert a.effects.rows[0].label == "provide std.sys.MemFs"
+    a.paint()
+    assert shows(a, "PROVIDES") && shows(a, "provide std.sys.MemFs")
+}
+
+test "effects: a bundle names the layer inside it" {
+    let a = log_app()
+    a.sources.push(Saved { path: "/p/src/main.blood", text: "namespace orbit\n\npub fn main() -> u8 {\n    provide { std.sys.Host } { note_quietly(\"a\", \"b\") }\n}\n" })
+    let more = LOG_CALLS.replace("{\"name\":\"orbit.a note", "{\"name\":\"orbit.main\",\"kind\":\"fn\",\"file\":\"src/main.blood\",\"line\":3},{\"name\":\"orbit.a note")
+    let g = graph_of(a.known, a.known_std, a.sources, "/p", more, LOG_TEXTS)
+    assert g.find("orbit.main") is .Some(_)
+    if g.find("orbit.main") is .Some(i) {
+        let rows = g.step(i, "std.sys.Clock", false, false, ["orbit.main"])
+        assert rows.len() == 2 && rows[0].label == "provide std.sys.Host" && rows[0].note == "with std.sys.Clock.Live" && rows[1].line == 3
+    }
+}
+
+test "effects: an answer that can't be read keeps the map there was" {
+    let a = logged(16, 8)
+    a.effects_changed(true)
+    a.on_ev(.Done { job: .Calls, code: 1, out: "{\"ok\":false,\"stage\":\"load\"}", err: "" })
+    a.on_ev(.Done { job: .Texts, code: 1, out: "", err: "" })
+    assert !a.effects.failed.is_empty() && a.effects.rows.len() == 2
+    a.paint()
+    assert shows(a, "can't read the project")
+}
+
+test "effects: a compiler that is still setting up is asked again" {
+    let a = log_app()
+    if a.here() is .Some(ix) { a.docs[ix].buf.select(Sel.point(Pos.at(16, 8))) }
+    press(mut a, "⌥⌘E")
+    let no = "{\"ok\":false,\"error\":\"query\",\"message\":\"the compiler query engine is unavailable\"}"
+    a.on_ev(.Done { job: .Calls, code: 2, out: no.clone(), err: "" })
+    a.on_ev(.Done { job: .Texts, code: 2, out: no.replace("query\"", "source\""), err: "" })
+    assert a.effects.failed.is_empty() && a.timers.maps > a.now
+    a.reqs.clear()
+    a.tick(a.timers.maps)
+    assert a.reqs.any({ r => match r { .Start { job, .. } => job is .Calls, _ => false } })
+    // The project's own map, too, and not forever.
+    for _ in 0..4 { a.on_ev(.Done { job: .MapHere, code: 2, out: "", err: "" }) }
+    assert a.effects.failed.is_empty()
+    a.on_ev(.Done { job: .MapHere, code: 2, out: "", err: "" })
+    assert !a.effects.failed.is_empty()
+}
+
+test "effects: a check that was cut off is not a refusal" {
+    let a = log_app()
+    let no = "{\"ok\":false,\"error\":\"source\",\"message\":\"source was superseded by a newer owner (pid 1, map)\"}"
+    a.chat.busy = true
+    a.chat.status = "Testing"
+    a.on_ev(.Done { job: .Verify, code: 2, out: no.clone(), err: "" })
+    assert a.chat.busy && a.chat.rounds == 0 && a.chat.turns.is_empty()
+    assert a.reqs.any({ r => match r { .Start { job, argv, .. } => job is .Verify && argv[2] == "test", _ => false } })
+    // Meanwhile nobody else asks.
+    a.on_ev(.Done { job: .Check, code: 2, out: no, err: "" })
+    assert a.project_ok is .None
+    a.reqs.clear()
+    a.tick(a.timers.maps)
+    assert !a.reqs.any({ r => match r { .Start { job, .. } => job is .Check | .MapHere | .MapStd, _ => false } }) && a.timers.maps > a.now
+    a.chat.busy = false
+    a.tick(a.timers.maps)
+    assert a.reqs.any({ r => match r { .Start { job, .. } => job is .Check, _ => false } })
+}

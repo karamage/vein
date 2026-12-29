@@ -1,0 +1,926 @@
+/// Effect Map: why a function needs a service or can fail, call by call, and whom that reaches.
+///
+/// Signatures say what each function asks for, and `blood show --callers` says who calls whom. The two
+/// together are enough: a caller that doesn't declare a service its callee needs has to provide it, and
+/// one that doesn't declare an error has to handle it, or the compiler refuses the program. The text is
+/// only read to find the line of a call and the layers in a `provide`.
+namespace vein
+
+/// A place in the text of a function.
+pub struct Spot {
+    pub name: str
+    pub line: u64
+    pub col: u64
+}
+
+/// A function, a test, a layer or a service. Only the project's own have a path.
+pub struct Node {
+    pub name: str
+    /// The name without its namespace.
+    pub label: str
+    pub kind: str = "fn"
+    pub path: str = ""
+    pub line: u64 = 0
+    pub needs: Vec<str> = []
+    pub fails: Vec<str> = []
+    pub calls: Vec<str> = []
+    pub callers: Vec<str> = []
+    /// Its lines, with strings and comments blanked out.
+    pub code: Vec<str> = []
+    /// The same lines as written.
+    pub text: Vec<str> = []
+    /// The layers its `provide`s name.
+    pub provides: Vec<Spot> = []
+}
+
+/// An operation of a service and the errors it can end in.
+pub struct Op {
+    pub service: str
+    pub name: str
+    pub fails: Vec<str>
+}
+
+pub struct Graph {
+    pub nodes: Vec<Node> = []
+    pub at: Map<str, u64> = Map.new()
+    pub ops: Vec<Op> = []
+    /// What a provided layer supplies: layer, service, and for a bundle the layer in it that does.
+    pub supplies: Vec<(str, str, str)> = []
+}
+
+/// One line of the tree.
+pub struct EffectRow {
+    /// The way here from the root, which tells apart two rows for the same function.
+    pub key: str
+    pub depth: u64 = 0
+    /// The function it is about; empty when it isn't one of the project's.
+    pub name: str = ""
+    pub label: str
+    pub kind: str
+    pub code: str = ""
+    pub note: str = ""
+    /// Whether the service or the error goes no further than this.
+    pub ends: bool = false
+    pub path: str
+    pub line: u64
+    pub col: u64 = 0
+    pub opens: bool = false
+    pub open: bool = false
+}
+
+/// What the function in the map asks for, or keeps from its callers.
+@derive(Copy, Eq)
+pub enum Group { Needs, Provides, Fails, Handles }
+
+pub fn Group.fault(g: Group) -> bool { g is .Fails | .Handles }
+
+pub struct Effects {
+    pub graph: Graph = Graph {}
+    pub ready: bool = false
+    /// Answers of the compiler still on their way, and the ones that came.
+    pub waiting: u64 = 0
+    pub calls: str = ""
+    pub texts: str = ""
+    /// The project changed since the graph was asked for.
+    pub due: bool = true
+    pub failed: str = ""
+    /// The function it is the map of, and the service or error that is followed.
+    pub root: str = ""
+    pub pick: str = ""
+    pub fault: bool = false
+    /// Towards the callers instead of the calls.
+    pub up: bool = false
+    pub open: Vec<str> = []
+    pub rows: Vec<EffectRow> = []
+    pub at: u64 = 0
+}
+
+pub const EFFECT_ICON: str = "point.3.connected.trianglepath.dotted"
+pub const EFFECT_H: f32 = 24.0
+
+// --- reading signatures ------------------------------------------------------------------------------
+
+/// What `needs { .. }` or `fails { .. }` lists. The same words among the parameters belong to closures.
+pub fn row_of_sig(sig: str, word: str) -> Vec<str> {
+    let bytes: [u8] = sig
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '(' { depth += 1 } else if c == ')' && depth > 0 { depth -= 1 }
+        if depth == 0 && c == ' ' && sig[i + 1..].starts_with("$word {") {
+            let from = i + word.len() + 3
+            let end = (try sig.find_from("}", from)).ok() ?? sig.len()
+            let out: Vec<str> = []
+            for p in split_top(sig[from..end]) { if !p.trim().is_empty() { out.push(p.trim().clone()) } }
+            return out
+        }
+        i += 1
+    }
+    []
+}
+
+/// The services after the colon in `layer X(..): A, B needs { .. }`.
+priv fn layer_row(sig: str) -> Vec<str> {
+    let bytes: [u8] = sig
+    let depth: u64 = 0
+    let out: Vec<str> = []
+    for i in 0..bytes.len() {
+        if bytes[i] == '(' { depth += 1 } else if bytes[i] == ')' && depth > 0 { depth -= 1 }
+        if depth > 0 || bytes[i] != ':' { continue }
+        let end = (try sig.find_from(" needs {", i)).ok() ?? sig.len()
+        for p in split_top(sig[i + 1..end]) { if !p.trim().is_empty() { out.push(p.trim().clone()) } }
+        break
+    }
+    out
+}
+
+pub fn last_part(name: str) -> str { match try name.rfind(".") { .Ok(i) => name[i + 1..].clone(), .Err(_) => name.clone() } }
+
+/// The full name of a type or service as `owner` writes it, or `""`.
+pub fn full_name(names: Map<str, bool>, owner: str, word: str) -> str {
+    if word.contains(".") && names.contains(word) { return word.clone() }
+    let scope = owner.clone()
+    while (try scope.rfind(".")) is .Ok(i) {
+        scope = scope[0..i].clone()
+        if names.contains("$scope.$word") { return "$scope.$word" }
+    }
+    if names.contains("std.$word") { return "std.$word" }
+    if names.contains(word) { word.clone() } else { "" }
+}
+
+/// The operations in the text of a service.
+pub fn ops_of(names: Map<str, bool>, service: str, text: str) -> Vec<Op> {
+    let out: Vec<Op> = []
+    let said = ""
+    // One operation can take several lines; the next one starts where a line says `fn` again.
+    for l in split_lines("$text\n    fn ") {
+        let t = l.trim()
+        if t.starts_with("//") { continue }
+        let head = if t.starts_with("priv fn ") { t[5..].clone() } else { t.clone() }
+        if !head.starts_with("fn") || (head.len() > 2 && head.byte(2) != ' ') { said.push(" $t"); continue }
+        if said.starts_with("fn ") {
+            let end = said.skip_bytes(3, { c => is_word(c.to_u32()) })
+            let fails: Vec<str> = []
+            for e in row_of_sig(said, "fails") { let f = full_name(names, "$service.x", e); if !f.is_empty() { fails.push(f) } }
+            out.push(Op { service: service.clone(), name: said[3..end].clone(), fails })
+        }
+        said = head
+    }
+    out
+}
+
+// --- reading functions ----------------------------------------------------------------------------------
+
+/// A line with the words of strings and comments blanked out, so that every byte keeps its column. What
+/// stands in `${..}` is code. `nest` is what the line begins inside of: 0 for a string, and for code in
+/// a string how many braces are open.
+priv fn bare_line(line: str, mut nest: Vec<u64>) -> str {
+    let out: Vec<u8> = std.bytes.of_str(line)
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        let c = out[i]
+        let next = if i + 1 < n { out[i + 1] } else { 0u8 }
+        let deep = nest.len()
+        if deep > 0 && nest[deep - 1] == 0 {
+            if c == '"' { let _ = try nest.pop(); i += 1; continue }
+            out[i] = ' '
+            if c == '$' && next == '{' { nest.push(1); i += 2; continue }
+            if (c == '\\' || (c == '$' && next == '$')) && i + 1 < n { out[i + 1] = ' '; i += 1 }
+            i += 1
+            continue
+        }
+        if c == '"' { nest.push(0) } else if c == '/' && next == '/' { for k in i..n { out[k] = ' ' }; break } else if c == '\'' {
+            // A character: '"' opens nothing.
+            let end = i + (if next == '\\' { 3 } else { 2 })
+            while end < n && end < i + 12 && out[end] != '\'' { end += 1 }
+            if end < n && out[end] == '\'' { for k in i + 1..end { out[k] = ' ' }; i = end }
+        } else if deep > 0 && c == '{' { nest[deep - 1] += 1 } else if deep > 0 && c == '}' {
+            nest[deep - 1] -= 1
+            // Back in the string.
+            if nest[deep - 1] == 0 { let _ = try nest.pop() }
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The lines of the declaration that starts at `at`, with strings and comments blanked out.
+pub fn code_of(lines: Vec<str>, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let nest: Vec<u64> = []
+    let depth: u64 = 0
+    let any = false
+    for i in at..lines.len() {
+        let l = bare_line(lines[i], mut nest)
+        let bytes: [u8] = l
+        for c in bytes { if c == '{' { depth += 1; any = true } else if c == '}' && depth > 0 { depth -= 1 } }
+        out.push(l)
+        if !any || depth > 0 { continue }
+        // The braces of `needs { .. }` close before the body has begun.
+        let next = if i + 1 < lines.len() { lines[i + 1].trim_start().clone() } else { "" }
+        if !next.starts_with("{") && !next.starts_with("needs ") && !next.starts_with("fails ") { break }
+    }
+    out
+}
+
+/// Where a call of `name` starts in `code`, counted from its first line. A call written with the whole
+/// name counts more than one on a value, since a method of another type can have the same last name.
+pub fn call_in(code: Vec<str>, name: str) -> Option<(u64, u64)> {
+    let word = last_part(name)
+    let best: Option<(u64, u64)> = .None
+    for i in 0..code.len() {
+        for h in word_hits(code[i], word) {
+            let l = code[i]
+            let end = h + word.len()
+            let after = l[end..].trim_start()
+            if !after.starts_with("(") && !after.starts_with("<") && !after.starts_with("{") { continue }
+            if l[0..h].trim_end().ends_with("fn") { continue }
+            let from = l.rskip_bytes(h, { c => is_word(c.to_u32()) || c == '.' })
+            let said = l[from..end].clone()
+            // The name of the function itself, in front of its parameters.
+            if l[0..from].trim_end().ends_with("fn") { continue }
+            if said == name || name.ends_with(".$said") { return .Some((i, from)) }
+            if best is .None && said.contains(".") { best = .Some((i, from)) }
+        }
+    }
+    best
+}
+
+/// The operations of `service` used in `code`, each where it is first used.
+priv fn ops_in(code: Vec<str>, service: str) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let word = last_part(service)
+    for i in 0..code.len() {
+        let l = code[i]
+        for h in word_hits(l, word) {
+            let end = h + word.len()
+            if end >= l.len() || l.byte(end) != '.' { continue }
+            let from = l.rskip_bytes(h, { c => is_word(c.to_u32()) || c == '.' })
+            let said = l[from..end].clone()
+            if said != service && !service.ends_with(".$said") { continue }
+            let op = l[end + 1..l.skip_bytes(end + 1, { c => is_word(c.to_u32()) })].clone()
+            if !op.is_empty() && !out.any({ s => s.name == op }) { out.push(Spot { name: op, line: i, col: from }) }
+        }
+    }
+    out
+}
+
+/// The layers in the `provide { .. }`s of `code`, as written.
+pub fn provided_in(code: Vec<str>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for i in 0..code.len() {
+        for h in word_hits(code[i], "provide") {
+            let rest = code[i][h + 7..].trim_start()
+            if !rest.starts_with("{") { continue }
+            let list = ""
+            let depth: u64 = 0
+            let k = i
+            let from = code[i].len() - rest.len()
+            while k < code.len() {
+                let l = if k == i { code[k][from..].clone() } else { code[k].clone() }
+                let bytes: [u8] = l
+                let end = l.len()
+                for j in 0..bytes.len() {
+                    if bytes[j] == '{' { depth += 1 } else if bytes[j] == '}' { depth -= 1; if depth == 0 { end = j; break } }
+                }
+                list.push(" ${l[0..end]}")
+                if depth == 0 { break }
+                k += 1
+            }
+            for p in split_top(list.trim()[1..]) {
+                // `S = L` names the layer second.
+                let s = match try p.find("=") { .Ok(e) => p[e + 1..].trim().clone(), .Err(_) => p.trim().clone() }
+                let name = s[0..s.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })].clone()
+                if !name.is_empty() { out.push(Spot { name, line: i, col: h }) }
+            }
+        }
+    }
+    out
+}
+
+// --- the graph ----------------------------------------------------------------------------------------------
+
+/// Everything that can stand in a `needs`, a `fails` or a `provide`.
+priv fn nameable(known: Vec<Known>, known_std: Vec<Known>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for k in known { if k.kind != "fn" && k.kind != "const" && k.kind != "impl" { out.insert(k.name.clone(), true) } }
+    for k in known_std { if k.kind != "fn" && k.kind != "const" && k.kind != "impl" { out.insert(k.name.clone(), true) } }
+    out
+}
+
+/// What to ask the compiler: whose callers, and whose text. Of the thousands of functions in the
+/// libraries only those matter whose name turns up in the project.
+pub fn effect_targets(known: Vec<Known>, known_std: Vec<Known>, sources: Vec<Saved>) -> (Vec<str>, Vec<str>) {
+    let words: Map<str, bool> = Map.new()
+    for s in sources {
+        let bytes: [u8] = s.text
+        let from: u64 = 0
+        for i in 0..bytes.len() {
+            if is_word(bytes[i].to_u32()) { continue }
+            let c = bytes[i]
+            if i > from && (c == '(' || c == '<' || c == '.' || c == ' ') { words.insert(s.text[from..i].clone(), true) }
+            from = i + 1
+        }
+    }
+    let calls: Vec<str> = []
+    let texts: Vec<str> = []
+    for which in 0..2 {
+        let list: [Known] = if which == 0 { known } else { known_std }
+        for k in list {
+            if k.kind == "bundle" { texts.push(k.name.clone()); continue }
+            if k.kind != "fn" && k.kind != "service" { continue }
+            if k.kind == "fn" && !k.sig.contains(" needs {") && !k.sig.contains(" fails {") { continue }
+            if !words.contains(last_part(k.name)) { continue }
+            calls.push(k.name.clone())
+            if k.kind == "service" { texts.push(k.name.clone()) }
+        }
+    }
+    (calls, texts)
+}
+
+/// The entries of an answer, which for a single name is the entry itself.
+priv fn entries(out: str) -> Vec<std.json.Value> {
+    let v = parse_json(out)
+    if v.get_view("items") is .Some(_) { list_of(sub(v, "items")) } else if v.get_view("target") is .Some(_) || v.get_view("text") is .Some(_) { [v] } else { [] }
+}
+
+priv fn Graph.node(mut g: Graph, name: str) -> u64 {
+    if g.at.get_cloned(name) is .Some(i) { return i }
+    g.nodes.push(Node { name: name.clone(), label: name.clone() })
+    g.at.insert(name.clone(), g.nodes.len() - 1)
+    g.nodes.len() - 1
+}
+
+pub fn Graph.find(g: Graph, name: str) -> Option<u64> { g.at.get_cloned(name) }
+
+/// Puts the compiler's two answers together with the signatures and the text.
+pub fn graph_of(known: Vec<Known>, known_std: Vec<Known>, sources: Vec<Saved>, root: str, calls: str, texts: str) -> Graph {
+    let g = Graph {}
+    let names = nameable(known, known_std)
+    for item in entries(calls) {
+        let to = sub_str(item, "target")
+        let t = g.node(to)
+        for c in list_of(sub(item, "callers")) {
+            let file = sub_str(c, "file")
+            // Who calls it inside the libraries is their business.
+            if file.is_empty() || file.starts_with("std/") || file.starts_with("/") { continue }
+            let from = sub_str(c, "name")
+            let i = g.node(from)
+            g.nodes[i].kind = sub_str(c, "kind")
+            g.nodes[i].path = "$root/$file"
+            g.nodes[i].line = std.num.max(sub_num(c, "line"), 1) - 1
+            if !g.nodes[i].calls.contains(to) { g.nodes[i].calls.push(to.clone()) }
+            if !g.nodes[t].callers.contains(from) { g.nodes[t].callers.push(from) }
+        }
+    }
+    for s in sources {
+        if !s.path.ends_with(".blood") { continue }
+        let lines = split_lines(s.text)
+        let ns = namespace_of(lines)
+        for i in 0..lines.len() {
+            let .Some((kind, name)) = decl_of(lines[i]) else { continue }
+            if kind != "fn" && kind != "test" { continue }
+            let k = g.node(if ns.is_empty() { name.clone() } else { "$ns.$name" })
+            g.nodes[k].label = name
+            g.nodes[k].kind = kind
+            g.nodes[k].path = s.path.clone()
+            g.nodes[k].line = i
+        }
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].path != s.path || g.nodes[i].calls.is_empty() { continue }
+            let from = g.nodes[i].line
+            g.nodes[i].code = code_of(lines, from)
+            g.nodes[i].text = Vec.from_fn<str>(g.nodes[i].code.len(), { k => lines[from + k].clone() })
+            for p in provided_in(g.nodes[i].code) {
+                let full = full_name(names, g.nodes[i].name, p.name)
+                g.nodes[i].provides.push(Spot { name: if full.is_empty() { p.name.clone() } else { full }, ..p.clone() })
+            }
+        }
+    }
+    let layers: Map<str, str> = Map.new()
+    for which in 0..2 {
+        let list: [Known] = if which == 0 { known } else { known_std }
+        for k in list {
+            if k.kind == "layer" { layers.insert(k.name.clone(), k.sig.clone()) }
+            let .Some(i) = g.find(k.name) else { continue }
+            if k.kind == "service" { g.nodes[i].kind = "service"; continue }
+            let own = !g.nodes[i].path.is_empty()
+            for n in row_of_sig(k.sig, "needs") { let f = full_name(names, k.name, n); if !f.is_empty() { g.nodes[i].needs.push(f) } else if own { g.nodes[i].needs.push(n.clone()) } }
+            // A name that stands for nothing is a type parameter: the caller's own closure fails with it.
+            for n in row_of_sig(k.sig, "fails") { let f = full_name(names, k.name, n); if !f.is_empty() { g.nodes[i].fails.push(f) } }
+        }
+    }
+    let inside: Map<str, str> = Map.new()
+    for item in entries(texts) {
+        let name = sub_str(item, "name")
+        let text = sub_str(item, "text")
+        if (try text.find("= {")) is .Ok(i) && layers.get_cloned(name) is .None && !text.contains("service ") { inside.insert(name, text[i + 3..].trim_end().trim_matches("}").clone()) } else { for o in ops_of(names, name, text) { g.ops.push(o.clone()) } }
+    }
+    for i in 0..g.nodes.len() {
+        for p in g.nodes[i].provides.clone() {
+            if g.supplies.any({ s => s.0 == p.name }) { continue }
+            for (service, by) in supplied_by(names, layers, inside, p.name, 0) { g.supplies.push((p.name.clone(), service.clone(), by.clone())) }
+        }
+    }
+    g
+}
+
+/// The services a layer, a bundle or an extern service stands in for.
+priv fn supplied_by(names: Map<str, bool>, layers: Map<str, str>, inside: Map<str, str>, name: str, deep: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if deep > 8 { return out }
+    if inside.get_cloned(name) is .Some(list) {
+        for p in split_top(list) {
+            let item = full_name(names, name, p.trim())
+            if item.is_empty() { continue }
+            for (service, by) in supplied_by(names, layers, inside, item, deep + 1) { out.push((service.clone(), if by.is_empty() { item.clone() } else { by.clone() })) }
+        }
+        return out
+    }
+    match layers.get_cloned(name) {
+        .Some(sig) => for s in layer_row(sig) { let f = full_name(names, name, s); if !f.is_empty() { out.push((f, "")) } }
+        // An extern service is provided under its own name.
+        .None => out.push((name.clone(), ""))
+    }
+    out
+}
+
+/// Whether a service or an error comes out of calling node `i`, used the way `code` uses it.
+priv fn Graph.gives(g: Graph, i: u64, code: Vec<str>, want: str, fault: bool) -> bool {
+    let n = g.nodes[i]
+    if n.kind != "service" { return if fault { n.fails.contains(want) } else { n.needs.contains(want) } }
+    if !fault { return n.name == want }
+    for s in ops_in(code, n.name) { if g.ops.any({ o => o.service == n.name && o.name == s.name && o.fails.contains(want) }) { return true } }
+    false
+}
+
+/// What a function asks for, and what the calls in it ask for that it keeps to itself.
+pub fn Graph.items(g: Graph, name: str) -> Vec<(Group, str)> {
+    let out: Vec<(Group, str)> = []
+    let .Some(i) = g.find(name) else { return out }
+    let n = g.nodes[i]
+    for s in n.needs { out.push((.Needs, s.clone())) }
+    let provides: Vec<str> = []
+    let handles: Vec<str> = []
+    for c in n.calls {
+        let .Some(k) = g.find(c) else { continue }
+        let m = g.nodes[k]
+        let needs: Vec<str> = if m.kind == "service" { [m.name.clone()] } else { m.needs.clone() }
+        for s in needs { if !n.needs.contains(s) && !provides.contains(s) { provides.push(s.clone()) } }
+        let fails = m.fails.clone()
+        if m.kind == "service" { for s in ops_in(n.code, m.name) { for o in g.ops { if o.service == m.name && o.name == s.name { for e in o.fails { fails.push(e.clone()) } } } } }
+        for e in fails { if !n.fails.contains(e) && !handles.contains(e) { handles.push(e.clone()) } }
+    }
+    for s in provides { out.push((.Provides, s.clone())) }
+    for e in n.fails { out.push((.Fails, e.clone())) }
+    for e in handles { out.push((.Handles, e.clone())) }
+    out
+}
+
+/// The rows right below node `i`. `trail` is how it was reached, so that recursion ends.
+pub fn Graph.step(g: Graph, i: u64, want: str, fault: bool, up: bool, trail: Vec<str>) -> Vec<EffectRow> {
+    let n = g.nodes[i]
+    let out: Vec<EffectRow> = []
+    let holds = if fault { n.fails.contains(want) } else { n.needs.contains(want) }
+    if !fault && !holds {
+        for p in n.provides {
+            for (layer, service, by) in g.supplies {
+                if layer != p.name || service != want { continue }
+                out.push(EffectRow { key: "provide $layer", label: "provide $layer", kind: "layer", note: if by.is_empty() { "" } else { "with $by" }, ends: true, path: n.path.clone(), line: n.line + p.line, col: p.col })
+            }
+        }
+    }
+    if up {
+        // Whoever keeps it to itself hides it from its own callers.
+        if !holds { return out }
+        for c in n.callers {
+            let .Some(k) = g.find(c) else { continue }
+            let m = g.nodes[k]
+            let (line, col) = call_in(m.code, n.name) ?? (0, 0)
+            let on = if fault { m.fails.contains(want) } else { m.needs.contains(want) }
+            let by = ""
+            for p in m.provides { for (layer, service, _) in g.supplies { if layer == p.name && service == want { by = layer.clone() } } }
+            let note = if on { if m.callers.is_empty() { "nothing calls it" } else if trail.contains(c) { "calls itself" } else if fault { "can fail with it too" } else { "needs it too" } } else if fault { if m.kind == "test" { "a test" } else { "handles it" } } else if by.is_empty() { "doesn't declare it" } else { "provides it with $by" }
+            out.push(EffectRow { key: c.clone(), name: c.clone(), label: m.label.clone(), kind: m.kind.clone(), code: said_at(m, line, col), note, ends: !on, path: m.path.clone(), line: m.line + line, col, opens: on && !m.callers.is_empty() && !trail.contains(c) })
+        }
+        return out
+    }
+    for c in n.calls {
+        let .Some(k) = g.find(c) else { continue }
+        if !g.gives(k, n.code, want, fault) { continue }
+        let m = g.nodes[k]
+        if m.kind == "service" {
+            let any = false
+            for s in ops_in(n.code, c) {
+                let op = g.ops.find_index({ o => o.service == c && o.name == s.name })
+                let .Some(x) = op else { continue }
+                if fault && !g.ops[x].fails.contains(want) { continue }
+                any = true
+                out.push(EffectRow { key: "$c.${s.name}", label: "${last_part(c)}.${s.name}", kind: "service", code: said_at(n, s.line, s.col), ends: true, path: n.path.clone(), line: n.line + s.line, col: s.col })
+            }
+            if !any { out.push(EffectRow { key: c.clone(), label: c.clone(), kind: "service", ends: true, path: n.path.clone(), line: n.line }) }
+            continue
+        }
+        let (line, col) = call_in(n.code, c) ?? (0, 0)
+        let own = !m.path.is_empty()
+        let again = c == n.name || trail.contains(c)
+        let deeper = own && !again && !g.step(k, want, fault, false, [c.clone()]).is_empty()
+        out.push(EffectRow {
+            key: c.clone()
+            name: if own { c.clone() } else { "" }
+            label: m.label.clone()
+            kind: "fn"
+            code: said_at(n, line, col)
+            note: if again { "calls itself" } else if !own { "library" } else if !deeper && !fault { "declares it, but no call in it needs it" } else { "" }
+            ends: !own
+            path: n.path.clone()
+            line: n.line + line
+            col
+            opens: deeper
+        })
+    }
+    if fault { for s in fails_in(n, want) { out.push(EffectRow { key: "fail ${s.line} ${s.col}", label: "fail", kind: "keyword", code: said_at(n, s.line, s.col), ends: true, path: n.path.clone(), line: n.line + s.line, col: s.col }) } }
+    out.sort_by { x, y => if x.kind == "layer" && y.kind != "layer" { .Less } else if y.kind == "layer" && x.kind != "layer" { .Greater } else if x.line != y.line { x.line.cmp(y.line) } else { x.col.cmp(y.col) } }
+    out
+}
+
+/// `fail` statements that can only mean `want`: they name it, or the function has no other error.
+priv fn fails_in(n: Node, want: str) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    if !n.fails.contains(want) { return out }
+    for i in 0..n.code.len() {
+        for h in word_hits(n.code[i], "fail") {
+            let rest = n.code[i][h + 4..].trim_start()
+            let named = rest[0..rest.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })].clone()
+            if named == want || (!named.is_empty() && want.ends_with(".$named")) || named.starts_with("${last_part(want)}.") || (named.starts_with(".") && n.fails.len() == 1) { out.push(Spot { name: named, line: i, col: h }) }
+        }
+    }
+    out
+}
+
+/// The code of a call, for its row.
+priv fn said_at(n: Node, line: u64, col: u64) -> str {
+    if line >= n.text.len() || (line == 0 && col == 0) { return "" }
+    // In a function on one line the call stands behind the signature.
+    if line == 0 && col < n.text[0].len() { return n.text[0][floor_at(n.text[0], col)..].trim().clone() }
+    n.text[line].trim().clone()
+}
+
+// --- asking ---------------------------------------------------------------------------------------------------------
+
+/// The function or test around a line, by its full name. Its comments count as part of it.
+pub fn function_at(lines: Vec<str>, from: u64) -> str {
+    let at = from
+    while at + 1 < lines.len() && (lines[at].starts_with("///") || lines[at].starts_with("@")) { at += 1 }
+    let i = at + 1
+    while i > 0 {
+        i -= 1
+        if i >= lines.len() || (i != at && lines[i].starts_with("}")) { return "" }
+        let .Some((kind, name)) = decl_of(lines[i]) else { continue }
+        if kind != "fn" && kind != "test" { return "" }
+        let ns = namespace_of(lines)
+        return if ns.is_empty() { name } else { "$ns.$name" }
+    }
+    ""
+}
+
+/// The function the caret is in, or "".
+pub fn App.at_caret(a: App) -> str {
+    let .Some(ix) = a.here() else { return "" }
+    if a.docs[ix].path.ends_with(".blood") { function_at(a.docs[ix].buf.lines, a.docs[ix].buf.caret().line) } else { "" }
+}
+
+/// The map on screen is that of `name`.
+pub fn App.maps(a: App, name: str) -> bool { a.panel_open && a.panel is .Effects && a.effects.root == name }
+
+/// Line `i` declares a function that needs a service or can fail, so there is a map worth opening.
+/// Asked about every declaration of a file after each key, so the cheap questions come first.
+pub fn has_effects(lines: Vec<str>, i: u64) -> bool {
+    if !lines[i].starts_with("fn ") && !lines[i].starts_with("pub fn ") && !lines[i].starts_with("priv fn ") { return false }
+    for k in i..std.num.min(i + 20, lines.len()) {
+        if names_effects(lines[k]) {
+            if !lines[k].contains("\"") { return true }
+            let nest: Vec<u64> = []
+            if names_effects(bare_line(lines[k], mut nest)) { return true }
+        }
+        // A signature of several lines ends with the one that closes its parameters.
+        if (k == i && !lines[k].ends_with("(")) || lines[k].starts_with(")") { return false }
+    }
+    false
+}
+
+/// One search rules out nearly every line.
+priv fn names_effects(line: str) -> bool { line.contains("s {") && (line.contains(" needs {") || line.contains(" fails {")) }
+
+/// Opens the map of the function at the caret, or, from inside the map, of the row that is chosen.
+pub fn App.open_effects(mut a: App) {
+    if a.focus is .Effects {
+        if a.effects.at < a.effects.rows.len() { let name = a.effects.rows[a.effects.at].name.clone(); if !name.is_empty() { a.map_of(name, "") } }
+        return
+    }
+    let .Some(ix) = a.here() else { return }
+    let b = a.docs[ix].buf
+    let name = a.at_caret()
+    if name.is_empty() { a.say("Put the caret in a function to see its Effect Map"); return }
+    let w = b.word_at(b.caret())
+    a.show_effects(name, b.slice(w.from(), w.to()))
+}
+
+pub fn App.show_effects(mut a: App, name: str, word: str) {
+    a.map_of(name, word)
+    a.panel_open = true
+    a.panel = .Effects
+    a.focus = .Effects
+}
+
+/// Shows one function. `word` is a service or an error to begin with, if it has that.
+pub fn App.map_of(mut a: App, name: str, word: str) {
+    a.effects.root = name.clone()
+    a.effects.at = 0
+    a.effects.open = []
+    a.scroll[Region.Effects.index()] = 0.0
+    a.scroll[Region.Panel.index()] = 0.0
+    if !word.is_empty() { for (group, full) in a.effects.graph.items(name) { if last_part(full) == word { a.effects.pick = full.clone(); a.effects.fault = group.fault() } } }
+    a.trace()
+    a.fill_effects()
+}
+
+/// Asks the compiler for the calls, unless what is known still holds.
+pub fn App.trace(mut a: App) {
+    a.stale = true
+    if !a.effects.due || a.effects.waiting > 0 { return }
+    if a.tools.blood.is_empty() { a.effects.failed = "The blood compiler wasn't found"; return }
+    // The symbol maps are read when a project opens. The last one to arrive comes back here.
+    if a.known.is_empty() || a.known_std.is_empty() { return }
+    let (calls, texts) = effect_targets(a.known, a.known_std, a.sources)
+    a.effects.due = false
+    a.effects.calls = ""
+    a.effects.texts = ""
+    a.effects.waiting = 2
+    let ask: Vec<str> = ["--json", "show", "--callers", "--kind", "calls"]
+    for t in calls { ask.push(t.clone()) }
+    a.run_blood(.Calls, ask)
+    let read: Vec<str> = ["--json", "show"]
+    for t in texts { read.push(t.clone()) }
+    a.run_blood(.Texts, read)
+}
+
+/// The project's symbols were read again, or couldn't be.
+pub fn App.effects_changed(mut a: App, ok: bool) {
+    if ok { a.effects.due = true; a.effects.failed = "" } else { a.effects.failed = UNREADABLE.clone() }
+    if a.panel_open && a.panel is .Effects { a.trace() }
+}
+
+const UNREADABLE: str = "The compiler can't read the project. ⇧⌘C shows why"
+
+pub fn App.on_effects(mut a: App, job: Job, out: str) {
+    if a.effects.waiting == 0 { return }
+    if job is .Calls { a.effects.calls = out.clone() } else { a.effects.texts = out.clone() }
+    a.effects.waiting -= 1
+    if a.effects.waiting > 0 { return }
+    let calls = std.mem.take(mut a.effects.calls)
+    let texts = std.mem.take(mut a.effects.texts)
+    if (turned_away(calls) || turned_away(texts)) && a.map_again() { a.effects.due = true; return }
+    // An old map says more than none.
+    if entries(calls).is_empty() { a.effects.failed = UNREADABLE.clone() } else {
+        a.effects.graph = graph_of(a.known, a.known_std, a.sources, a.root, calls, texts)
+        a.effects.ready = true
+        a.map_tries = 0
+        a.effects.failed = ""
+    }
+    a.fill_effects()
+    if a.effects.due { a.trace() }
+}
+
+// --- the tree -----------------------------------------------------------------------------------------------------------
+
+/// Lays the rows out again after anything they depend on changed.
+pub fn App.fill_effects(mut a: App) {
+    a.stale = true
+    let items = a.effects.graph.items(a.effects.root)
+    let fault = a.effects.fault
+    let pick = a.effects.pick.clone()
+    if !items.any({ x => x.1 == pick && x.0.fault() == fault }) {
+        a.effects.pick = if items.is_empty() { "" } else { items[0].1.clone() }
+        a.effects.fault = !items.is_empty() && items[0].0.fault()
+        a.effects.open = []
+    }
+    if a.effects.open.is_empty() { a.open_only("") }
+    a.effects.rows = a.effect_rows()
+    if a.effects.at >= a.effects.rows.len() { a.effects.at = 0 }
+}
+
+priv fn App.effect_rows(a: App) -> Vec<EffectRow> {
+    let out: Vec<EffectRow> = []
+    let e = a.effects
+    if e.pick.is_empty() { return out }
+    if e.graph.find(e.root) is .Some(i) { add_rows(e, i, "", 0, [e.root.clone()], mut out) }
+    out
+}
+
+priv fn add_rows(e: Effects, i: u64, under: str, depth: u64, trail: Vec<str>, mut out: Vec<EffectRow>) {
+    for r in e.graph.step(i, e.pick, e.fault, e.up, trail) {
+        if out.len() >= 2000 { return }
+        let row = r.clone()
+        row.key = "$under/${r.key}"
+        row.depth = depth
+        row.open = r.opens && e.open.contains(row.key)
+        let key = row.key.clone()
+        let open = row.open
+        out.push(row)
+        if !open { continue }
+        let .Some(k) = e.graph.find(r.name) else { continue }
+        let on = trail.clone()
+        on.push(r.name.clone())
+        add_rows(e, k, key, depth + 1, on, mut out)
+    }
+}
+
+/// Where only one row can be opened there is nothing to choose, so it opens by itself.
+priv fn App.open_only(mut a: App, under: str) {
+    let at = under.clone()
+    for _ in 0..20 {
+        let deep = std.text.count(at, "/")
+        let next = ""
+        let n: u64 = 0
+        for r in a.effect_rows() { if r.opens && !r.open && r.depth == deep && r.key.starts_with("$at/") { n += 1; next = r.key.clone() } }
+        if n != 1 { return }
+        a.effects.open.push(next.clone())
+        at = next
+    }
+}
+
+pub fn App.toggle_effect(mut a: App, i: u64) {
+    if i >= a.effects.rows.len() || !a.effects.rows[i].opens { return }
+    let key = a.effects.rows[i].key.clone()
+    a.effects.at = i
+    if a.effects.rows[i].open { a.effects.open.retain({ k => k != key && !k.starts_with("$key/") }) } else { a.effects.open.push(key.clone()); a.open_only(key) }
+    a.effects.rows = a.effect_rows()
+    a.stale = true
+}
+
+pub fn App.go_effect(mut a: App, i: u64) {
+    if i >= a.effects.rows.len() { return }
+    a.effects.at = i
+    let r = a.effects.rows[i].clone()
+    a.go(r.path, Pos.at(r.line, r.col))
+}
+
+/// Follows another service or error of the same function.
+pub fn App.pick_effect(mut a: App, i: u64) {
+    let items = a.effects.graph.items(a.effects.root)
+    if i >= items.len() { return }
+    a.effects.pick = items[i].1.clone()
+    a.effects.fault = items[i].0.fault()
+    a.effects.open = []
+    a.effects.at = 0
+    a.scroll[Region.Panel.index()] = 0.0
+    a.fill_effects()
+}
+
+pub fn App.turn_effects(mut a: App, up: bool) {
+    a.effects.up = up
+    a.effects.open = []
+    a.effects.at = 0
+    a.scroll[Region.Panel.index()] = 0.0
+    a.fill_effects()
+}
+
+/// Keys of the map. False when the key means something else.
+pub fn App.effects_key(mut a: App, key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.cmd || m.ctrl { return false }
+    let n = a.effects.rows.len()
+    let at = a.effects.at
+    match key {
+        .Up | .Down if m.opt => {
+            let items = a.effects.graph.items(a.effects.root)
+            let pick = a.effects.pick.clone()
+            let fault = a.effects.fault
+            let k = items.find_index({ x => x.1 == pick && x.0.fault() == fault }) ?? 0
+            if key is .Down { a.pick_effect(k + 1) } else if k > 0 { a.pick_effect(k - 1) }
+            return true
+        }
+        .Up => if at > 0 { a.effects.at = at - 1 }
+        .Down => if at + 1 < n { a.effects.at = at + 1 }
+        .Right => if at < n { if !a.effects.rows[at].open { a.toggle_effect(at) } else if at + 1 < n { a.effects.at = at + 1 } }
+        .Left => if at < n {
+            if a.effects.rows[at].open { a.toggle_effect(at) } else {
+                let k = at
+                while k > 0 && a.effects.rows[k].depth >= a.effects.rows[at].depth { k -= 1 }
+                if a.effects.rows[k].depth < a.effects.rows[at].depth { a.effects.at = k }
+            }
+        }
+        .Enter => { a.go_effect(at); return true }
+        .Tab => { a.turn_effects(!a.effects.up); return true }
+        .Escape => { a.focus = .Editor; return true }
+        _ => return false
+    }
+    let shown = ((a.frame().panel.h - 36.0 - EFFECT_TOP) / EFFECT_H).to_u64()
+    a.follow(.Panel, a.effects.at, EFFECT_H, std.num.max(shown, 1))
+    true
+}
+
+// --- painting -------------------------------------------------------------------------------------------------------------
+
+/// Height of the line above the tree.
+const EFFECT_TOP: f32 = 30.0
+
+pub fn App.paint_effects(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    let e = a.effects
+    if e.root.is_empty() { a.empty_note(mut c, at, "Click Effect Map above a function to see why it needs its services"); return }
+    if !e.ready { a.empty_note(mut c, at, if e.failed.is_empty() { "Reading the calls…" } else { e.failed }); return }
+    let .Some(i) = e.graph.find(e.root) else { a.empty_note(mut c, at, if !e.failed.is_empty() { e.failed } else if e.waiting > 0 { "Reading the calls…" } else { "“${last_part(e.root)}” isn't in the files as saved" }); return }
+    let n = e.graph.nodes[i]
+    let w = std.f32.clamp(at.w * 0.28, 140.0, 240.0)
+
+    // What there is to follow.
+    let left = rect(at.x, at.y, w, at.h)
+    c.layer(left, .None)
+    let items = e.graph.items(e.root)
+    let heads: u64 = 0
+    for k in 0..items.len() { if k == 0 || items[k].0 != items[k - 1].0 { heads += 1 } }
+    let content = (items.len() + heads + 1).to_f32() * EFFECT_H + 10.0
+    let off = a.offset(.Effects, content, left.h)
+    let y = left.y - off
+    let r = rect(left.x + 8.0, y, w - 16.0, EFFECT_H)
+    if c.hit(r, .At { path: n.path.clone(), line: n.line, col: 0 }) { c.fill(r, t.hover, 5.0) }
+    c.badge(t, rect(r.x + 4.0, y, 16.0, EFFECT_H), n.kind)
+    let _ = c.label(rect(r.x + 27.0, y, r.w - 32.0, EFFECT_H), n.label, T_UI_M, t.text)
+    y += EFFECT_H
+    for k in 0..items.len() {
+        let (group, full) = items[k]
+        if k == 0 || items[k - 1].0 != group {
+            let head = match group { .Needs => "NEEDS", .Provides => if n.provides.is_empty() { "NOT DECLARED" } else { "PROVIDES" }, .Fails => "FAILS WITH", .Handles => if n.kind == "test" { "ERRORS IN CALLS" } else { "HANDLES" } }
+            let _ = c.label(rect(left.x + 14.0, y + 3.0, w - 28.0, EFFECT_H - 3.0), head, T_SMALL_B, t.faint)
+            y += EFFECT_H
+        }
+        let b = rect(left.x + 8.0, y, w - 16.0, EFFECT_H)
+        let on = full == e.pick && group.fault() == e.fault
+        let hot = c.hit(b, .EffectPick(k))
+        if on { c.fill(b, t.active, 5.0) } else if hot { c.fill(b, t.hover, 5.0) }
+        let word = last_part(full)
+        let lw = c.label(rect(b.x + 14.0, y, b.w - 20.0, EFFECT_H), word, T_UI, if on { t.text } else { t.text.with_alpha(0.82) })
+        if full.len() > word.len() { let _ = c.label(rect(b.x + 22.0 + lw, y, b.w - lw - 28.0, EFFECT_H), full[0..full.len() - word.len() - 1].clone(), T_SMALL, t.faint) }
+        y += EFFECT_H
+    }
+    c.scrollbar(t, left, .Effects, content, off)
+
+    // The way there.
+    let right = rect(at.x + w, at.y, at.w - w, at.h)
+    c.layer(right, .None)
+    c.vline(right.x, right.y, right.h)
+    if items.is_empty() { a.empty_note(mut c, right, "${n.label} needs no services and can't fail"); return }
+    let x = right.x + 10.0
+    x += c.button(t, x, right.y + 2.0, 21.0, "arrow.down.right", if e.fault { "Where it comes from" } else { "Why it is needed" }, .EffectUp(false), if e.up { .Plain } else { .Soft }) + 4.0
+    x += c.button(t, x, right.y + 2.0, 21.0, "arrow.up.left", "Who it reaches", .EffectUp(true), if e.up { .Soft } else { .Plain }) + 10.0
+    let (said, ink) = if !e.failed.is_empty() { (e.failed.clone(), t.bad) } else if e.waiting > 0 { ("Reading the calls…", t.dim) } else if a.project_ok == Option<bool>.Some(false) { ("The project has errors, so calls may be missing", t.warn) } else if a.docs.any({ d => d.path.ends_with(".blood") && d.buf.is_modified() }) { ("From the files as saved", t.dim) } else { ("", t.dim) }
+    let room = right.x + right.w - 14.0 - x
+    if !said.is_empty() && room > 60.0 { let _ = c.label_right(rect(x, right.y, room, 25.0), c.elide(said, T_SMALL, room), T_SMALL, ink) }
+
+    let list = rect(right.x + 1.0, right.y + EFFECT_TOP, right.w - 1.0, right.h - EFFECT_TOP)
+    c.layer(list, .None)
+    if e.rows.is_empty() { a.empty_note(mut c, list, a.no_effect(n)); return }
+    let tall = e.rows.len().to_f32() * EFFECT_H + 8.0
+    let down = a.offset(.Panel, tall, list.h)
+    for k in 0..e.rows.len() {
+        let y = list.y + k.to_f32() * EFFECT_H - down
+        if y < list.y - EFFECT_H || y > list.y + list.h { continue }
+        let r = e.rows[k]
+        let b = rect(list.x + 6.0, y, list.w - 18.0, EFFECT_H)
+        let hot = c.hit(b, .Effect(k))
+        let over = hot || inside(overlap(b, list), c.mouse_x, c.mouse_y)
+        if k == e.at && a.focus is .Effects { c.fill(b, t.active, 5.0) } else if over { c.fill(b, t.hover, 5.0) }
+        let x = list.x + 10.0 + r.depth.to_f32() * 16.0
+        for d in 0..r.depth { c.vline(list.x + 18.0 + d.to_f32() * 16.0, y, EFFECT_H) }
+        if r.opens {
+            let g = rect(x, y, 16.0, EFFECT_H)
+            let _ = c.hit(g, .EffectOpen(k))
+            c.icon(g, if r.open { "chevron.down" } else { "chevron.right" }, 7.5, t.dim)
+        }
+        c.badge(t, rect(x + 18.0, y, 16.0, EFFECT_H), r.kind)
+        let place = "${a.short(r.path)}:${r.line + 1}"
+        let pw = c.width(place, T_SMALL)
+        let end = b.x + b.w - 8.0
+        let edge = end - pw - 14.0
+        if over && !r.name.is_empty() && r.name != e.root { c.tool(t, rect(edge - 18.0, y + 1.0, 22.0, 22.0), "scope", .EffectRoot(r.name.clone()), false); edge -= 24.0 }
+        let _ = c.label_right(rect(b.x, y, end - b.x, EFFECT_H), place, T_SMALL, t.faint)
+        let lx = x + 41.0
+        if edge - lx < 20.0 { continue }
+        lx += c.label(rect(lx, y, edge - lx, EFFECT_H), r.label, T_UI, t.text) + 10.0
+        if !r.note.is_empty() && edge - lx > 40.0 { lx += c.label(rect(lx, y, edge - lx, EFFECT_H), r.note, T_SMALL, if r.ends && e.up || r.kind == "layer" { t.good } else { t.dim }) + 10.0 }
+        if !r.code.is_empty() && edge - lx > 60.0 { let _ = c.label(rect(lx, y, edge - lx, EFFECT_H), r.code, Type { face: ui.FACE_MONO, pt: 11.0 }, t.faint) }
+    }
+    c.scrollbar(t, list, .Panel, tall, down)
+}
+
+/// Why the tree is empty.
+priv fn App.no_effect(a: App, n: Node) -> str {
+    let e = a.effects
+    let word = last_part(e.pick)
+    let holds = if e.fault { n.fails.contains(e.pick) } else { n.needs.contains(e.pick) }
+    if e.up { return if holds { "Nothing in the project calls ${n.label}" } else { "$word ends here: callers of ${n.label} don't see it" } }
+    if e.fault { "No call and no `fail` here names it. `?` on a Result raises errors too" } else { "The signature asks for $word, but no call in here needs it" }
+}

@@ -306,6 +306,9 @@ priv fn App.paint_crumbs(a: App, mut c: Canvas, at: ui.Rect) {
         x += c.label(rect(x, at.y, at.w, at.h), s.name, T_SMALL, t.dim)
         depth += 1
     }
+    // For when the declaration, which has the button above it, is out of sight.
+    let name = if d.kind is .Compare { "" } else { a.at_caret() }
+    if !name.is_empty() { let on = a.maps(name); c.tool(t, rect(x + 6.0, at.y + 2.0, 22.0, 21.0), EFFECT_ICON, .EffectMap(name), on) }
     if d.conflict {
         let w = c.width("Changed on disk. Saving will overwrite it", T_SMALL)
         let _ = c.label(rect(at.x + at.w - w - 14.0, at.y, w + 2.0, at.h), "Changed on disk. Saving will overwrite it", T_SMALL, t.warn)

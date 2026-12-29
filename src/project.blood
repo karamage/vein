@@ -71,6 +71,9 @@ pub fn parse_refusal(text: str, root: str) -> Option<Diag> {
     .Some(Diag { path: if file.starts_with("/") { file } else { "$root/$file" }, from, to: Pos.at(from.line, from.col + 1), severity: .Error, code, text: said })
 }
 
+/// No answer at all: the compiler was still setting itself up, or a file was saved under its hands.
+pub fn turned_away(out: str) -> bool { out.len() < 1000 && has(["query", "source"], sub_str(parse_json(out), "error")) }
+
 /// The refusals in `blood --json check`.
 pub fn parse_check(out: str, root: str) -> Vec<Diag> {
     let found: Vec<Diag> = []

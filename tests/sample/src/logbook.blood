@@ -1,0 +1,27 @@
+namespace orbit
+
+/// The whole log, one entry a line.
+fn read_log(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+}
+
+/// Adds an entry with the time in front.
+fn append(path: str, entry: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let old = read_log(path) ?? ""
+    std.sys.Fs.write_atomic(path, "$old${std.sys.Clock.now()} $entry\n")?
+}
+
+/// Writes an entry and says how many there are.
+pub fn note(path: str, entry: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    append(path, entry)?
+    read_log(path)?.lines().len()
+}
+
+/// Zero when the log can't be written.
+pub fn note_quietly(path: str, entry: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    try { note(path, entry)? } catch { std.sys.IoError { .. } => 0 }
+}
+
+test "a note ends up in the log" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { assert note_quietly("log.txt", "All well") == 1 }
+}

@@ -114,15 +114,15 @@ priv fn Doc.clone_shell(d: Doc) -> Shell {
     Shell { hunks: Vec.from_fn<u64>(d.hunks.len(), { i => i }), ghost_line, ghost_len }
 }
 
-/// Lines that get a "Run" above them: `main` and the tests.
+/// Lines that get buttons above them: `main`, the tests, and functions with an Effect Map.
 pub fn lens_lines(lines: Vec<str>, lang: str) -> Vec<u64> {
     let out: Vec<u64> = []
     if lang != "blood" { return out }
     for i in 0..lines.len() {
         // Nearly every line is ruled out by its first letter.
         let bytes: [u8] = lines[i]
-        if bytes.len() < 6 || (bytes[0] != 'p' && bytes[0] != 't') { continue }
-        if lines[i].starts_with("pub fn main(") || lines[i].starts_with("test \"") { out.push(i) }
+        if bytes.len() < 6 || (bytes[0] != 'p' && bytes[0] != 't' && bytes[0] != 'f') { continue }
+        if lines[i].starts_with("pub fn main(") || lines[i].starts_with("test \"") || has_effects(lines, i) { out.push(i) }
     }
     out
 }

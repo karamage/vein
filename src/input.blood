@@ -177,8 +177,10 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     if key is .Space && !m.cmd && !m.ctrl { a.suggest = .None; a.type_text(" "); return }
     if a.focus is .Term && !m.cmd && c != "⌃`" { a.term_key(key, m); return }
     if a.focus is .Term && c == "⌘K" { a.ask_for(.TermSend { bytes: "\x0c" }); return }
+    // ⌥↑ and ⌥↓ would move lines of the file behind it.
+    if a.focus is .Effects && a.effects_key(key, m) { return }
     if a.keys.get_cloned(c) is .Some(cmd) {
-        let field = !(a.focus is .Editor | .Tree | .Term)
+        let field = !(a.focus is .Editor | .Tree | .Term | .Effects)
         // A few commands mean something else, or nothing, inside a text box.
         let local = field && (cmd is .Undo | .Redo | .SelectAll | .Hover)
         let review = match a.here() { .Some(ix) => a.docs[ix].before is .Some(_), .None => false }
@@ -188,6 +190,7 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     match a.focus {
         .Editor => a.editor_key(key, m)
         .Tree => a.tree_key(key)
+        .Effects => ()
         _ => a.field_key(key, m)
     }
 }
@@ -247,7 +250,7 @@ priv fn App.overlay_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) -> bool {
 }
 
 /// Keeps row `i` of a list inside its window of `shown` rows.
-priv fn App.follow(mut a: App, r: Region, i: u64, h: f32, shown: u64) {
+pub fn App.follow(mut a: App, r: Region, i: u64, h: f32, shown: u64) {
     let k = r.index()
     let y = i.to_f32() * h
     let room = shown.to_f32() * h
@@ -411,6 +414,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .Problems => a.show_panel(.Problems)
         .Output => a.show_panel(.Output)
         .Tests => a.show_panel(.Tests)
+        .Effects => a.open_effects()
         .Terminal => if a.panel_open && a.panel is .Terminal && a.focus is .Term { a.panel_open = false; a.focus = .Editor } else { a.open_terminal() }
         .NewTerminal => { a.ask_for(.TermStop); a.term_on = false; a.open_terminal() }
         .ZoomIn => a.choose(.TextSize, 1)
@@ -644,7 +648,7 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Tab(id) => if a.doc_ix(id) is .Some(ix) { a.activate(ix); if clicks > 1 { a.docs[ix].preview = false }; a.focus = .Editor }
         .CloseTab(id) => a.close_doc(id)
         .Side(s) => { a.show_side(s); if s is .Search { a.focus = .Search } }
-        .Panel(t) => if t is .Terminal { a.open_terminal() } else { a.panel = t; a.scroll[Region.Panel.index()] = 0.0 }
+        .Panel(t) => if t is .Terminal { a.open_terminal() } else if t is .Effects && a.effects.root.is_empty() { a.panel = t; a.open_effects() } else if t is .Effects { a.panel = t; a.focus = .Effects; a.trace() } else { a.panel = t; a.scroll[Region.Panel.index()] = 0.0 }
         .Grab(g) => a.start_grab(g, x, y, m, clicks)
         .Pick(i) => a.accept_pick(i)
         .Suggest(i) => if a.here() is .Some(ix) { a.take_suggestion(ix, i) }
@@ -675,6 +679,12 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Dismiss => { a.focus = if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None }
         .Set(s, i) => { a.press_setting(s); a.choose(s, i) }
         .PickSetting(s) => a.press_setting(s)
+        .Effect(i) => a.go_effect(i)
+        .EffectOpen(i) => { a.focus = .Effects; a.toggle_effect(i) }
+        .EffectPick(i) => { a.focus = .Effects; a.pick_effect(i) }
+        .EffectUp(up) => { a.focus = .Effects; a.turn_effects(up) }
+        .EffectRoot(name) => { a.focus = .Effects; a.map_of(name, "") }
+        .EffectMap(name) => if a.maps(name) { a.panel_open = false; a.focus = .Editor } else { a.show_effects(name, "") }
         .Link(u) => a.ask_for(.Reveal { path: u })
     }
 }

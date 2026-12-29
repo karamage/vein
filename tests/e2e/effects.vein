@@ -1,0 +1,76 @@
+# Why a function needs a service, whom that reaches, and where an error ends, as the real compiler tells it.
+wait 900
+open src/logbook.blood 16 6
+wait 300
+key ⌥⌘E
+wait 2500
+expect NEEDS
+expect FAILS WITH
+expect append(path, entry)?
+expect src/logbook.blood:16
+absent src/logbook.blood:5
+key ↓
+key →
+expect Fs.read
+expect src/logbook.blood:5
+key ⏎
+wait 100
+expect Ln 17, Col 5
+# The button above a function opens its map, wherever the caret is, and closes it.
+key ⌘J
+absent NEEDS
+click 360 188
+expect NEEDS
+expect src/logbook.blood:5
+click 360 188
+absent NEEDS
+# The one next to the name of the function around the caret does the same.
+click 446 100
+expect src/logbook.blood:16
+# Clock is reached from inside a string.
+open src/logbook.blood 9 50
+wait 200
+key ⌥⌘E
+key ⌥↓
+expect Clock.now
+# Towards the callers it ends in the test that provides a layer.
+key ⇥
+expect needs it too
+expect provides it with std.sys.Clock.Fixed
+# The error is caught before that.
+key ⌥↓
+expect can fail with it too
+expect handles it
+# The test itself, with the layers it names.
+open src/logbook.blood 26 10
+wait 200
+key ⌥⌘E
+key ⇥
+expect PROVIDES
+expect provide std.sys.MemFs
+# A bundle says which layer in it does the work.
+open src/main.blood 43 10
+wait 200
+key ⌥⌘E
+expect provide std.sys.Host
+expect with std.sys.SystemStdio
+key ⎋
+open src/vec2.blood 11 5
+wait 200
+key ⌥⌘E
+expect needs no services and can't fail
+absent From the files as saved
+# A saved edit is followed by a new map.
+key ⎋
+open src/logbook.blood 28 1
+wait 200
+type fn late() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+key ⌥⌘E
+expect isn't in the files as saved
+key ⎋
+key ⌘S
+wait 2500
+expect src/logbook.blood:28
+key ⏎
+type x
+expect From the files as saved

@@ -53,8 +53,29 @@ pub fn App.run_blood(mut a: App, job: Job, args: Vec<str>) {
 
 /// Asks for the project's symbols again. An answer still on its way is dropped, half read or not.
 priv fn App.map_project(mut a: App) {
+    a.map_tries = 0
     a.map_here = MapFeed {}
     a.run_blood(.MapHere, ["--json", "map", "--all", "**"])
+}
+
+/// The compiler turns a question away while it sets itself up for a project it has never seen, and when
+/// another one comes right after a file was saved. Vein asks several things at once, so both happen.
+/// False when it has been asked often enough.
+pub fn App.map_again(mut a: App) -> bool {
+    if a.map_tries >= 5 { return false }
+    a.map_tries += 1
+    a.timers.maps = a.after(600)
+    true
+}
+
+/// Asks again for whatever is missing.
+priv fn App.read_maps(mut a: App) {
+    // The latest question wins, and the agent's change is being checked.
+    if a.chat.busy && (a.chat.status == "Checking" || a.chat.status == "Testing") { a.timers.maps = a.after(600); return }
+    if a.check_lost { a.check_lost = false; a.run_blood(.Check, ["--json", "check"]) }
+    if a.map_lost { a.map_here = MapFeed {}; a.run_blood(.MapHere, ["--json", "map", "--all", "**"]) }
+    if a.known_std.is_empty() { a.map_std = MapFeed {}; a.run_blood(.MapStd, ["--json", "map", "--all", "std.**"]) }
+    if a.panel_open && a.panel is .Effects { a.trace() }
 }
 
 pub fn App.git_refresh(mut a: App) {
@@ -185,6 +206,7 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
         }
         .Task => a.on_task_done(code, out, err)
         .Check => {
+            if turned_away(out) && a.map_again() { a.check_lost = true; return }
             a.put_check(parse_check(out, a.root))
             let v = parse_json(out)
             if v.is_object() { a.project_ok = .Some(sub_bool(v, "ok")) }
@@ -225,12 +247,13 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
             a.search.found = parse_grep(out, a.search.asked, a.search.exact || a.search.regex, a.root)
             if code == 2 { a.say(err.trim()) }
         }
-        .MapStd => { let m = std.mem.replace(mut a.map_std, MapFeed {}); if code == 0 { a.known_std = m.found } }
-        .MapHere => { let m = std.mem.replace(mut a.map_here, MapFeed {}); if code == 0 && !m.found.is_empty() { a.known = m.found } }
+        .MapStd => { let m = std.mem.replace(mut a.map_std, MapFeed {}); if code == 0 && !m.found.is_empty() { a.known_std = m.found; a.effects_changed(true) } else { let _ = a.map_again() } }
+        .MapHere => { let m = std.mem.replace(mut a.map_here, MapFeed {}); let ok = code == 0 && !m.found.is_empty(); a.map_lost = !ok; if ok { a.known = m.found }; if ok || !a.map_again() { a.effects_changed(ok) } }
         .Guide => if code == 0 { a.guide = out.clone() }
         // Closing the window without choosing is an error to osascript and nothing to us.
         .Choose => if code == 0 && !out.trim().is_empty() { a.open_folder(out.trim()) }
         .Callers => a.on_callers(out)
+        .Calls | .Texts => a.on_effects(job, out)
         .Verify => a.on_verify(out, err)
         .Tool => a.tool_done(code == 0, if err.is_empty() { out.clone() } else { "$out\n$err" })
         .Agent | .Inline | .Tab | .Message => a.on_ai_exit(job, code, err)
@@ -795,6 +818,7 @@ pub fn App.tick(mut a: App, now: u64) {
     if t.tree != 0 && t.tree <= now { a.timers.tree = 0; a.ask_for(.Tree) }
     if t.session != 0 && t.session <= now { a.timers.session = 0; a.keep_session() }
     if t.sight != 0 && t.sight <= now { a.timers.sight = 0; a.look() }
+    if t.maps != 0 && t.maps <= now { a.timers.maps = 0; a.read_maps() }
     if t.hover != 0 && t.hover <= now { a.timers.hover = 0; a.hover_now() }
     if !a.toast.is_empty() && a.toast_until <= now { a.toast = ""; a.stale = true }
     // While the agent works its dots and seconds move on, and nothing else has to be drawn for them.
@@ -811,7 +835,7 @@ pub fn App.nap(a: App) -> u64 {
     // With the focus elsewhere only the check for changed files is left.
     let until = a.now + (if a.focused && !a.resting() { 530 - (a.now - a.typed_at) / MS % 530 + 1 } else { 1000 }) * MS
     let t = a.timers
-    for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, t.sight, a.toast_until] {
+    for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, t.sight, t.maps, a.toast_until] {
         if due > a.now && due < until { until = due }
     }
     std.num.max((until - a.now) / MS, 5)

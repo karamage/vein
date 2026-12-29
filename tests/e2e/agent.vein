@@ -6,7 +6,7 @@ type Add a unit method to Vec2
 key ⏎
 wait 4000
 expect The compiler refused 1 definition
-expect 3 tests pass
+expect 4 tests pass
 expect 1 file changed
 expect Vec2.unit
 key ⌘1

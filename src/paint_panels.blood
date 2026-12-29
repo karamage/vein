@@ -6,7 +6,7 @@ pub fn App.paint_panel(a: App, mut c: Canvas, at: ui.Rect) {
     c.layer(at, .Some(t.panel))
     let bad: u64 = 0
     for r in a.tests { if r.state == "fail" { bad += 1 } }
-    let tabs: [(Tab, str, u64); 4] = [(.Problems, "Problems", a.diags.len()), (.Output, "Output", 0), (.Tests, "Tests", bad), (.Terminal, "Terminal", 0)]
+    let tabs: [(Tab, str, u64); 5] = [(.Problems, "Problems", a.diags.len()), (.Output, "Output", 0), (.Tests, "Tests", bad), (.Effects, "Effects", 0), (.Terminal, "Terminal", 0)]
     let x = at.x + 8.0
     for (tab, name, n) in tabs {
         let on = a.panel == tab
@@ -28,7 +28,7 @@ pub fn App.paint_panel(a: App, mut c: Canvas, at: ui.Rect) {
         .Problems => c.tool(t, rect(r - 28.0, at.y + 6.0, 24.0, 24.0), "arrow.clockwise", .Do(.Check), false)
         .Tests => c.tool(t, rect(r - 28.0, at.y + 6.0, 24.0, 24.0), "play", .Do(.Test), false)
         .Terminal => c.tool(t, rect(r - 28.0, at.y + 6.0, 24.0, 24.0), "arrow.clockwise", .Do(.NewTerminal), false)
-        .Output => ()
+        .Output | .Effects => ()
     }
     let body = rect(at.x, at.y + 36.0, at.w, at.h - 36.0)
     c.layer(body, .None)
@@ -36,11 +36,12 @@ pub fn App.paint_panel(a: App, mut c: Canvas, at: ui.Rect) {
         .Problems => a.paint_problems(mut c, body)
         .Output => a.paint_output(mut c, body)
         .Tests => a.paint_tests(mut c, body)
+        .Effects => a.paint_effects(mut c, body)
         .Terminal => a.paint_terminal(mut c, body)
     }
 }
 
-priv fn App.empty_note(a: App, mut c: Canvas, at: ui.Rect, text: str) { let _ = c.label(rect(at.x + 18.0, at.y + 4.0, at.w - 36.0, 24.0), text, T_UI, a.theme.dim) }
+pub fn App.empty_note(a: App, mut c: Canvas, at: ui.Rect, text: str) { let _ = c.label(rect(at.x + 18.0, at.y + 4.0, at.w - 36.0, 24.0), text, T_UI, a.theme.dim) }
 
 priv fn App.paint_problems(a: App, mut c: Canvas, at: ui.Rect) {
     let t = a.theme
