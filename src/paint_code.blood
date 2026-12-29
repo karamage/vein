@@ -83,8 +83,9 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
     let first = a.row_at(ix, off)
     let last = a.row_at(ix, off + e.h) + 1
     let main = d.buf.main()
-    let caret = main.caret
+    let caret = a.cursor(ix)
     let mine = a.focus is .Editor
+    let block = a.vim_commands()
     c.layer(e, .Some(t.editor))
     let _ = c.hit(e, .Editor, .Beam)
     let over_gutter = c.hit(rect(e.x, e.y, gutter - 18.0, e.h), .Gutter, .Arrow) || (c.mouse_x >= e.x && c.mouse_x < e.x + gutter && inside(e, c.mouse_x, c.mouse_y))
@@ -242,12 +243,18 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
             let room = e.x + e.w - at - 24.0
             if room > 80.0 { let _ = c.label(rect(at, y, room, lh), first_line(x.text), Type { face: FACE_MONO_ITALIC, pt: pt - 1.0 }, ink.with_alpha(0.85)) }
         }
-        for s in sels {
-            let p = s.caret
+        for k in 0..sels.len() {
+            let s = sels[k]
+            let p = if !block { s.caret } else if k + 1 == sels.len() { caret } else { caret_cell(d.buf, s) }
             if p.line != row.line || p.col < row.from || p.col > row.to || (p.col == row.to && r != row_of(d.rows, p)) { continue }
             let at = cell_x(cx, a.cell, line, p.col, zero) + (if composing { shift } else { 0.0 })
             if p == caret { c.ime = rect(cell_x(cx, a.cell, line, p.col, zero), y, 1.0, lh) }
-            if mine && a.focused && a.caret_on { c.fill(rect(at - 1.0, y + 1.0, 2.0, lh - 2.0), t.blood) } else if mine && !a.focused { c.fill(rect(at - 1.0, y + 1.0, 1.0, lh - 2.0), t.faint) }
+            if block {
+                // On a character and not between two; it doesn't blink, so it's easy to follow.
+                let next = if p.col < line.len() { cell_x(cx, a.cell, line, line.next_grapheme(p.col), zero) } else { at + a.cell }
+                let box = rect(at, y + 1.0, std.f32.max(next - at, a.cell), lh - 2.0)
+                if a.focused { c.fill(box, t.blood.with_alpha(0.6), 1.0) } else { c.outline(box, ui.Color.clear(), t.faint, 1.0) }
+            } else if mine && a.focused && a.caret_on { c.fill(rect(at - 1.0, y + 1.0, 2.0, lh - 2.0), t.blood) } else if mine && !a.focused { c.fill(rect(at - 1.0, y + 1.0, 1.0, lh - 2.0), t.faint) }
         }
     }
     a.paint_sticky(mut c, e, ix, first)

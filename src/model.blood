@@ -222,7 +222,7 @@ pub enum Act {
 // --- palette and suggestions -----------------------------------------------------------------------
 
 @derive(Copy, Eq)
-pub enum PaletteKind { Files, Commands, Symbols, ProjectSymbols, Line, Mention, Folder, NewFile }
+pub enum PaletteKind { Files, Commands, Symbols, ProjectSymbols, Line, Mention, Folder, NewFile, Ex }
 
 pub enum PickAct { Run(Cmd), Go { path: str, line: u64, col: u64 }, Mention(str), Folder(str), Finder }
 
@@ -391,6 +391,7 @@ pub struct Settings {
     pub ai_tab: bool = false
     pub verify: bool = true
     pub wrap: bool = false
+    pub vim: bool = false
 }
 
 pub struct Find {
@@ -401,6 +402,8 @@ pub struct Find {
     pub hits: Vec<Sel> = []
     pub at: u64 = 0
     pub exact: bool = false
+    /// Only whole words, in their own case: what `*` looks for in Vim mode.
+    pub whole: bool = false
 }
 
 pub struct ProjectSearch {
@@ -467,6 +470,7 @@ pub struct App {
     /// Files waiting for their last committed text, one `git show` at a time.
     pub heads: Vec<str> = []
     pub word_was: Option<WordWas> = .None
+    pub vim: Vim = Vim {}
 
     pub tree: Vec<Entry> = []
     pub open_dirs: Vec<str> = []

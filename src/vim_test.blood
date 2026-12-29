@@ -1,0 +1,303 @@
+namespace vein
+
+/// One file in Vim mode, with the caret where the text has a `‸`.
+priv fn vim_app(marked: str) -> App {
+    let at = (try marked.find("‸")).ok() ?? 0
+    let a = app_with(marked.replace("‸", ""))
+    a.settings.vim = true
+    a.docs[0].buf.select(Sel.point(end_of(Pos {}, marked[0..at])))
+    a.lay_out(0)
+    a
+}
+
+/// Presses keys the way the window delivers them. `⌃` goes with the key after it.
+priv fn vim_play(mut a: App, keys: str) {
+    let ctrl = false
+    for c in keys.chars() {
+        let k = std.text.from_scalar(c)
+        if k == "⌃" { ctrl = true; continue }
+        if ctrl { press(mut a, "⌃${std.text.upper(k)}") } else if k == " " { a.key(.Space, ui.Mods {}) } else if k == "⎋" || k == "⏎" || k == "⌫" || k == "⇥" { press(mut a, k) } else { a.type_text(k) }
+        ctrl = false
+    }
+}
+
+priv fn vim_shown(a: App) -> str {
+    let b = a.docs[0].buf
+    let p = a.cursor(0)
+    "${b.slice(Pos {}, p)}‸${b.slice(p, b.end())}"
+}
+
+/// What a file looks like after some keys.
+priv fn vi(marked: str, keys: str) -> str {
+    let a = vim_app(marked)
+    vim_play(mut a, keys)
+    vim_shown(a)
+}
+
+test "vim: motions" {
+    assert vi("‸one two", "w") == "one ‸two"
+    assert vi("‸one two.x", "2wh") == "one tw‸o.x"
+    assert vi("‸one-two three", "W") == "one-two ‸three"
+    assert vi("one t‸wo", "b") == "one ‸two"
+    assert vi("‸one two", "ee") == "one tw‸o"
+    assert vi("one ‸two", "ge") == "on‸e two"
+    assert vi("  a‸b", "0") == "‸  ab"
+    assert vi("  a‸b", "^") == "  ‸ab"
+    assert vi("‸abc\nabcdef", "$$j") == "abc\nabcde‸f"
+    assert vi("abc‸d\nx\nabcd", "jj") == "abcd\nx\nabc‸d"
+    assert vi("‸a\nb\nc", "G") == "a\nb\n‸c"
+    assert vi("a\nb\n‸c", "gg") == "‸a\nb\nc"
+    assert vi("‸a\nb\nc", "2G") == "a\n‸b\nc"
+    assert vi("‸f(a, b)", "%") == "f(a, b‸)"
+    assert vi("‸a, b, c", "f,;") == "a, b‸, c"
+    assert vi("‸a, b, c", "t,;") == "a, ‸b, c"
+    assert vi("a, b, ‸c", "F,;,") == "a, b‸, c"
+    assert vi("‸a\nb\n\nc", "}") == "a\nb\n‸\nc"
+    assert vi("‸日本 語", "l l") == "日本 ‸語"
+    assert vi("ab‸cd\n日本語", "j") == "abcd\n日‸本語"
+}
+
+test "vim: operators take motions, counts and text objects" {
+    assert vi("‸one two", "dw") == "‸two"
+    assert vi("one ‸two\nthree", "dw") == "one‸ \nthree"
+    assert vi("‸one two three", "d2w") == "‸three"
+    assert vi("‸a\nb\nc\nd", "2dd") == "‸c\nd"
+    assert vi("a\n‸b", "dd") == "‸a"
+    assert vi("‸a\nb\nc", "dj") == "‸c"
+    assert vi("‸a\nb", "3dk") == "‸a\nb"
+    assert vi("one ‸two", "D") == "one‸ "
+    assert vi("f(on‸e, two)", "di(") == "f(‸)"
+    assert vi("f(on‸e, [two])", "da(") == "‸f"
+    assert vi("f(one, [t‸wo])", "2di(") == "f(one, [t‸wo])"
+    assert vi("a \"b ‸c\" d", "di\"") == "a \"‸\" d"
+    assert vi("one t‸wo three", "daw") == "one ‸three"
+    assert vi("a {\n    b‸\n    c\n}", "di{") == "a {\n‸}"
+    assert vi("a\n‸b\n\nc", "dap") == "‸c"
+    assert vi("‸one two", "gUw") == "‸ONE two"
+    assert vi("‸One", "g~~") == "‸oNE"
+    assert vi("‸a\nb", ">j") == "    ‸a\n    b"
+    assert vi("    ‸a", "<<") == "‸a"
+    assert vi("‸a\nb", "gcj") == "‸// a\n// b"
+}
+
+test "vim: typing starts and ends where it should" {
+    assert vi("o‸ne", "iX⎋") == "o‸Xne"
+    assert vi("o‸ne", "aX⎋") == "on‸Xe"
+    assert vi("  o‸ne", "IX⎋") == "  ‸Xone"
+    assert vi("o‸ne", "AX⎋") == "one‸X"
+    assert vi("  ‸a", "ob⎋") == "  a\n  ‸b"
+    assert vi("  ‸a", "Ob⎋") == "  ‸b\n  a"
+    assert vi("  ‸a", "o⎋") == "  a\n‸"
+    assert vi("‸one two", "cwX⎋") == "‸X two"
+    assert vi("  ‸one", "ccX⎋") == "  ‸X"
+    assert vi("one t‸wo", "ciwX⎋") == "one ‸X"
+    assert vi("f(‸a)", "ci(⎋") == "f‸()"
+    assert vi("‸", "3iab⎋") == "ababa‸b"
+    assert vi("‸ab", "i⌃[l") == "a‸b"
+    assert vi("one two‸", "a x⌃W⎋") == "one two‸ "
+}
+
+test "vim: single keys" {
+    assert vi("‸abc", "x") == "‸bc"
+    assert vi("‸abc", "2x") == "‸c"
+    assert vi("ab‸c", "X") == "a‸c"
+    assert vi("‸abc", "rx") == "‸xbc"
+    assert vi("‸abc", "3rx") == "xx‸x"
+    assert vi("‸abc", "4rx") == "‸abc"
+    assert vi("‸abc", "~~") == "AB‸c"
+    assert vi("‸a\n    b\n)", "3J") == "a b‸)"
+    assert vi("‸abc", "sX⎋") == "‸Xbc"
+}
+
+test "vim: yank, put and registers" {
+    assert vi("‸a\nb", "yyp") == "a\n‸a\nb"
+    assert vi("a\n‸b", "yyP") == "a\n‸b\nb"
+    assert vi("‸ab", "xp") == "b‸a"
+    assert vi("‸a\nb", "yy2p") == "a\n‸a\na\nb"
+    assert vi("‸one two", "yww\"_dw0P") == "one‸ one "
+    assert vi("‸a\nb\nc", "\"xyyjyy\"xp") == "a\nb\n‸a\nc"
+    assert vi("‸a\nb\nc", "\"xyyj\"Xyyj\"xp") == "a\nb\nc\n‸a\nb"
+    assert vi("‸one two", "ywwviwp") == "one one‸ "
+    // A delete in between leaves the last yank in 0.
+    assert vi("‸a\nb\nc", "yyjdd\"0p") == "a\nc\n‸a"
+}
+
+test "vim: the clipboard is a register that answers later" {
+    let a = vim_app("‸a\nb")
+    vim_play(mut a, "\"+yy")
+    assert a.reqs.any({ r => r is .ClipSet { text } && text == "a\n" })
+    vim_play(mut a, "j\"+p")
+    assert a.reqs.any({ r => r is .ClipGet })
+    a.on_ev(.Clip { text: "x\n" })
+    assert vim_shown(a) == "a\nb\n‸x"
+    // Nobody waits any more, so the next answer is an ordinary paste.
+    a.on_ev(.Clip { text: "y" })
+    assert a.docs[0].buf.text() == "a\nb\nyx"
+}
+
+test "vim: selections" {
+    assert vi("‸one two", "ved") == "‸ two"
+    assert vi("one ‸two", "vbd") == "‸wo"
+    assert vi("a\n‸b\nc", "Vd") == "a\n‸c"
+    assert vi("‸a\nb\nc", "Vjd") == "‸c"
+    assert vi("‸a\nb\nc", "VjkoGd") == "‸"
+    assert vi("‸one", "vlU") == "‸ONe"
+    assert vi("‸one two", "vecX⎋") == "‸X two"
+    assert vi("a b‸ c", "vawd") == "a ‸b"
+    assert vi("‸abc", "v$$0d") == "‸bc"
+    assert vi("‸abc", "vlrx") == "‸xxc"
+    assert vi("‸a b", "vlly⎋vp") == "a ‸b b"
+    assert vi("‸abcd", "vl⎋0gvd") == "‸cd"
+    // An empty line has one place to be, and `>` means that line only.
+    assert vi("‸\nb", "v>") == "‸\nb"
+    let a = vim_app("‸")
+    vim_play(mut a, "vx")
+    assert a.vim_mode() is .Normal
+}
+
+test "vim: undo takes back a whole command" {
+    assert vi("one ‸two", "cwthree four⎋u") == "one ‸two"
+    assert vi("‸a\nb\nc", "3Ju") == "‸a\nb\nc"
+    assert vi("‸a b c", "xxxuu") == "‸ b c"
+    assert vi("‸a b", "dwu⌃r") == "‸b"
+    assert vi("‸one", "veyvcX⎋u") == "‸one"
+    let a = vim_app("‸a")
+    a.docs[0].buf.mark_saved()
+    vim_play(mut a, "ione two (x)⎋")
+    assert a.docs[0].buf.is_modified()
+    vim_play(mut a, "u")
+    assert a.docs[0].buf.text() == "a"
+    assert !a.docs[0].buf.is_modified()
+}
+
+test "vim: dot repeats the last change" {
+    assert vi("‸a a a", "cwb⎋w.") == "b ‸b a"
+    assert vi("‸a\nb\nc\nd", "ddj.") == "b\n‸d"
+    assert vi("‸abcdef", "x3.") == "‸ef"
+    assert vi("‸a\nb", "A;⎋j.") == "a;\nb‸;"
+    assert vi("‸a\nb", "of(x)⎋j.") == "a\nf(x)\nb\nf(x‸)"
+    assert vi("‸ab cd", "vlcX⎋w.") == "X ‸X"
+    assert vi("‸a, b, c, d", "df,.") == "‸ c, d"
+}
+
+test "vim: search is a motion" {
+    assert vi("‸a foo b foo", "/foo⏎") == "a ‸foo b foo"
+    assert vi("‸a foo b foo", "/foo⏎n") == "a foo b ‸foo"
+    assert vi("‸a foo b foo", "/foo⏎N") == "a foo b ‸foo"
+    assert vi("‸a foo b foo", "?foo⏎") == "a foo b ‸foo"
+    assert vi("‸a foo b", "d/foo⏎") == "‸foo b"
+    assert vi("‸a foo b", "v/foo⏎d") == "‸oo b"
+    assert vi("‸a f(x) f(y)", "/f(⏎n") == "a f(x) ‸f(y)"
+    assert vi("‸at attr at", "*") == "at attr ‸at"
+    assert vi("‸a foo", "/foo⎋x") == "‸ foo"
+    let a = vim_app("‸a foo")
+    vim_play(mut a, "/fo⏎")
+    assert a.focus is .Editor
+    assert a.find.open
+    vim_play(mut a, "⎋")
+    assert !a.find.open
+}
+
+test "vim: the command line" {
+    assert vi("‸a\nb\nc", ":3⏎") == "a\nb\n‸c"
+    assert vi("‸a a\na a", ":s/a/b⏎") == "‸b a\na a"
+    assert vi("‸a a\na a", ":%s/a/b/g⏎") == "b b\n‸b b"
+    assert vi("‸a/b", ":s#a/b#(x#⏎") == "‸(x"
+    assert vi("‸a\na\na", "Vj:s/a/b/⏎") == "b\n‸b\na"
+    assert vi("‸a\nb\nc\nd", ":2,3d⏎") == "a\n‸d"
+    assert vi("‸a a a", ":s/a/b/g⏎u") == "‸a a a"
+    let a = vim_app("‸a")
+    vim_play(mut a, "xix⎋:w⏎")
+    assert a.reqs.any({ r => r is .Write { path, .. } && path == "/p/src/a.blood" })
+    assert !a.docs[0].buf.is_modified()
+    vim_play(mut a, "ix⎋:q⏎")
+    assert a.docs.len() == 1
+    vim_play(mut a, ":q!⏎")
+    assert a.docs.is_empty()
+}
+
+test "vim: keys are commands only in the code" {
+    let a = vim_app("‸one")
+    assert a.vim_commands()
+    a.key(.Char { ch: 'p' }, ui.Mods { cmd: true })
+    vim_play(mut a, "dd")
+    assert a.field_text().text() == "dd"
+    vim_play(mut a, "⎋")
+    assert a.docs[0].buf.text() == "one"
+    // Vein's shortcuts keep working, and what they select is a selection here too.
+    a.key(.Char { ch: 'd' }, ui.Mods { cmd: true })
+    assert a.vim_mode() is .Visual
+    vim_play(mut a, "d")
+    assert a.docs[0].buf.text() == ""
+    vim_play(mut a, "i")
+    assert !a.vim_commands()
+}
+
+test "vim: several carets change together" {
+    let a = vim_app("‸foo a foo")
+    a.run(.NextMatch)
+    a.run(.NextMatch)
+    vim_play(mut a, "cx⎋")
+    assert a.docs[0].buf.text() == "x a x"
+    vim_play(mut a, "u")
+    assert a.docs[0].buf.text() == "foo a foo"
+}
+
+test "vim: tab goes on with a rename after a change" {
+    let a = vim_app("let ‸count = 1\nlet b = count + count\n")
+    vim_play(mut a, "ciwtotal⎋")
+    a.predict(0)
+    assert a.docs[0].ghost is .Some(_)
+    vim_play(mut a, "⇥")
+    assert a.docs[0].buf.text() == "let total = 1\nlet b = total + count\n"
+    assert a.vim_mode() is .Normal
+}
+
+test "vim: a change set against the text it was compared with can't be edited" {
+    let a = vim_app("‸one two")
+    a.docs[0].kind = .Compare
+    vim_play(mut a, "dwxpi")
+    assert a.docs[0].buf.text() == "one two"
+    vim_play(mut a, "w")
+    assert a.docs[0].buf.caret() == Pos.at(0, 4)
+}
+
+test "vim: off means off" {
+    let a = app_with("one")
+    a.type_text("d")
+    a.type_text("d")
+    assert a.docs[0].buf.text() == "ddone"
+    a.run(.Vim)
+    assert a.settings_text().contains("\"vim_mode\": true")
+    a.type_text("0")
+    a.type_text("x")
+    assert a.docs[0].buf.text() == "done"
+}
+
+test "vim: unfinished and unknown commands" {
+    assert vim_parse("2d", false) is .More
+    assert vim_parse("\"a", false) is .More
+    assert vim_parse("dz", false) is .More
+    assert vim_parse("dq", false) is .Bad
+    assert vim_parse("2d3w", false) is .Done(c) && c.count == 6 && c.op == "d" && c.key == "w"
+    assert vim_parse("\"add", false) is .Done(c) && c.reg == "a" && c.key == "line"
+    assert vim_parse("10j", false) is .Done(c) && c.count == 10
+    assert vim_parse("0", false) is .Done(c) && c.key == "0"
+    assert vi("‸abc", "d⎋x") == "‸bc"
+    assert vi("‸abc", "dqx") == "‸bc"
+}
+
+test "vim: places that are gone don't matter" {
+    // No frame is painted between these keys.
+    assert vi("a\nb\n‸c", "ddL") == "a\n‸b"
+    let a = vim_app("one\ntwo\nthree ‸four")
+    vim_play(mut a, "ix")
+    a.docs[0].buf.set_text("日")
+    vim_play(mut a, "⎋")
+    assert a.docs[0].buf.text() == "日"
+    let b = vim_app("one\ntwo\nthree ‸four")
+    vim_play(mut b, "Vk")
+    b.docs[0].buf.set_text("a\nb\nc")
+    vim_play(mut b, "hd")
+    assert b.vim_mode() is .Normal
+}

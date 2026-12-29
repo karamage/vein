@@ -40,6 +40,8 @@ The **AI coding agent (⌘L)** reads and edits the project. When it finishes, Ve
 
 **Blood language support**: completion that knows the type before the dot, signatures while you type a call, types and docs on hover, errors next to the line, go to definition, find callers, rename across the project, run and test buttons in the code, and an outline.
 
+**Vim mode**: *Toggle Vim Mode* in ⇧⌘P, or `"vim_mode": true` in the settings file. Motions, operators, text objects, counts, registers (`"+` is the clipboard), visual and visual line mode, `.`, `/` and the common `:` commands work in the editor, next to Vein's ⌘ shortcuts. Commands go past the input method, so they work with Japanese input switched on.
+
 **The rest**: file and command palettes, several carets, folding, project search and replace, git changes and commits, a terminal, dark and light themes.
 
 ⇧⌘P lists every command with its shortcut.
@@ -61,6 +63,7 @@ Your code is sent to the model only when you use the agent, ⌘K, an AI command,
 
 - `blood fmt` doesn't exist yet, so *Tidy Indentation* only fixes indentation.
 - Rename and *replace in project* work on whole words, not on meaning. Check the changes when a name is used for two things.
+- Vim mode has no block selection, macros or marks, and `/` and `:s` look for plain text, not patterns.
 - One window, one project at a time. ⌘O switches to another.
 
 ## Working on Vein

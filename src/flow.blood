@@ -21,14 +21,16 @@ priv fn floor_to(s: str, at: u64) -> u64 { if at > s.len() { s.len() } else { s.
 /// Fills in the ghost for the caret, if there's anything worth offering.
 pub fn App.predict(mut a: App, ix: u64) {
     if a.docs[ix].kind is .Compare || a.docs[ix].buf.sels.len() > 1 || a.docs[ix].before is .Some(_) { return }
-    let g = a.next_rename(ix) ?? a.missing_parts(ix)
+    // Between Vim commands nothing is being written, so only the next place to rename is of use.
+    let idle = a.vim_commands()
+    let g = a.next_rename(ix) ?? (if idle { .None } else { a.missing_parts(ix) })
     if g is .Some(_) {
         a.docs[ix].ghost = g
         a.docs[ix].laid_rev = 0
         a.stale = true
         return
     }
-    a.ask_tab(ix)
+    if !idle { a.ask_tab(ix) }
 }
 
 /// A renamed word still has its old name elsewhere: offer the nearest one below, then from the top.

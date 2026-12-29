@@ -146,6 +146,7 @@ pub fn App.edited(mut a: App, ix: u64) {
 pub fn App.prepare(mut a: App) {
     let .Some(ix) = a.here() else { return }
     if a.docs[ix].laid_rev != a.docs[ix].buf.rev + 1 { a.lay_out(ix) }
+    a.vim_settle(ix)
     if a.reveal { a.reveal = false; a.scroll_to_caret(ix) }
     a.clamp_scroll(ix)
     let lh = a.line_h()
@@ -201,7 +202,7 @@ pub fn App.clamp_scroll(mut a: App, ix: u64) {
 pub fn App.scroll_to_caret(mut a: App, ix: u64) {
     let e = a.frame().editor
     let lh = a.line_h()
-    let p = a.docs[ix].buf.caret()
+    let p = a.cursor(ix)
     let r = row_of(a.docs[ix].rows, p)
     let y = a.row_y(ix, r)
     let top = a.docs[ix].scroll_y
@@ -367,6 +368,12 @@ pub fn App.new_file(mut a: App) {
     a.focus = .Editor
 }
 
+/// Quits, unless that would lose something: unsaved work gets one warning, the same as closing a tab.
+pub fn App.ask_quit(mut a: App) {
+    let open = a.docs.find_index({ d => d.buf.is_modified() && !d.buf.is_empty() && !(d.kind is .Compare) })
+    if open is .Some(i) && a.close_twice != std.u64.MAX { a.close_twice = std.u64.MAX; a.activate(i); a.say("${a.docs[i].name} has unsaved changes. Quit again to discard them") } else { a.quitting = true }
+}
+
 /// Closes a tab, asking first when that would lose something.
 pub fn App.close_doc(mut a: App, id: u64) {
     let .Some(ix) = a.doc_ix(id) else { return }
@@ -452,7 +459,8 @@ pub fn App.open_compare(mut a: App, path: str, old: Vec<str>, new: str) {
 pub fn App.refind(mut a: App) {
     let .Some(ix) = a.here() else { a.find.hits = []; return }
     let what = a.find.what.text()
-    a.find.hits = a.docs[ix].buf.find_all(what, a.find.exact)
+    a.find.hits = a.docs[ix].buf.find_all(what, a.find.exact || a.find.whole)
+    if a.find.whole { let lines = a.docs[ix].buf.lines; a.find.hits.retain({ h => word_hits(lines[h.from().line], what).contains(h.from().col) }) }
     let p = a.docs[ix].buf.main().from()
     a.find.at = a.find.hits.find_index({ h => !h.from().before(p) }) ?? 0
 }

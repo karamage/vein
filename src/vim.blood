@@ -1,0 +1,1277 @@
+/// Vim's way of editing, for the code editor. Keys gather until they spell a command, `vim_parse`
+/// says which one, and `App.vim_do` carries it out on the same buffer everything else edits.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum VimMode { Normal, Insert, Visual, Lines }
+
+/// Text that was yanked or deleted. Whole lines are kept without the last line break.
+pub struct Reg {
+    pub text: str = ""
+    pub lines: bool = false
+}
+
+/// One command, spelled out: `"a2d3w` is register `a`, count 6, operator `d`, key `w`.
+/// A doubled operator has the key `line`; an operator on a selection has none.
+@derive(Eq)
+pub struct VimCmd {
+    pub reg: str = ""
+    /// 0 when none was typed.
+    pub count: u64 = 0
+    pub op: str = ""
+    pub key: str = ""
+    /// The character after `f`, `t` or `r`, or the kind of text object after `i` or `a`.
+    pub arg: str = ""
+}
+
+pub enum Spelled { More, Bad, Done(VimCmd) }
+
+/// From entering insert mode to leaving it: undone, counted and repeated as one.
+pub struct Typing {
+    pub cmd: VimCmd
+    pub start: Pos
+    /// How much text followed the caret: lines below, and bytes to the right.
+    pub below: u64
+    pub right: u64
+    pub depth: u64
+    pub before: Pos
+    /// The caret was moved by hand, so what was typed is no longer in one piece.
+    pub torn: bool = false
+    /// It has a line to itself, whose indentation goes when nothing is written after it.
+    pub fresh: bool = false
+}
+
+pub struct Vim {
+    pub mode: VimMode = .Normal
+    /// The document and selection the mode is about. When something else moved the selection, the
+    /// selection decides the mode.
+    pub doc: u64 = 0
+    pub sel: Sel = Sel {}
+    /// Both ends of the visual selection, each on the character it includes.
+    pub anchor: Pos = Pos {}
+    pub at: Pos = Pos {}
+    /// Column that vertical moves aim for.
+    pub goal: Option<u64> = .None
+    /// What was typed of a command that isn't complete.
+    pub keys: str = ""
+    pub regs: Map<str, Reg> = Map.new()
+    /// The last `f`, `F`, `t` or `T` and its character.
+    pub hunt: Option<(str, str)> = .None
+    /// The last search went up, and what it was for.
+    pub up: bool = false
+    pub what: str = ""
+    /// The command that waits for a search to be typed, and the one that waits for the clipboard.
+    pub due: Option<VimCmd> = .None
+    pub put: Option<VimCmd> = .None
+    pub typing: Option<Typing> = .None
+    /// The last change and what was typed in it, for `.`.
+    pub last: Option<VimCmd> = .None
+    pub last_text: str = ""
+    /// The last visual selection.
+    pub was: Option<(Pos, Pos, bool)> = .None
+}
+
+// --- spelling --------------------------------------------------------------------------------------
+
+priv const OPERATORS: [str; 9] = ["d", "c", "y", "<", ">", "gu", "gU", "g~", "gc"]
+
+/// Control keys are spelled as their control characters: ⌃D is `\x04`.
+priv const MOTIONS: [str; 45] = [
+    "h", "j", "k", "l", "w", "W", "b", "B", "e", "E", "ge", "gE", "0", "^", "$$", "_", "g_", "gj", "gk", "G", "gg", "%", "{", "}",
+    "H", "M", "L", "n", "N", "*", "#", ";", ",", "f", "F", "t", "T", "+", "-", "|", "/", "?", "line", "i", "a",
+]
+
+priv const PLAIN: [str; 50] = [
+    "i", "a", "I", "A", "o", "O", "x", "X", "s", "S", "C", "D", "Y", "J", "p", "P", "u", "r", "~", ".", "v", "V", "gv", "gd", "K",
+    "za", "zo", "zc", "zM", "zR", "zz", "zt", "zb", "ZZ", "ZQ", "]d", "[d", ":", "U", "R",
+    "\x04", "\x15", "\x06", "\x02", "\x05", "\x19", "\x12", "\x0f", "\x09", "&",
+]
+
+/// Those of `PLAIN` that mean something on a selection.
+priv const ON_SELECTION: [str; 34] = [
+    "o", "x", "X", "s", "S", "C", "D", "Y", "J", "p", "P", "u", "r", "~", "v", "V", "gv", "gd", "K", "zz", "zt", "zb", ":", "U", "R",
+    "\x04", "\x15", "\x06", "\x02", "\x05", "\x19", "za", "zM", "zR",
+]
+
+/// Reads the keys typed so far.
+pub fn vim_parse(keys: str, visual: bool) -> Spelled {
+    let cs: Vec<str> = []
+    for c in keys.chars() { cs.push(std.text.from_scalar(c)) }
+    let n = cs.len()
+    let i: u64 = 0
+    let c = VimCmd {}
+    let count: u64 = 0
+    // Around twice: once before an operator, once after it.
+    loop {
+        let num: u64 = 0
+        while i < n {
+            if cs[i] == "\"" && c.op.is_empty() {
+                if i + 1 >= n { return .More }
+                c.reg = cs[i + 1].clone()
+                i += 2
+                continue
+            }
+            let d = cs[i].byte(0)
+            if d < '0' || d > '9' || (d == '0' && num == 0) { break }
+            num = std.num.min(num * 10 + (d - '0').to_u64(), 99999)
+            i += 1
+        }
+        if num > 0 { count = std.num.min(if count > 0 { count * num } else { num }, 99999) }
+        if i >= n { return .More }
+        let key = cs[i].clone()
+        i += 1
+        if key == "g" || key == "z" || key == "Z" || key == "]" || key == "[" {
+            if i >= n { return .More }
+            key.push(cs[i])
+            i += 1
+        }
+        c.count = count
+        if c.op.is_empty() && has(OPERATORS, key) {
+            c.op = key
+            if visual { return .Done(c) }
+            continue
+        }
+        // `dd`, `guu` and `gugu`: the operator again means the line.
+        if !c.op.is_empty() && (key == c.op || (c.op.len() == 2 && key == c.op[1..])) { c.key = "line"; return .Done(c) }
+        let object = (key == "i" || key == "a") && (visual || !c.op.is_empty())
+        if object || key == "f" || key == "F" || key == "t" || key == "T" || key == "r" {
+            if i >= n { return .More }
+            c.arg = cs[i].clone()
+        }
+        c.key = key
+        let known = if !c.op.is_empty() { has(MOTIONS, c.key) } else if object { true } else if c.key == "i" || c.key == "a" { true } else { has(MOTIONS, c.key) || (if visual { has(ON_SELECTION, c.key) } else { has(PLAIN, c.key) }) }
+        if !known { return .Bad }
+        return .Done(if c.op.is_empty() && !object { spelled_out(c, visual) } else { c })
+    }
+}
+
+/// `x` is `dl`, `D` is `d$`, and so on.
+priv fn spelled_out(c: VimCmd, visual: bool) -> VimCmd {
+    let (op, key) = if visual {
+        match c.key {
+            "x" => ("d", ""), "X" | "D" => ("d", "line"), "s" => ("c", ""), "S" | "C" | "R" => ("c", "line"), "Y" => ("y", "line")
+            "u" => ("gu", ""), "U" => ("gU", ""), "~" => ("g~", ""), _ => ("", c.key.clone())
+        }
+    } else {
+        match c.key { "x" => ("d", "l"), "X" => ("d", "h"), "s" => ("c", "l"), "S" => ("c", "line"), "C" => ("c", "$$"), "D" => ("d", "$$"), "Y" => ("y", "line"), _ => ("", c.key.clone()) }
+    }
+    VimCmd { op: op.clone(), key: key.clone(), ..c.clone() }
+}
+
+// --- where motions go --------------------------------------------------------------------------------
+
+/// Whether an operator stops before the place a motion leads to, takes its character along, or takes
+/// whole lines.
+@derive(Copy, Eq)
+priv enum Reach { Upto, Onto, Lines }
+
+priv fn sort_at(line: str, at: u64, big: bool) -> u8 {
+    let k = class_of(line.scalar_at(at))
+    if big && k > 0 { 1 } else { k }
+}
+
+priv fn last_col(line: str) -> u64 { if line.is_empty() { 0 } else { line.prev_grapheme(line.len()) } }
+
+/// The character that covers display column `want`; a wide one covers two.
+priv fn cell_byte(line: str, want: u64) -> u64 {
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        at += cells(d.c, at)
+        if at > want { return i }
+        i += d.len
+    }
+    i
+}
+
+priv fn first_word(b: Buffer, line: u64) -> Pos {
+    let ind = indent_of(b.lines[line])
+    Pos.at(line, if ind < b.lines[line].len() { ind } else { last_col(b.lines[line]) })
+}
+
+/// `w`: the start of the next word. An empty line counts as one.
+pub fn word_next(b: Buffer, p: Pos, big: bool) -> Pos {
+    let l = p.line
+    let at = p.col
+    let n = b.lines[l].len()
+    if at < n {
+        let k = sort_at(b.lines[l], at, big)
+        while k != 0 && at < n && sort_at(b.lines[l], at, big) == k { at = b.lines[l].next_grapheme(at) }
+    }
+    while true {
+        while at < b.lines[l].len() && sort_at(b.lines[l], at, big) == 0 { at = b.lines[l].next_grapheme(at) }
+        if at < b.lines[l].len() || l + 1 >= b.lines.len() { break }
+        l += 1
+        at = 0
+        if b.lines[l].is_empty() { break }
+    }
+    Pos.at(l, at)
+}
+
+/// `e`: the last character of this word, or of the next one when already there.
+pub fn word_stop(b: Buffer, p: Pos, big: bool) -> Pos {
+    let l = p.line
+    let at = if p.col < b.lines[l].len() { b.lines[l].next_grapheme(p.col) } else { p.col }
+    while true {
+        if at >= b.lines[l].len() {
+            if l + 1 >= b.lines.len() { return Pos.at(l, last_col(b.lines[l])) }
+            l += 1
+            at = 0
+            continue
+        }
+        if sort_at(b.lines[l], at, big) != 0 { break }
+        at = b.lines[l].next_grapheme(at)
+    }
+    let to = run_end(b.lines[l], at, big)
+    Pos.at(l, b.lines[l].prev_grapheme(to))
+}
+
+/// Where the run of like characters at `at` ends.
+priv fn run_end(line: str, at: u64, big: bool) -> u64 {
+    let k = sort_at(line, at, big)
+    let to = at
+    while to < line.len() && sort_at(line, to, big) == k { to = line.next_grapheme(to) }
+    to
+}
+
+priv fn run_start(line: str, at: u64, big: bool) -> u64 {
+    let k = sort_at(line, at, big)
+    let from = at
+    while from > 0 && sort_at(line, line.prev_grapheme(from), big) == k { from = line.prev_grapheme(from) }
+    from
+}
+
+/// `ge`: the last character of the word before this one.
+pub fn word_tail(b: Buffer, p: Pos, big: bool) -> Pos {
+    let l = p.line
+    let at = p.col
+    if at < b.lines[l].len() && sort_at(b.lines[l], at, big) != 0 { at = run_start(b.lines[l], at, big) }
+    while true {
+        if at == 0 {
+            if l == 0 { return Pos {} }
+            l -= 1
+            if b.lines[l].is_empty() { return Pos.at(l, 0) }
+            at = b.lines[l].len()
+            continue
+        }
+        at = b.lines[l].prev_grapheme(at)
+        if sort_at(b.lines[l], at, big) != 0 { break }
+    }
+    Pos.at(l, at)
+}
+
+/// `b`: the start of this word, or of the one before when already there.
+pub fn word_prev(b: Buffer, p: Pos, big: bool) -> Pos {
+    let l = p.line
+    let at = p.col
+    while true {
+        if at == 0 {
+            if l == 0 { return Pos {} }
+            l -= 1
+            if b.lines[l].is_empty() { return Pos.at(l, 0) }
+            at = b.lines[l].len()
+            continue
+        }
+        at = b.lines[l].prev_grapheme(at)
+        if sort_at(b.lines[l], at, big) != 0 { break }
+    }
+    Pos.at(l, run_start(b.lines[l], at, big))
+}
+
+priv fn blank(b: Buffer, line: u64) -> bool { b.lines[line].trim().is_empty() }
+
+/// `f`, `F`, `t` and `T` within the line. `again` keeps a repeated `t` from staying where it is.
+priv fn hunt_in(line: str, col: u64, how: str, what: str, count: u64, again: bool) -> Option<u64> {
+    let left = count
+    let at = col
+    if how == "f" || how == "t" {
+        if how == "t" && again && at < line.len() { at = line.next_grapheme(at) }
+        while at < line.len() {
+            at = line.next_grapheme(at)
+            if at < line.len() && line.matches_at(at, what) { left -= 1; if left == 0 { return .Some(if how == "t" { line.prev_grapheme(at) } else { at }) } }
+        }
+        return .None
+    }
+    if how == "T" && again && at > 0 { at = line.prev_grapheme(at) }
+    while at > 0 {
+        at = line.prev_grapheme(at)
+        if line.matches_at(at, what) { left -= 1; if left == 0 { return .Some(if how == "T" { line.next_grapheme(at) } else { at }) } }
+    }
+    .None
+}
+
+/// `%`: from the first bracket at or after the caret to its partner.
+priv fn partner(b: Buffer, p: Pos) -> Option<Pos> {
+    let bytes: [u8] = b.lines[p.line]
+    for at in p.col..bytes.len() {
+        let c = bytes[at]
+        if c == '(' || c == '[' || c == '{' { return b.match_forward(Pos.at(p.line, at + 1)) }
+        if c == ')' || c == ']' || c == '}' { return b.match_back(Pos.at(p.line, at)) }
+    }
+    .None
+}
+
+priv fn next_mark(b: Buffer, p: Pos, mark: u8) -> Option<Pos> {
+    let col = p.col
+    for l in p.line..std.num.min(p.line + 4000, b.lines.len()) {
+        let bytes: [u8] = b.lines[l]
+        for i in col..bytes.len() { if bytes[i] == mark { return .Some(Pos.at(l, i)) } }
+        col = 0
+    }
+    .None
+}
+
+/// The text object `kind` around `p`, up to but not including its end, and whether it is whole lines.
+pub fn text_object(b: Buffer, p: Pos, around: bool, kind: str, count: u64) -> Option<(Pos, Pos, bool)> {
+    let line = b.lines[p.line].clone()
+    match kind {
+        "w" | "W" => {
+            if p.col >= line.len() { return .Some((p, p, false)) }
+            let big = kind == "W"
+            let from = run_start(line, p.col, big)
+            let to = p.col
+            for _ in 0..count {
+                if to >= line.len() { return .None }
+                let space = sort_at(line, to, big) == 0
+                to = run_end(line, to, big)
+                if !around || to >= line.len() { continue }
+                if space || sort_at(line, to, big) == 0 { to = run_end(line, to, big) }
+            }
+            // With no space after the word, the space before it goes.
+            if around && sort_at(line, p.col, big) != 0 && sort_at(line, line.prev_grapheme(to), big) != 0 && from > 0 && sort_at(line, line.prev_grapheme(from), big) == 0 { from = run_start(line, line.prev_grapheme(from), big) }
+            .Some((Pos.at(p.line, from), Pos.at(p.line, to), false))
+        }
+        "\"" | "'" | "`" => {
+            let bytes: [u8] = line
+            let mark = kind.byte(0)
+            let open: Option<u64> = .None
+            let i: u64 = 0
+            while i < bytes.len() {
+                if bytes[i] == '\\' { i += 2; continue }
+                if bytes[i] == mark {
+                    if open is .Some(o) {
+                        if i >= p.col {
+                            if !around { return .Some((Pos.at(p.line, o + 1), Pos.at(p.line, i), false)) }
+                            let to = i + 1
+                            while to < bytes.len() && bytes[to] == ' ' { to += 1 }
+                            return .Some((Pos.at(p.line, o), Pos.at(p.line, to), false))
+                        }
+                        open = .None
+                    } else { open = .Some(i) }
+                }
+                i += 1
+            }
+            .None
+        }
+        "(" | ")" | "b" | "[" | "]" | "{" | "}" | "B" => {
+            let mark: u8 = match kind { "(" | ")" | "b" => '(', "[" | "]" => '[', _ => '{' }
+            let at = p
+            let left = count
+            // On the opening bracket itself, that is the one.
+            if p.col < line.len() && line.byte(p.col) == mark { left -= 1 }
+            while left > 0 {
+                if b.match_back(at) is .Some(q) {
+                    at = q
+                    if b.lines[q.line].byte(q.col) == mark { left -= 1 }
+                    continue
+                }
+                // Around the caret there is none: the next one after it will do.
+                if count > 1 { return .None }
+                let .Some(q) = next_mark(b, p, mark) else { return .None }
+                at = q
+                left = 0
+            }
+            let .Some(end) = b.match_forward(Pos.at(at.line, at.col + 1)) else { return .None }
+            if around { return .Some((at, Pos.at(end.line, end.col + 1), false)) }
+            let from = Pos.at(at.line, at.col + 1)
+            // Brackets on lines of their own keep those lines.
+            if end.line > at.line + 1 && b.lines[at.line][from.col..].trim().is_empty() && b.lines[end.line][0..end.col].trim().is_empty() { return .Some((Pos.at(at.line + 1, 0), Pos.at(end.line - 1, b.lines[end.line - 1].len()), true)) }
+            .Some((from, end, false))
+        }
+        "p" => {
+            let n = b.lines.len()
+            let from = p.line
+            while from > 0 && blank(b, from - 1) == blank(b, p.line) { from -= 1 }
+            let to = p.line
+            for k in 0..(if around { count * 2 } else { count }) {
+                if k > 0 { if to + 1 >= n { if count > 1 { return .None }; break }; to += 1 }
+                while to + 1 < n && blank(b, to + 1) == blank(b, to) { to += 1 }
+            }
+            // With no blank line after the paragraph, the ones before it go.
+            if around && !blank(b, p.line) && !blank(b, to) { while from > 0 && blank(b, from - 1) { from -= 1 } }
+            .Some((Pos.at(from, 0), Pos.at(to, b.lines[to].len()), true))
+        }
+        _ => .None
+    }
+}
+
+// --- mode and caret ------------------------------------------------------------------------------------
+
+/// What the keys do in the document in front.
+pub fn App.vim_mode(a: App) -> VimMode {
+    let .Some(ix) = a.here() else { return .Normal }
+    let known = a.vim.doc == a.docs[ix].id
+    if known && a.vim.mode is .Insert { return .Insert }
+    let s = a.docs[ix].buf.main()
+    if known && s.anchor == a.vim.sel.anchor && s.caret == a.vim.sel.caret { return a.vim.mode }
+    if s.is_point() { .Normal } else { .Visual }
+}
+
+/// Whether keys are commands and not text.
+pub fn App.vim_commands(a: App) -> bool { a.settings.vim && a.focus is .Editor && !(a.vim_mode() is .Insert) }
+
+/// The character a selection's caret is on: the last one it includes.
+pub fn caret_cell(b: Buffer, s: Sel) -> Pos { if s.anchor.before(s.caret) { b.left_of(s.caret) } else { s.caret } }
+
+/// Where the caret is drawn.
+pub fn App.cursor(a: App, ix: u64) -> Pos {
+    let s = a.docs[ix].buf.main()
+    if !a.settings.vim { return s.caret }
+    match a.vim_mode() { .Normal | .Insert => s.caret, _ => a.vim_ends(ix).1 }
+}
+
+/// Anchor and caret of the visual selection.
+priv fn App.vim_ends(a: App, ix: u64) -> (Pos, Pos) {
+    let s = a.docs[ix].buf.main()
+    if a.vim.doc == a.docs[ix].id && s.anchor == a.vim.sel.anchor && s.caret == a.vim.sel.caret && a.vim.mode is .Visual | .Lines { return (a.docs[ix].buf.clamp(a.vim.anchor), a.docs[ix].buf.clamp(a.vim.at)) }
+    (if s.caret.before(s.anchor) { a.docs[ix].buf.left_of(s.anchor) } else { s.anchor }, caret_cell(a.docs[ix].buf, s))
+}
+
+/// Takes over whatever happened to the selection since the last key.
+priv fn App.vim_sync(mut a: App, ix: u64) {
+    let mode = a.vim_mode()
+    let s = a.docs[ix].buf.main()
+    if a.vim.doc != a.docs[ix].id { a.vim.keys = ""; a.vim.typing = .None; a.vim.goal = .None }
+    if s.anchor != a.vim.sel.anchor || s.caret != a.vim.sel.caret { a.vim.goal = .None }
+    if mode is .Visual | .Lines { let (x, y) = a.vim_ends(ix); a.vim.anchor = x; a.vim.at = y }
+    a.vim.mode = mode
+    a.vim.doc = a.docs[ix].id
+    a.vim.sel = s
+}
+
+/// Puts the caret on a character, as normal mode wants it.
+priv fn App.vim_rest(mut a: App, ix: u64, p: Pos) {
+    let q = a.docs[ix].buf.clamp(p)
+    q = Pos.at(q.line, std.num.min(q.col, last_col(a.docs[ix].buf.lines[q.line])))
+    a.docs[ix].buf.select(Sel.point(q))
+    a.vim.mode = .Normal
+    a.vim.sel = Sel.point(q)
+    a.vim.doc = a.docs[ix].id
+}
+
+/// A click may leave the caret after the last character, where normal mode has no place for it.
+pub fn App.vim_settle(mut a: App, ix: u64) {
+    if !a.settings.vim || !(a.vim_mode() is .Normal) || a.docs[ix].buf.sels.len() > 1 { return }
+    let p = a.docs[ix].buf.caret()
+    if p.col > last_col(a.docs[ix].buf.lines[p.line]) { a.vim_rest(ix, p) }
+}
+
+priv fn App.vim_select(mut a: App, ix: u64, anchor: Pos, at: Pos, lines: bool) {
+    let b = a.docs[ix].buf
+    let back = at.before(anchor)
+    let s = if lines {
+        if back { Sel.span(Pos.at(anchor.line, b.lines[anchor.line].len()), Pos.at(at.line, 0)) } else { Sel.span(Pos.at(anchor.line, 0), Pos.at(at.line, b.lines[at.line].len())) }
+    } else if back { Sel.span(b.right_of(anchor), at) } else { Sel.span(anchor, b.right_of(at)) }
+    a.docs[ix].buf.select(s)
+    a.vim.mode = if lines { .Lines } else { .Visual }
+    a.vim.anchor = anchor
+    a.vim.at = at
+    a.vim.sel = s
+}
+
+/// What the status bar says.
+pub fn App.vim_label(a: App) -> str {
+    match a.vim_mode() { .Normal => "NORMAL", .Insert => "INSERT", .Visual => "VISUAL", .Lines => "VISUAL LINE" }
+}
+
+// --- keys ------------------------------------------------------------------------------------------------
+
+/// Text typed while keys are commands.
+pub fn App.vim_type(mut a: App, text: str) { for c in text.chars() { a.vim_feed(std.text.from_scalar(c)) } }
+
+priv fn App.vim_feed(mut a: App, one: str) {
+    let .Some(ix) = a.here() else { return }
+    a.stale = true
+    a.hover = .None
+    a.suggest = .None
+    a.vim_drop_ghost(ix)
+    a.vim_sync(ix)
+    let was = a.vim.keys.clone()
+    // The space bar moves on, unless it is the character something waits for.
+    let keys = "$was${if one == " " && !waits(was) { "l" } else { one }}"
+    match vim_parse(keys, !(a.vim.mode is .Normal)) {
+        .More => a.vim.keys = keys
+        .Bad => a.vim.keys = ""
+        .Done(c) => { a.vim.keys = ""; a.vim_do(ix, c) }
+    }
+}
+
+/// Whether the next key is a character to take as it is.
+priv fn waits(keys: str) -> bool { keys.ends_with("f") || keys.ends_with("F") || keys.ends_with("t") || keys.ends_with("T") || keys.ends_with("r") || keys.ends_with("\"") }
+
+priv fn App.vim_drop_ghost(mut a: App, ix: u64) {
+    if a.docs[ix].ghost is .Some(_) { a.docs[ix].ghost = .None; a.docs[ix].laid_rev = 0 }
+    a.timers.ghost = 0
+}
+
+/// Keys that aren't text. False when they mean what they always do.
+pub fn App.vim_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) -> bool {
+    let .Some(ix) = a.here() else { return false }
+    if m.cmd { return false }
+    let leaves = key is .Escape || c == "⌃[" || c == "⌃C"
+    if a.vim_mode() is .Insert {
+        if leaves { a.vim_leave(ix); return true }
+        if key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown { a.vim_tear() }
+        let rev = a.docs[ix].buf.rev
+        match c {
+            "⌃W" => a.docs[ix].buf.erase(.WordLeft)
+            "⌃U" => a.docs[ix].buf.erase(.Home)
+            "⌃T" => a.docs[ix].buf.indent()
+            "⌃D" => a.docs[ix].buf.outdent()
+            "⌃N" | "⌃P" => { if a.suggest is .Some(_) { return false }; a.run(.Complete) }
+            _ => return false
+        }
+        if a.docs[ix].buf.rev != rev { a.edited(ix); a.reveal = true }
+        return true
+    }
+    if leaves {
+        a.vim_sync(ix)
+        a.hover = .None
+        a.vim.due = .None
+        a.vim_drop_ghost(ix)
+        if !a.vim.keys.is_empty() { a.vim.keys = ""; return true }
+        if a.vim.mode is .Visual | .Lines { a.vim_remember(); let at = a.vim.at; a.vim_rest(ix, at) } else if !a.docs[ix].buf.collapse() { a.find.open = false }
+        return true
+    }
+    let one = match key {
+        // Only what is offered: a tab stop makes no sense here.
+        .Tab => { if !m.shift && a.take_ghost(ix) { a.vim_settle(ix) }; return !m.ctrl }
+        .Enter => "+", .Backspace => "h", .Delete => "x"
+        .Left => "h", .Right => "l", .Up => "k", .Down => "j", .Home => "0", .End => "$$"
+        .PageUp => "\x02", .PageDown => "\x06"
+        .Char { ch } => {
+            if !m.ctrl || m.opt { return false }
+            if !m.shift && ch == 'v' { a.say("There's no block selection yet. ⌥⌘↓ adds a caret on the next line"); return true }
+            let known = !m.shift && (ch == 'd' || ch == 'u' || ch == 'f' || ch == 'b' || ch == 'e' || ch == 'y' || ch == 'r' || ch == 'o' || ch == 'i')
+            // The rest are Vein's own shortcuts, or nothing: they mustn't edit from here.
+            if !known { return a.keys.get_cloned(c) is .None }
+            std.text.from_scalar(ch - 'a' + 1)
+        }
+        _ => return false
+    }
+    // With shift or option the arrows select and jump as everywhere else.
+    if (m.shift || m.opt || m.ctrl) && key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown { return false }
+    if waits(a.vim.keys) { a.vim.keys = ""; return true }
+    a.vim_feed(one)
+    true
+}
+
+/// The caret went somewhere by hand while typing.
+pub fn App.vim_tear(mut a: App) {
+    a.vim.keys = ""
+    a.vim.due = .None
+    let held = std.mem.take(mut a.vim.typing)
+    if move held is .Some(t) { let t = t; t.torn = true; a.vim.typing = .Some(t) }
+}
+
+priv fn App.vim_remember(mut a: App) { a.vim.was = .Some((a.vim.anchor, a.vim.at, a.vim.mode is .Lines)) }
+
+// --- typing ------------------------------------------------------------------------------------------------
+
+priv fn App.vim_insert(mut a: App, ix: u64, c: VimCmd, depth: u64, before: Pos, fresh: bool) {
+    let p = a.docs[ix].buf.caret()
+    a.docs[ix].buf.seal()
+    a.vim.typing = .Some(Typing { cmd: c.clone(), start: p, below: a.docs[ix].buf.lines.len() - p.line, right: a.docs[ix].buf.lines[p.line].len() - p.col, depth, before, fresh })
+    a.vim.mode = .Insert
+    a.vim.doc = a.docs[ix].id
+}
+
+/// Back to normal mode. Everything since the command that led to typing becomes one step to undo.
+pub fn App.vim_leave(mut a: App, ix: u64) {
+    a.stale = true
+    a.suggest = .None
+    a.timers.complete = 0
+    a.vim_drop_ghost(ix)
+    let held = std.mem.take(mut a.vim.typing)
+    let rev = a.docs[ix].buf.rev
+    let one = a.docs[ix].buf.sels.len() == 1
+    let p = a.docs[ix].buf.caret()
+    if move held is .Some(t) {
+        let n = a.docs[ix].buf.lines.len()
+        if !t.torn && one && n >= t.below {
+            let l = n - t.below
+            let len = a.docs[ix].buf.lines[l].len()
+            // The file may have been read again meanwhile, so neither place is certain to exist.
+            let end = a.docs[ix].buf.clamp(Pos.at(l, if len > t.right { len - t.right } else { 0 }))
+            let start = a.docs[ix].buf.clamp(t.start)
+            let text = if start.before(end) { a.docs[ix].buf.slice(start, end) } else { "" }
+            if t.cmd.op.is_empty() && t.cmd.key != "o" && t.cmd.key != "O" && t.cmd.count > 1 && !text.is_empty() {
+                a.docs[ix].buf.replace(end, end, text.repeat(t.cmd.count - 1))
+                p = a.docs[ix].buf.caret()
+            }
+            // A new line nobody wrote on keeps no indentation.
+            let line = a.docs[ix].buf.lines[p.line].clone()
+            if text.is_empty() && !line.is_empty() && line.trim().is_empty() && t.fresh {
+                a.docs[ix].buf.replace(Pos.at(p.line, 0), Pos.at(p.line, line.len()), "")
+                p = Pos.at(p.line, 0)
+            }
+            a.vim.last = .Some(t.cmd.clone())
+            a.vim.last_text = text
+        }
+        if p.col > 0 { p = Pos.at(p.line, a.docs[ix].buf.lines[p.line].prev_grapheme(p.col)) }
+        a.vim_rest(ix, p)
+        a.docs[ix].buf.fuse(t.depth, [Sel.point(t.before)])
+        // The word that was changed may stand elsewhere too: Tab goes on from here.
+        if t.cmd.op == "c" { a.timers.ghost = a.after(350) }
+    } else { a.vim_rest(ix, p) }
+    a.vim.goal = .None
+    if a.docs[ix].buf.rev != rev { a.edited(ix) }
+    a.reveal = true
+}
+
+// --- commands ------------------------------------------------------------------------------------------------
+
+priv fn times(c: VimCmd) -> u64 { if c.count > 0 { c.count } else { 1 } }
+
+priv const JUMPS: [str; 12] = ["G", "gg", "%", "n", "N", "*", "#", "{", "}", "H", "M", "L"]
+
+priv fn App.vim_do(mut a: App, ix: u64, c: VimCmd) {
+    let visual = a.vim.mode is .Visual | .Lines
+    let p = if visual { a.vim.at } else { a.docs[ix].buf.caret() }
+    let n = times(c)
+    a.reveal = true
+    // Keys can come faster than frames; what is in view has to be about the text as it is now.
+    if has(["H", "M", "L", "zz", "zt", "zb", "\x05", "\x19"], c.key) && a.docs[ix].laid_rev != a.docs[ix].buf.rev + 1 { a.lay_out(ix) }
+    // What reaches past the text of this file.
+    match c.key {
+        "/" | "?" => {
+            a.vim.up = c.key == "?"
+            a.run(.Find)
+            a.find.what = Buffer.new("")
+            a.find.whole = false
+            a.vim.due = .Some(c.clone())
+            a.refind()
+            return
+        }
+        ":" => {
+            if visual { a.vim_remember() }
+            a.open_palette(.Ex)
+            if visual { a.type_text("'<,'>") } else if c.count > 0 { a.type_text(if n == 1 { "." } else { ".,.+${n - 1}" }) }
+            return
+        }
+        "gd" => { a.docs[ix].buf.select(Sel.point(p)); a.run(.Definition); return }
+        "K" => { a.docs[ix].buf.select(Sel.point(p)); a.vim_rest(ix, p); a.run(.Hover); return }
+        "ZZ" => { a.vim_ex("x"); return }
+        "ZQ" => { a.vim_ex("q!"); return }
+        "]d" | "[d" => { a.run(if c.key == "]d" { .NextProblem } else { .PrevProblem }); return }
+        "\x0f" | "\x09" => { for _ in 0..n { a.step_back(c.key == "\x0f") }; return }
+        "za" => { a.run(.FoldHere); return }
+        "zo" | "zc" => { if a.docs[ix].folded.contains(p.line) == (c.key == "zo") { a.run(.FoldHere) }; return }
+        "zM" => { a.run(.FoldAll); return }
+        "zR" => { a.run(.UnfoldAll); return }
+        "zz" | "zt" | "zb" => {
+            let y = a.row_y(ix, row_of(a.docs[ix].rows, p))
+            let h = a.frame().editor.h - a.line_h()
+            a.docs[ix].scroll_y = y - (match c.key { "zz" => h / 2.0, "zt" => 0.0, _ => h })
+            a.clamp_scroll(ix)
+            a.reveal = false
+            return
+        }
+        "\x05" | "\x19" => { a.vim_scroll(ix, p, if c.key == "\x05" { n.to_f32() } else { 0.0 - n.to_f32() }); return }
+        "." => { a.vim_again(ix, c.count); return }
+        _ => ()
+    }
+    let paging = c.key == "\x04" || c.key == "\x15" || c.key == "\x06" || c.key == "\x02"
+    let object = visual && (c.key == "i" || c.key == "a")
+    let moves = c.op.is_empty() && (paging || (has(MOTIONS, c.key) && c.key != "i" && c.key != "a"))
+    if a.docs[ix].kind is .Compare && !(c.op == "y" || moves || (c.op.is_empty() && (object || has(["v", "V", "gv"], c.key) || (visual && c.key == "o")))) { return }
+
+    let depth = a.docs[ix].buf.undos.len()
+    let rev = a.docs[ix].buf.rev
+    a.docs[ix].buf.seal()
+    let back = p
+    if !c.op.is_empty() { back = a.vim_operate(ix, c, p) } else if object {
+        if text_object(a.docs[ix].buf, p, c.key == "a", c.arg, n) is .Some((from, to, lines)) && from.before(to) { let last = a.docs[ix].buf.left_of(to); a.vim_select(ix, from, last, lines) }
+    } else if moves {
+        if has(JUMPS, c.key) { a.remember() }
+        if a.vim_move(ix, c, p) is .Some((q, _)) {
+            if visual {
+                let anchor = a.vim.anchor
+                let line = a.docs[ix].buf.lines[q.line].len()
+                // Only `$` goes onto the line break.
+                let far = c.key == "$$" || (has(["j", "k", "gj", "gk"], c.key) && a.vim.goal == Option<u64>.Some(std.u64.MAX))
+                a.vim_select(ix, anchor, if far { Pos.at(q.line, line) } else { Pos.at(q.line, std.num.min(q.col, last_col(a.docs[ix].buf.lines[q.line]))) }, a.vim.mode is .Lines)
+            } else { a.vim_rest(ix, q) }
+        }
+    } else { a.vim_plain(ix, c, p) }
+    if !moves || !(paging || has(["j", "k", "gj", "gk", "$$"], c.key)) { a.vim.goal = .None }
+
+    if a.docs[ix].buf.rev == rev { return }
+    a.edited(ix)
+    if a.vim.mode is .Insert || c.key == "u" || c.key == "\x12" { return }
+    a.word_was = .None
+    let from = a.docs[ix].buf.caret()
+    a.docs[ix].buf.fuse(depth, [Sel.point(if visual && c.op.is_empty() { from } else { back })])
+    if !visual && c.op.is_empty() && c.reg != "+" && c.reg != "*" { a.vim.last = .Some(c.clone()); a.vim.last_text = "" }
+}
+
+/// `.`
+priv fn App.vim_again(mut a: App, ix: u64, count: u64) {
+    let .Some(old) = a.vim.last.clone() else { return }
+    let c = old
+    if count > 0 { c.count = count }
+    let text = a.vim.last_text.clone()
+    if !(a.vim.mode is .Normal) { return }
+    a.vim_do(ix, c)
+    if !(a.vim.mode is .Insert) { return }
+    if !text.is_empty() { a.docs[ix].buf.paste(text) }
+    a.edited(ix)
+    a.vim_leave(ix)
+}
+
+priv fn App.vim_scroll(mut a: App, ix: u64, p: Pos, rows: f32) {
+    a.docs[ix].scroll_y += rows * a.line_h()
+    a.clamp_scroll(ix)
+    a.reveal = false
+    let (top, bottom) = a.vim_window(ix)
+    let line = std.num.clamp(p.line, top, bottom)
+    if line == p.line { return }
+    let q = Pos.at(line, cell_byte(a.docs[ix].buf.lines[line], vis_col(a.docs[ix].buf.lines[p.line], p.col)))
+    if a.vim.mode is .Normal { a.vim_rest(ix, q) } else { let anchor = a.vim.anchor; a.vim_select(ix, anchor, q, a.vim.mode is .Lines) }
+}
+
+/// First and last line that are wholly in view.
+priv fn App.vim_window(a: App, ix: u64) -> (u64, u64) {
+    let y = a.docs[ix].scroll_y
+    let lh = a.line_h()
+    let top = a.docs[ix].rows[a.row_at(ix, y + lh - 1.0)].line
+    let bottom = a.docs[ix].rows[a.row_at(ix, std.f32.max(y + a.frame().editor.h - lh, 0.0))].line
+    (top, std.num.max(top, bottom))
+}
+
+/// The line `n` steps away, counting a closed fold as one.
+priv fn App.vim_line(a: App, ix: u64, from: u64, n: u64, down: bool) -> u64 {
+    let d = a.docs[ix]
+    let last = d.buf.lines.len() - 1
+    if d.folded.is_empty() { return if down { std.num.min(from + n, last) } else if from > n { from - n } else { 0 } }
+    let l = from
+    for _ in 0..n {
+        if (down && l >= last) || (!down && l == 0) { break }
+        let next = if down { l + 1 } else { l - 1 }
+        for f in d.foldable { if d.folded.contains(f.from) && next > f.from && next < f.to { next = if down { f.to } else { f.from } } }
+        l = std.num.min(next, last)
+    }
+    l
+}
+
+/// Where a motion leads from `p`. `.None` when there is no such place.
+priv fn App.vim_move(mut a: App, ix: u64, c: VimCmd, p: Pos) -> Option<(Pos, Reach)> {
+    let n = times(c)
+    let k = c.key.clone()
+    let last = a.docs[ix].buf.lines.len() - 1
+    let line = a.docs[ix].buf.lines[p.line].clone()
+    let big = k == "W" || k == "B" || k == "E" || k == "gE"
+    match k {
+        "h" => { let at = p.col; for _ in 0..n { if at == 0 { break }; at = line.prev_grapheme(at) }; .Some((Pos.at(p.line, at), .Upto)) }
+        "l" => { let at = p.col; for _ in 0..n { if at >= line.len() { break }; at = line.next_grapheme(at) }; .Some((Pos.at(p.line, at), .Upto)) }
+        "j" | "k" | "gj" | "gk" | "\x04" | "\x15" | "\x06" | "\x02" => {
+            let down = k == "j" || k == "gj" || k == "\x04" || k == "\x06"
+            let page = a.visible_rows()
+            let steps = match k { "\x04" | "\x15" => if c.count > 0 { n } else { std.num.max(page / 2, 1) }, "\x06" | "\x02" => n * std.num.max(page - 2, 1), _ => n }
+            let to = a.vim_line(ix, p.line, steps, down)
+            if to == p.line { return .None }
+            if k.byte(0) < 32 { let far = steps.to_f32() * a.line_h(); a.docs[ix].scroll_y += if down { far } else { 0.0 - far }; a.clamp_scroll(ix) }
+            let goal = a.vim.goal ?? vis_col(line, p.col)
+            a.vim.goal = .Some(goal)
+            let next = a.docs[ix].buf.lines[to].clone()
+            .Some((Pos.at(to, if goal == std.u64.MAX { next.len() } else { cell_byte(next, goal) }), .Lines))
+        }
+        // More lines than there are is fine, except from the last one.
+        "line" | "_" | "$$" | "g_" if n > 1 && p.line == last => .None
+        "line" => .Some((Pos.at(std.num.min(p.line + n - 1, last), p.col), .Lines))
+        "0" => .Some((Pos.at(p.line, 0), .Upto))
+        "^" => .Some((first_word(a.docs[ix].buf, p.line), .Upto))
+        "_" => .Some((first_word(a.docs[ix].buf, std.num.min(p.line + n - 1, last)), .Lines))
+        "+" => if p.line == last { .None } else { .Some((first_word(a.docs[ix].buf, std.num.min(p.line + n, last)), .Lines)) }
+        "-" => if p.line == 0 { .None } else { .Some((first_word(a.docs[ix].buf, if p.line > n { p.line - n } else { 0 }), .Lines)) }
+        "$$" => { a.vim.goal = .Some(std.u64.MAX); let l = std.num.min(p.line + n - 1, last); .Some((Pos.at(l, a.docs[ix].buf.lines[l].len()), .Upto)) }
+        "g_" => { let l = std.num.min(p.line + n - 1, last); .Some((Pos.at(l, last_col(a.docs[ix].buf.lines[l].trim_end())), .Onto)) }
+        "|" => .Some((Pos.at(p.line, std.num.min(cell_byte(line, n - 1), last_col(line))), .Upto))
+        "w" | "W" => {
+            let q = p
+            // Changing a word leaves the space after it alone.
+            if c.op == "c" && p.col < line.len() && sort_at(line, p.col, big) != 0 {
+                q = Pos.at(p.line, line.prev_grapheme(run_end(line, p.col, big)))
+                for _ in 1..n { q = word_stop(a.docs[ix].buf, q, big) }
+                return .Some((q, .Onto))
+            }
+            for i in 0..n {
+                let r = word_next(a.docs[ix].buf, q, big)
+                // An operator on the last word of a line stays in the line.
+                if !c.op.is_empty() && i + 1 == n && r.line > q.line { r = Pos.at(q.line, a.docs[ix].buf.lines[q.line].len()) }
+                q = r
+            }
+            .Some((q, .Upto))
+        }
+        "b" | "B" => { let q = p; for _ in 0..n { q = word_prev(a.docs[ix].buf, q, big) }; .Some((q, .Upto)) }
+        "e" | "E" => { let q = p; for _ in 0..n { q = word_stop(a.docs[ix].buf, q, big) }; .Some((q, .Onto)) }
+        "ge" | "gE" => { let q = p; for _ in 0..n { if q.line == 0 && q.col == 0 { return .None }; q = word_tail(a.docs[ix].buf, q, big) }; .Some((q, .Onto)) }
+        "gg" => .Some((first_word(a.docs[ix].buf, std.num.min(n - 1, last)), .Lines))
+        "G" => .Some((first_word(a.docs[ix].buf, if c.count > 0 { std.num.min(n - 1, last) } else { last }), .Lines))
+        "{" | "}" => {
+            let l = p.line
+            let down = k == "}"
+            for i in 0..n {
+                if i > 0 && l == (if down { last } else { 0 }) { return .None }
+                while blank(a.docs[ix].buf, l) && (if down { l < last } else { l > 0 }) { l = if down { l + 1 } else { l - 1 } }
+                while !blank(a.docs[ix].buf, l) && (if down { l < last } else { l > 0 }) { l = if down { l + 1 } else { l - 1 } }
+            }
+            .Some((Pos.at(l, if down && !blank(a.docs[ix].buf, l) { a.docs[ix].buf.lines[l].len() } else { 0 }), .Upto))
+        }
+        // With a count it is how far down the file, in percent.
+        "%" if c.count > 0 => .Some((first_word(a.docs[ix].buf, std.num.min(std.num.max((n * (last + 1) + 99) / 100, 1) - 1, last)), .Lines))
+        "%" => match partner(a.docs[ix].buf, p) { .Some(q) => .Some((q, .Onto)), .None => .None }
+        "H" | "M" | "L" => {
+            let (top, bottom) = a.vim_window(ix)
+            // The view keeps three lines around the caret, so nearer the edge it would scroll.
+            let lo = if a.docs[ix].scroll_y < 1.0 { top } else { std.num.min(top + 3, bottom) }
+            let hi = if bottom == last || bottom < lo + 3 { bottom } else { bottom - 3 }
+            let to = match k { "H" => std.num.min(lo + n - 1, hi), "M" => (top + bottom) / 2, _ => if hi >= lo + n - 1 { hi - (n - 1) } else { lo } }
+            .Some((first_word(a.docs[ix].buf, to), .Lines))
+        }
+        "f" | "F" | "t" | "T" => {
+            a.vim.hunt = .Some((k.clone(), c.arg.clone()))
+            hunt_in(line, p.col, k, c.arg, n, false).map({ move at => (Pos.at(p.line, at), if k == "f" || k == "t" { Reach.Onto } else { Reach.Upto }) })
+        }
+        ";" | "," => {
+            let .Some((was, what)) = a.vim.hunt.clone() else { return .None }
+            let how = if k == ";" { was } else { match was { "f" => "F", "F" => "f", "t" => "T", _ => "t" } }
+            hunt_in(line, p.col, how, what, n, true).map({ move at => (Pos.at(p.line, at), if how == "f" || how == "t" { Reach.Onto } else { Reach.Upto }) })
+        }
+        "n" | "N" | "*" | "#" => {
+            let start = p
+            if k == "*" || k == "#" {
+                let at = p.col
+                while at < line.len() && !is_word(line.scalar_at(at)) { at = line.next_grapheme(at) }
+                let word = at < line.len()
+                // With no word left on the line, the signs under the caret will do.
+                if !word { at = p.col; while at < line.len() && sort_at(line, at, false) == 0 { at = line.next_grapheme(at) } }
+                if at >= line.len() { return .None }
+                a.find.what = Buffer.new(line[run_start(line, at, false)..run_end(line, at, false)].clone())
+                a.find.whole = word
+                a.vim.up = k == "#"
+                start = Pos.at(p.line, run_start(line, at, false))
+            } else if a.find.what.is_empty() { a.say("Nothing to search for yet. Start with /"); return .None }
+            a.find.open = true
+            a.refind()
+            let hits = a.find.hits.len()
+            if hits == 0 { a.say("“${a.find.what.text()}” isn't in this file"); return .None }
+            let up = if k == "N" { !a.vim.up } else { a.vim.up }
+            let to = if up {
+                let first = a.find.hits.find_index({ h => !h.from().before(start) }) ?? hits
+                (first + hits - 1) % hits
+            } else { a.find.hits.find_index({ h => start.before(h.from()) }) ?? 0 }
+            let more = (n - 1) % hits
+            to = if up { (to + hits - more) % hits } else { (to + more) % hits }
+            a.find.at = to
+            .Some((a.find.hits[to].from(), .Upto))
+        }
+        _ => .None
+    }
+}
+
+/// The search bar was answered with ⏎.
+pub fn App.vim_found(mut a: App, c: VimCmd) {
+    let .Some(ix) = a.here() else { return }
+    a.vim.due = .None
+    a.focus = .Editor
+    if a.find.what.is_empty() { a.find.what = Buffer.new(a.vim.what) }
+    a.vim.what = a.find.what.text()
+    a.vim_sync(ix)
+    a.vim_do(ix, VimCmd { key: "n", ..c.clone() })
+}
+
+// --- operators -----------------------------------------------------------------------------------------------
+
+/// Works out what an operator is about and runs it. Returns where undoing it puts the caret.
+priv fn App.vim_operate(mut a: App, ix: u64, c: VimCmd, p: Pos) -> Pos {
+    let visual = !(a.vim.mode is .Normal)
+    let from = p
+    let to = p
+    let lines = false
+    let done = c.clone()
+    let rest = Pos {}
+    if visual {
+        // Several selections, from ⌘D for one: each loses its text, and typing goes to all of them.
+        if a.docs[ix].buf.sels.len() > 1 && (c.op == "d" || c.op == "c") {
+            let depth = a.docs[ix].buf.undos.len()
+            a.vim_keep(c, a.docs[ix].buf.selected(), false)
+            a.docs[ix].buf.erase(.Left)
+            if c.op == "c" { a.vim_insert(ix, c, depth, p, false); a.vim_tear() } else { a.vim_rest(ix, a.docs[ix].buf.caret()) }
+            return p
+        }
+        a.vim_remember()
+        let s = a.docs[ix].buf.main()
+        from = s.from()
+        to = s.to()
+        lines = a.vim.mode is .Lines || c.key == "line" || c.op == ">" || c.op == "<" || c.op == "gc"
+        // Up to a line break means that line and not the one after.
+        if lines && !(a.vim.mode is .Lines) { let (x, y) = a.vim_ends(ix); from = x.min(y); to = x.max(y) }
+        // `.` does the same to as much text from the caret on.
+        done = if lines { VimCmd { key: "line", count: to.line - from.line + 1, ..done } } else if from.line == to.line { VimCmd { key: "l", count: std.text.char_count(a.docs[ix].buf.slice(from, to)), ..done } } else { VimCmd { key: "", ..done } }
+    } else if c.key == "i" || c.key == "a" {
+        let .Some((x, y, whole)) = text_object(a.docs[ix].buf, p, c.key == "a", c.arg, times(c)) else { return p }
+        from = x
+        to = y
+        lines = whole
+    } else {
+        let .Some((q, reach)) = a.vim_move(ix, c, p) else { return p }
+        rest = p.min(q)
+        from = p.min(q)
+        to = p.max(q)
+        lines = reach is .Lines
+        let b = a.docs[ix].buf
+        // `ge` and `%` go backwards and still take the character they started on.
+        if reach is .Onto && to.col < b.lines[to.line].len() { to = Pos.at(to.line, b.lines[to.line].next_grapheme(to.col)) }
+        // A motion that stops at the start of a line doesn't mean that line.
+        if reach is .Upto && to.line > from.line && to.col == 0 {
+            to = Pos.at(to.line - 1, b.lines[to.line - 1].len())
+            if from.col <= indent_of(b.lines[from.line]) { lines = true }
+        }
+        // Deleting all there is on several lines deletes the lines.
+        if c.op == "d" && to.line > from.line && from.col <= indent_of(b.lines[from.line]) && b.lines[to.line][to.col..].trim().is_empty() { lines = true }
+    }
+    if lines { from = Pos.at(from.line, 0); to = Pos.at(to.line, a.docs[ix].buf.lines[to.line].len()) }
+    if visual || c.key == "i" || c.key == "a" { rest = from }
+    a.vim_apply(ix, done, from, to, lines, p, rest)
+    if lines { p } else { from }
+}
+
+/// Runs an operator on `from..to`. `p` is where the caret was, and `rest` where it goes when lines stay.
+priv fn App.vim_apply(mut a: App, ix: u64, c: VimCmd, from: Pos, to: Pos, lines: bool, p: Pos, rest: Pos) {
+    let depth = a.docs[ix].buf.undos.len()
+    let text = a.docs[ix].buf.slice(from, to)
+    // Even when it changes nothing, it is what `.` does next.
+    if c.op != "y" { a.vim.last = .Some(c.clone()); a.vim.last_text = "" }
+    match c.op {
+        "y" => {
+            a.vim_keep(c, text, lines)
+            a.vim_rest(ix, if lines { rest } else { from })
+        }
+        "d" => {
+            if !lines && from == to { a.vim_rest(ix, from); return }
+            a.vim_keep(c, text, lines)
+            if !lines { a.docs[ix].buf.replace(from, to, ""); a.vim_rest(ix, from); return }
+            let n = a.docs[ix].buf.lines.len()
+            if to.line + 1 < n { a.docs[ix].buf.replace(from, Pos.at(to.line + 1, 0), "") } else if from.line > 0 { a.docs[ix].buf.replace(Pos.at(from.line - 1, a.docs[ix].buf.lines[from.line - 1].len()), to, "") } else { a.docs[ix].buf.replace(from, to, "") }
+            let l = std.num.min(from.line, a.docs[ix].buf.lines.len() - 1)
+            a.vim_rest(ix, first_word(a.docs[ix].buf, l))
+        }
+        "c" => {
+            let start = if lines { Pos.at(from.line, indent_of(a.docs[ix].buf.lines[from.line])) } else { from }
+            a.docs[ix].buf.select(Sel.point(start))
+            a.note_word(ix)
+            if start.before(to) { a.vim_keep(c, text, lines); a.docs[ix].buf.replace(start, to, "") } else if lines { a.vim_keep(c, text, true) }
+            a.vim_insert(ix, c, depth, if lines { p } else { from }, lines)
+        }
+        "gu" | "gU" | "g~" => {
+            let next = match c.op { "gu" => std.text.lower(text), "gU" => std.text.upper(text), _ => other_case(text) }
+            if next != text { a.docs[ix].buf.replace(from, to, next) }
+            a.vim_rest(ix, if !lines { from } else if to.line > from.line { rest } else { Pos.at(from.line, std.num.min(rest.col, indent_of(a.docs[ix].buf.lines[from.line]))) })
+        }
+        ">" | "<" | "gc" => {
+            a.docs[ix].buf.select(Sel.span(Pos.at(from.line, 0), Pos.at(to.line, a.docs[ix].buf.lines[to.line].len())))
+            if c.op == ">" { a.docs[ix].buf.indent() } else if c.op == "<" { a.docs[ix].buf.outdent() } else { a.run(.ToggleComment) }
+            a.vim_rest(ix, if c.op == "gc" { rest } else { first_word(a.docs[ix].buf, from.line) })
+        }
+        _ => ()
+    }
+}
+
+priv fn other_case(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let one = std.text.from_scalar(ch)
+        let low = std.text.lower(one)
+        out.push(if low == one { std.text.upper(one) } else { low })
+    }
+    out
+}
+
+/// Files text under the register that was named, and always under the unnamed one.
+priv fn App.vim_keep(mut a: App, c: VimCmd, text: str, lines: bool) {
+    let r = c.reg.clone()
+    if r == "_" { return }
+    if r == "+" || r == "*" { a.ask_for(.ClipSet { text: if lines { "$text\n" } else { text.clone() } }) } else if !r.is_empty() {
+        let low = std.text.lower(r)
+        // A capital letter adds to what is there.
+        let old = if low != r { a.vim.regs.get_cloned(low) } else { Option<Reg>.None }
+        a.vim.regs.insert(low, match old { .Some(o) => Reg { text: if lines || o.lines { "${o.text}\n$text" } else { "${o.text}$text" }, lines: lines || o.lines }, .None => Reg { text: text.clone(), lines } })
+    } else if c.op == "y" { a.vim.regs.insert("0", Reg { text: text.clone(), lines }) }
+    a.vim.regs.insert("\"", Reg { text: text.clone(), lines })
+}
+
+// --- everything else ---------------------------------------------------------------------------------------------
+
+priv fn App.vim_plain(mut a: App, ix: u64, c: VimCmd, p: Pos) {
+    let visual = !(a.vim.mode is .Normal)
+    let n = times(c)
+    let depth = a.docs[ix].buf.undos.len()
+    match c.key {
+        "v" | "V" => {
+            let lines = c.key == "V"
+            if visual && lines == (a.vim.mode is .Lines) { a.vim_remember(); a.vim_rest(ix, p); return }
+            let anchor = if visual { a.vim.anchor } else { p }
+            a.vim_select(ix, anchor, p, lines)
+        }
+        "gv" => if a.vim.was is .Some((x, y, lines)) { let u = a.docs[ix].buf.clamp(x); let v = a.docs[ix].buf.clamp(y); a.vim_select(ix, u, v, lines) }
+        "i" | "a" | "I" | "A" => {
+            for i in 0..a.docs[ix].buf.sels.len() {
+                let q = a.docs[ix].buf.sels[i].caret
+                let line = a.docs[ix].buf.lines[q.line].clone()
+                let col = match c.key { "i" => q.col, "I" => indent_of(line), "A" => line.len(), _ => if q.col < line.len() { line.next_grapheme(q.col) } else { q.col } }
+                a.docs[ix].buf.sels[i] = Sel.point(Pos.at(q.line, col))
+            }
+            a.vim_insert(ix, c, depth, p, false)
+        }
+        "o" | "O" => {
+            if visual { let x = a.vim.anchor; a.vim_select(ix, p, x, a.vim.mode is .Lines); return }
+            a.docs[ix].buf.collapse()
+            a.docs[ix].buf.open_line(c.key == "O")
+            a.vim_insert(ix, c, depth, p, true)
+        }
+        "u" | "\x12" => {
+            for _ in 0..n { if !(if c.key == "u" { a.docs[ix].buf.undo() } else { a.docs[ix].buf.redo() }) { break } }
+            let q = a.docs[ix].buf.main().from()
+            a.vim_rest(ix, q)
+        }
+        "r" => {
+            if visual {
+                let s = a.docs[ix].buf.main()
+                let out = ""
+                for ch in a.docs[ix].buf.slice(s.from(), s.to()).chars() { out.push(if ch == '\n' { "\n" } else { c.arg }) }
+                a.docs[ix].buf.replace(s.from(), s.to(), out)
+                a.vim_rest(ix, s.from())
+                return
+            }
+            let line = a.docs[ix].buf.lines[p.line].clone()
+            let to = p.col
+            for _ in 0..n { if to >= line.len() { return }; to = line.next_grapheme(to) }
+            a.docs[ix].buf.replace(p, Pos.at(p.line, to), c.arg.repeat(n))
+            a.vim_rest(ix, Pos.at(p.line, p.col + c.arg.len() * (n - 1)))
+        }
+        "~" => {
+            let line = a.docs[ix].buf.lines[p.line].clone()
+            let to = p.col
+            for _ in 0..n { if to < line.len() { to = line.next_grapheme(to) } }
+            if to == p.col { return }
+            a.docs[ix].buf.replace(p, Pos.at(p.line, to), other_case(line[p.col..to].clone()))
+            let end = a.docs[ix].buf.caret()
+            a.vim_rest(ix, end)
+        }
+        "J" => {
+            let s = a.docs[ix].buf.main()
+            let more = if visual { std.num.max(caret_cell(a.docs[ix].buf, Sel.span(s.from(), s.to())).line - s.from().line, 1) } else { std.num.max(n, 2) - 1 }
+            a.docs[ix].buf.select(Sel.point(s.from()))
+            for _ in 0..more { join_next(mut a.docs[ix].buf) }
+            let end = a.docs[ix].buf.caret()
+            a.vim_rest(ix, end)
+        }
+        "p" | "P" => {
+            // The clipboard answers later; `vim_clip` goes on from there.
+            if c.reg == "+" || c.reg == "*" { a.vim.put = .Some(c.clone()); a.ask_for(.ClipGet); return }
+            let .Some(r) = a.vim.regs.get_cloned(if c.reg.is_empty() { "\"" } else { std.text.lower(c.reg) }) else { return }
+            a.vim_put(ix, c, r, p)
+        }
+        _ => ()
+    }
+}
+
+/// Pulls the next line up, with a space between unless one side is empty, ends in one, or starts with `)`.
+priv fn join_next(mut b: Buffer) {
+    let l = b.caret().line
+    if l + 1 >= b.lines.len() { return }
+    let n = b.lines[l].len()
+    let from = indent_of(b.lines[l + 1])
+    let tight = n == 0 || from == b.lines[l + 1].len() || b.lines[l].ends_with(" ") || b.lines[l].ends_with("\t") || b.lines[l + 1].byte(from) == ')'
+    b.replace(Pos.at(l, n), Pos.at(l + 1, from), if tight { "" } else { " " })
+    b.select(Sel.point(Pos.at(l, n)))
+}
+
+/// What the clipboard held, when it was asked for with `"+p`. False when it's for someone else.
+pub fn App.vim_clip(mut a: App, text: str) -> bool {
+    let .Some(c) = a.vim.put.clone() else { return false }
+    a.vim.put = .None
+    let .Some(ix) = a.here() else { return true }
+    if text.is_empty() || a.docs[ix].kind is .Compare { return true }
+    a.vim_sync(ix)
+    let p = a.cursor(ix)
+    let depth = a.docs[ix].buf.undos.len()
+    let lines = text.ends_with("\n")
+    let clean = text.replace("\r\n", "\n")
+    a.vim_put(ix, c, Reg { text: if lines { clean[0..clean.len() - 1].clone() } else { clean }, lines }, p)
+    a.docs[ix].buf.fuse(depth, [Sel.point(p)])
+    a.edited(ix)
+    a.reveal = true
+    true
+}
+
+priv fn App.vim_put(mut a: App, ix: u64, c: VimCmd, r: Reg, p: Pos) {
+    let n = times(c)
+    let body = r.text.clone()
+    for _ in 1..n { if r.lines { body.push("\n") }; body.push(r.text) }
+    if a.vim.mode is .Visual | .Lines {
+        let whole = a.vim.mode is .Lines
+        a.vim_remember()
+        let s = a.docs[ix].buf.main()
+        let old = a.docs[ix].buf.slice(s.from(), s.to())
+        a.docs[ix].buf.replace(s.from(), s.to(), if r.lines && !whole { "\n$body\n" } else { body })
+        let end = a.docs[ix].buf.caret()
+        a.vim_rest(ix, if whole { first_word(a.docs[ix].buf, s.from().line) } else if r.lines { first_word(a.docs[ix].buf, s.from().line + 1) } else { before_end(a.docs[ix].buf, s.from(), end) })
+        // `P` keeps what it put, `p` takes what was there.
+        if c.key == "p" { a.vim_keep(VimCmd {}, old, whole) }
+        return
+    }
+    let len = a.docs[ix].buf.lines[p.line].len()
+    if r.lines {
+        let at = if c.key == "p" { Pos.at(p.line, len) } else { Pos.at(p.line, 0) }
+        a.docs[ix].buf.replace(at, at, if c.key == "p" { "\n$body" } else { "$body\n" })
+        a.vim_rest(ix, first_word(a.docs[ix].buf, if c.key == "p" { p.line + 1 } else { p.line }))
+        return
+    }
+    let at = if c.key == "p" && p.col < len { Pos.at(p.line, a.docs[ix].buf.lines[p.line].next_grapheme(p.col)) } else { p }
+    a.docs[ix].buf.replace(at, at, body)
+    let end = a.docs[ix].buf.caret()
+    a.vim_rest(ix, before_end(a.docs[ix].buf, at, end))
+}
+
+/// After putting text within a line the caret is on its last character, else on its first.
+priv fn before_end(b: Buffer, from: Pos, end: Pos) -> Pos { if from.line == end.line && from.before(end) { b.left_of(end) } else { from } }
+
+// --- the command line ----------------------------------------------------------------------------------------------
+
+/// A line number, `.`, `$`, `'<` or `'>`, with `+n` or `-n` after it, at the start of `s`. Returns the
+/// zero-based line and how much was read.
+priv fn App.vim_address(a: App, ix: u64, s: str) -> Option<(u64, u64)> {
+    let last = a.docs[ix].buf.lines.len() - 1
+    let digits = s.skip_bytes(0, { c => c >= '0' && c <= '9' })
+    let line: u64 = 0
+    let used = digits
+    if digits > 0 { let n = (try std.text.parse_u64(s[0..digits])).ok() ?? 0; line = if n > 0 { n - 1 } else { 0 } } else if s.starts_with(".") { line = a.cursor(ix).line; used = 1 } else if s.starts_with("$$") { line = last; used = 1 } else if s.starts_with("'<") || s.starts_with("'>") {
+        let .Some((x, y, _)) = a.vim.was else { return .None }
+        line = if s.starts_with("'<") { x.min(y).line } else { x.max(y).line }
+        used = 2
+    } else { return .None }
+    if used < s.len() && (s.byte(used) == '+' || s.byte(used) == '-') {
+        let end = s.skip_bytes(used + 1, { c => c >= '0' && c <= '9' })
+        let n = if end > used + 1 { (try std.text.parse_u64(s[used + 1..end])).ok() ?? 0 } else { 1 }
+        line = if s.byte(used) == '+' { line + std.num.min(n, last) } else if line > n { line - n } else { 0 }
+        used = end
+    }
+    .Some((std.num.min(line, last), used))
+}
+
+/// Runs what was typed after `:`.
+pub fn App.vim_ex(mut a: App, typed: str) {
+    a.stale = true
+    let rest = typed.trim_start().clone()
+    while rest.starts_with(":") { rest = rest[1..].trim_start().clone() }
+    let range: Option<(u64, u64)> = .None
+    if a.here() is .Some(ix) {
+        a.vim_sync(ix)
+        if rest.starts_with("%") { range = .Some((0, a.docs[ix].buf.lines.len() - 1)); rest = rest[1..].clone() } else if a.vim_address(ix, rest) is .Some((x, used)) {
+            let y = x
+            rest = rest[used..].clone()
+            if rest.starts_with(",") {
+                let .Some((z, more)) = a.vim_address(ix, rest[1..].clone()) else { a.say("That isn't a range of lines"); return }
+                y = z
+                rest = rest[1 + more..].clone()
+            }
+            range = .Some((std.num.min(x, y), std.num.max(x, y)))
+        }
+        if a.vim.mode is .Visual | .Lines { let p = a.vim.at; a.vim_rest(ix, p) }
+        a.reveal = true
+        rest = rest.trim_start().clone()
+        if rest.is_empty() {
+            if range is .Some((_, y)) { a.remember(); a.vim_rest(ix, first_word(a.docs[ix].buf, y)) }
+            return
+        }
+        // `s/old/new/g`, with any punctuation in place of the slashes.
+        let sub = if rest.starts_with("substitute") { 10u64 } else { 1u64 }
+        if rest.starts_with("s") && rest.len() > sub && !is_word(rest.scalar_at(sub)) && rest.byte(sub) != ' ' { a.vim_substitute(ix, rest[sub..].clone(), range); return }
+    }
+    let cut = rest.skip_bytes(0, { c => is_word(c.to_u32()) || c == '!' })
+    if cut == 0 { cut = rest.len() }
+    let name = rest[0..cut].clone()
+    let arg = rest[cut..].trim().clone()
+    match name {
+        "w" | "write" | "up" | "update" => a.run(.Save)
+        "wa" | "wall" => a.run(.SaveAll)
+        "q" | "quit" | "bd" | "bdelete" | "clo" | "close" => if a.cur is .None { a.ask_quit() } else { a.run(.CloseTab) }
+        "q!" | "quit!" | "bd!" | "bdelete!" => match a.cur { .Some(id) => { a.close_twice = id; a.close_doc(id) }, .None => a.quitting = true }
+        "wq" | "x" | "xit" => { a.run(.Save); if a.palette is .None && a.cur is .Some(id) { a.close_doc(id) } }
+        "qa" | "qall" | "quita" => a.ask_quit()
+        "qa!" | "qall!" => a.quitting = true
+        "wqa" | "xa" | "wqall" | "xall" => { a.save_all(); a.ask_quit() }
+        "e" | "edit" | "tabe" | "tabedit" => if arg.is_empty() { a.run(.QuickOpen) } else { a.open_path(a.full(arg), true) }
+        "ene" | "enew" | "tabnew" => a.run(.NewFile)
+        "bn" | "bnext" | "tabn" | "tabnext" => a.run(.NextTab)
+        "bp" | "bprevious" | "tabp" | "tabprevious" => a.run(.PrevTab)
+        "noh" | "nohlsearch" => a.find.open = false
+        "u" | "undo" => a.run(.Undo)
+        "red" | "redo" => a.run(.Redo)
+        "term" | "terminal" => a.run(.Terminal)
+        "d" | "delete" | "y" | "yank" => if a.here() is .Some(ix) {
+            let p = a.docs[ix].buf.caret()
+            let (x, y) = range ?? (p.line, p.line)
+            if a.docs[ix].kind is .Compare && name.starts_with("d") { return }
+            a.docs[ix].buf.seal()
+            let depth = a.docs[ix].buf.undos.len()
+            a.vim_apply(ix, VimCmd { op: name[0..1].clone() }, Pos.at(x, 0), Pos.at(y, a.docs[ix].buf.lines[y].len()), true, p, p)
+            a.docs[ix].buf.fuse(depth, [Sel.point(p)])
+            if name.starts_with("d") { a.edited(ix) }
+        }
+        _ => a.say("There's no command :$name")
+    }
+}
+
+/// `/old/new/flags`: plain text, not a pattern. Without a range it means the caret's line.
+priv fn App.vim_substitute(mut a: App, ix: u64, spec: str, range: Option<(u64, u64)>) {
+    if a.docs[ix].kind is .Compare { return }
+    let end = std.text.from_scalar(spec.scalar_at(0))
+    let parts: Vec<str> = [""]
+    let quoted = false
+    for ch in spec[end.len()..].chars() {
+        let one = std.text.from_scalar(ch)
+        let k = parts.len() - 1
+        if quoted {
+            quoted = false
+            if one == "n" { parts[k].push("\n") } else if one == "t" { parts[k].push("\t") } else { if one != end && one != "\\" { parts[k].push("\\") }; parts[k].push(one) }
+        } else if one == "\\" { quoted = true } else if one == end && k < 2 { parts.push("") } else { parts[k].push(one) }
+    }
+    let old = if parts[0].is_empty() { a.find.what.text() } else { parts[0].clone() }
+    let new = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let flags = if parts.len() > 2 { parts[2].clone() } else { "" }
+    if old.is_empty() { a.say("Nothing to replace"); return }
+    let p = a.docs[ix].buf.caret()
+    let (x, y) = range ?? (p.line, p.line)
+    let hits = a.docs[ix].buf.find_all(old, !flags.contains("i"))
+    hits.retain({ h => h.from().line >= x && h.from().line <= y })
+    if !flags.contains("g") {
+        let firsts: Vec<Sel> = []
+        for h in hits { if firsts.is_empty() || firsts[firsts.len() - 1].from().line != h.from().line { firsts.push(h) } }
+        hits = firsts
+    }
+    if hits.is_empty() { a.say("“$old” isn't there"); return }
+    a.docs[ix].buf.seal()
+    let depth = a.docs[ix].buf.undos.len()
+    let k = hits.len()
+    while k > 0 { k -= 1; let _ = a.docs[ix].buf.splice(hits[k].from(), hits[k].to(), new) }
+    a.docs[ix].buf.commit([Sel.point(p)], .Other)
+    let line = std.num.min(hits[hits.len() - 1].from().line, a.docs[ix].buf.lines.len() - 1)
+    a.vim_rest(ix, first_word(a.docs[ix].buf, line))
+    a.docs[ix].buf.fuse(depth, [Sel.point(p)])
+    a.edited(ix)
+    a.say("Replaced ${hits.len()} ${if hits.len() == 1 { "match" } else { "matches" }}")
+}

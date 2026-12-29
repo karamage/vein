@@ -548,6 +548,13 @@ priv fn App.paint_status(a: App, mut c: Canvas, at: ui.Rect) {
     let t = a.theme
     c.layer(at, .Some(t.base))
     let x = at.x + 6.0
+    if a.settings.vim && a.here() is .Some(_) {
+        let mode = a.vim_label()
+        let ink = match a.vim_mode() { .Normal => t.dim, .Insert => t.good, _ => t.warn }
+        x += c.label(rect(x + 6.0, at.y, 120.0, at.h), mode, T_SMALL, ink) + 12.0
+        // What was typed of a command so far.
+        if !a.vim.keys.is_empty() { x += c.label(rect(x + 2.0, at.y, 90.0, at.h), a.vim.keys, T_SMALL, t.text) + 8.0 }
+    }
     if a.is_repo {
         let w = c.width(a.branch, T_SMALL) + 28.0
         if c.hit(rect(x, at.y + 1.0, w, at.h - 1.0), .Side(.Git)) { c.fill(rect(x, at.y + 3.0, w, at.h - 5.0), t.hover, 4.0) }
@@ -592,7 +599,7 @@ priv fn App.paint_status(a: App, mut c: Canvas, at: ui.Rect) {
         let lang = match d.hl.lang { "" => "text", "json" => "JSON", x => x.clone() }
         r -= c.label_right(rect(at.x, at.y, r - at.x, at.h), "${std.text.upper(lang[0..1])}${lang[1..]}", T_SMALL, t.dim)
         r -= 18.0
-        let p = d.buf.caret()
+        let p = a.cursor(ix)
         let many = d.buf.sels.len()
         let picked = d.buf.selected()
         let note = if many > 1 { "$many carets" } else if !picked.is_empty() { "${std.text.char_count(picked)} selected" } else { "Ln ${p.line + 1}, Col ${vis_col(d.buf.lines[p.line], p.col) + 1}" }

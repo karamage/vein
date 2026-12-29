@@ -1,0 +1,56 @@
+# Vim mode through the window's own event queue: motions, a change, dot, undo, a search and the command line.
+wait 900
+open src/vec2.blood 1 1
+wait 200
+absent NORMAL
+cmd Toggle Vim Mode
+wait 300
+expect NORMAL
+real 2d
+wait 100
+expect 2d
+post 7 0 27 53
+wait 100
+absent 2d
+real cwmodule
+wait 200
+expect INSERT
+expect module orbit
+post 7 0 27 53
+wait 100
+expect NORMAL
+real u
+wait 100
+expect namespace orbit
+real V
+wait 100
+expect VISUAL LINE
+post 7 0 27 53
+real yyp
+wait 100
+real :1
+post 7 0 13 0
+real dd
+wait 200
+expect Ln 1, Col 1
+expect namespace orbit
+real u
+real /struct
+wait 200
+post 7 0 13 0
+wait 200
+absent Ln 1,
+real :%s/namespace/module/
+wait 200
+post 7 0 13 0
+wait 200
+expect module orbit
+absent namespace orbit
+real :w
+post 7 0 13 0
+wait 500
+real :q
+post 7 0 13 0
+wait 300
+absent module orbit
+wait 10

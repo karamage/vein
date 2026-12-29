@@ -281,6 +281,19 @@ pub fn Buffer.redo(mut b: Buffer) -> bool {
     true
 }
 
+/// Makes one undo step of every step after the first `depth`; undoing it brings `before` back.
+pub fn Buffer.fuse(mut b: Buffer, depth: u64, before: Vec<Sel>) {
+    b.sealed = true
+    let n = b.undos.len()
+    if n <= depth { return }
+    let late: Vec<Step> = []
+    while b.undos.len() > depth { match try b.undos.pop() { .Ok(s) => late.push(s), .Err(_) => break } }
+    let changes: Vec<Change> = []
+    while !late.is_empty() { match try late.pop() { .Ok(s) => for c in s.changes { changes.push(c.clone()) }, .Err(_) => break } }
+    b.undos.push(Step { changes, before: before.clone(), after: b.sels.clone(), kind: .Other })
+    if b.saved is .Some(s) && s > depth { b.saved = if s == n { .Some(depth + 1) } else { .None } }
+}
+
 /// Clamps selections and merges the ones that touch.
 pub fn Buffer.settle(mut b: Buffer) {
     for i in 0..b.sels.len() {

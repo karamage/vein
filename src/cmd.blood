@@ -10,7 +10,7 @@ pub enum Cmd {
     CaretUp, CaretDown, NextMatch, AllMatches, Format, Rename, FoldHere, UnfoldAll, FoldAll, Complete
     Definition, References, Hover, Back, Forward, NextProblem, PrevProblem, Bracket
     Files, Search, Git, Outline, Sidebar, Chat, Panel, Problems, Output, Terminal, NewTerminal, Tests
-    ZoomIn, ZoomOut, ZoomReset, Theme, Wrap
+    ZoomIn, ZoomOut, ZoomReset, Theme, Wrap, Vim
     Run, Build, Check, Test, TestHere, Lint, Stop
     Ask, NewChat, AddToChat, FixProblem, Explain, WriteTests, AcceptAll, RejectAll, StopAi, Restore, Backend, Model
     Commit, StageAll, GitRefresh, OpenChanges, CommitMessage
@@ -94,6 +94,7 @@ pub fn all_cmds() -> Vec<CmdInfo> {
         ci(.ZoomReset, "Reset Text Size", "⌘0"),
         ci(.Theme, "Switch Between Dark and Light", ""),
         ci(.Wrap, "Toggle Word Wrap", "⌥⌘Z"),
+        ci(.Vim, "Toggle Vim Mode", ""),
         ci(.Run, "Run Program", "⌘R"),
         ci(.Build, "Build Release", "⇧⌘B"),
         ci(.Check, "Check Project", "⇧⌘C"),

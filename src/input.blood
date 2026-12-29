@@ -45,7 +45,7 @@ pub fn edit_key(mut b: Buffer, key: ui.KeyIn, m: ui.Mods, many: bool) -> bool {
 priv fn App.with_field(mut a: App, f: |mut Buffer| -> ()) {
     match a.focus {
         .Palette => if a.palette.clone() is .Some(old) { let p = old.clone(); f(mut p.input); a.palette = .Some(p); a.fill_palette() }
-        .Find => { f(mut a.find.what); a.refind(); a.first_hit() }
+        .Find => { f(mut a.find.what); a.find.whole = false; a.refind(); a.first_hit() }
         .Replace => f(mut a.find.with)
         .Search => { let was = a.search.what.rev; f(mut a.search.what); if a.search.what.rev != was { a.timers.search = a.after(180) } }
         .SearchWith => f(mut a.search.with)
@@ -89,6 +89,7 @@ pub fn App.type_text(mut a: App, text: str) {
     a.typed_at = a.now
     if a.focus is .Term { a.ask_for(.TermSend { bytes: text.clone() }); return }
     if a.focus is .Editor {
+        if a.vim_commands() { a.vim_type(text); return }
         let .Some(ix) = a.writable() else { return }
         a.note_word(ix)
         a.docs[ix].ghost = .None
@@ -101,7 +102,9 @@ pub fn App.type_text(mut a: App, text: str) {
         a.timers.ghost = a.after(350)
         return
     }
-    a.with_field({ mut b => b.type_text(text) })
+    // On Vim's command line and in its search a bracket is a bracket and brings no other.
+    let bare = (a.focus is .Find && a.vim.due is .Some(_)) || (a.focus is .Palette && a.palette is .Some(p) && p.kind is .Ex)
+    a.with_field({ mut b => if bare { b.paste(text) } else { b.type_text(text) } })
     if a.focus is .Chat && text == "@" { a.open_palette(.Mention) }
 }
 
@@ -168,6 +171,7 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     // While an input method is composing, the keys are its own.
     if !a.preedit.is_empty() { return }
     let c = chord(key, m)
+    if a.settings.vim && a.focus is .Editor && a.vim_key(key, m, c) { return }
     if a.overlay_key(key, m, c) { return }
     // The space bar comes as a key and never as text.
     if key is .Space && !m.cmd && !m.ctrl { a.suggest = .None; a.type_text(" "); return }
@@ -294,7 +298,7 @@ priv fn App.field_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     let many = a.focus is .Chat | .Commit
     match key {
         .Escape => {
-            if a.focus is .Find | .Replace { a.find.open = false }
+            if a.focus is .Find | .Replace { a.find.open = false; a.vim.due = .None; a.reveal = true }
             if a.focus is .Rename { a.rename = .None }
             if a.focus is .Chat && a.chat.busy { a.stop_agent(); return }
             a.focus = .Editor
@@ -302,7 +306,7 @@ priv fn App.field_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
         .Enter => match a.focus {
             .Chat => if m.shift || m.opt { a.with_field({ mut b => b.paste("\n") }) } else { a.send_chat() }
             .Commit => if m.cmd { a.run(.Commit) } else { a.with_field({ mut b => b.paste("\n") }) }
-            .Find => a.find_step(m.shift)
+            .Find => if a.vim.due.clone() is .Some(c) { a.vim_found(c) } else { a.find_step(m.shift) }
             .Replace => if m.cmd { a.replace_all() } else { a.replace_one() }
             .Search => a.run_search()
             .SearchWith => if m.cmd { a.replace_found() }
@@ -413,6 +417,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .ZoomReset => { a.settings.code_pt = 13.0; a.keep_settings() }
         .Theme => { a.settings.dark = !a.settings.dark; a.theme = if a.settings.dark { Theme.dark() } else { Theme.light() }; a.keep_settings() }
         .Wrap => { a.settings.wrap = !a.settings.wrap; a.keep_settings() }
+        .Vim => { a.settings.vim = !a.settings.vim; a.vim = Vim {}; a.keep_settings(); a.say(if a.settings.vim { "Vim mode is on" } else { "Vim mode is off" }) }
         .Run => a.start_task(.Run, "blood run", ["run"])
         .Build => a.start_task(.Build, "blood build", ["build"])
         .Check => a.start_task(.Check, "blood check", ["check"])
@@ -562,6 +567,8 @@ priv fn App.open_find(mut a: App, replacing: bool) {
     let s = a.docs[ix].buf.selected()
     if !s.is_empty() && !s.contains("\n") { a.find.what = Buffer.new(s) }
     a.find.what.select_all()
+    a.find.whole = false
+    a.vim.due = .None
     a.find.open = true
     a.find.replacing = replacing
     a.focus = .Find
@@ -676,6 +683,7 @@ priv fn App.press_editor(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64) {
     let .Some(ix) = a.here() else { return }
     a.focus = .Editor
     a.suggest = .None
+    a.vim_tear()
     a.docs[ix].preview = false
     if a.docs[ix].ghost is .Some(_) { a.docs[ix].ghost = .None; a.docs[ix].laid_rev = 0 }
     let p = a.pos_at(ix, x, y)

@@ -61,11 +61,7 @@ pub fn step(mut a: App, move m: Msg) {
         .In(e) => a.input(move e)
         .Sized(i) => if i.w > 0.0 && (i.w != a.w || i.h != a.h) { a.w = i.w; a.h = i.h; a.relayout(); a.fit_terminal() }
         .Tick => ()
-        .Quit => {
-            // Unsaved work gets one warning, the same as closing a tab.
-            let open = a.docs.find_index({ d => d.buf.is_modified() && !d.buf.is_empty() && !(d.kind is .Compare) })
-            if open is .Some(i) && a.close_twice != std.u64.MAX { a.close_twice = std.u64.MAX; a.activate(i); a.say("${a.docs[i].name} has unsaved changes. Quit again to discard them") } else { a.quitting = true }
-        }
+        .Quit => a.ask_quit()
     }
 }
 
@@ -201,7 +197,8 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
                 let _ = w.set_title(name)
             }
         }
-        if !quiet { let at = a.canvas.ime; let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ui.ImeCursor.at(at, 0u32, 0u32)) } } }
+        // Vim's commands are keys and not text, so an input method has to leave them alone.
+        if !quiet { let ime = if a.vim_commands() { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(a.canvas.ime, 0u32, 0u32) }; let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ime) } } }
         if !script.posts.is_empty() {
             let posts = std.mem.take(mut script.posts)
             let _ = r.with_window(ui.app.MAIN) { mut w => for (k, m, x, y) in posts { let _ = w.post_event(k, m, x, y) } }
