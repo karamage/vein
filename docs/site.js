@@ -14,14 +14,16 @@ document.querySelector('header').addEventListener('focusout', event => {
 });
 
 const screenshot = document.querySelector('dialog');
-document.querySelector('.preview a').addEventListener('click', event => {
-  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+document.querySelector('.preview').addEventListener('click', event => {
+  const link = event.target.closest('a');
+  if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
   const image = screenshot.querySelector('img');
-  if (!image.hasAttribute('src')) image.src = event.currentTarget.href;
+  image.src = link.href;
+  image.alt = link.querySelector('img').alt;
   screenshot.showModal();
   const viewport = screenshot.querySelector('div');
-  viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) * .36;
+  viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) * (link.classList.contains('semantic') ? 1 : .5);
 });
 screenshot.addEventListener('click', event => {
   if (event.target === screenshot || event.target.closest('button')) screenshot.close();

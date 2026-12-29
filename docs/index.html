@@ -4,14 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#080809">
-  <title>Vein — A native AI code editor for Blood</title>
-  <meta name="description" content="A 3 MB macOS editor written in Blood. Vein runs the compiler and tests on AI edits, then lets you keep or undo each change. Free and open source.">
+  <title>Vein — See what the Blood compiler sees.</title>
+  <meta name="description" content="A native macOS editor for Blood. Follow values with Ownership Vision, trace side effects with Effect Map and review AI edits with Semantic Diff.">
   <link rel="canonical" href="https://karamage.github.io/vein/">
-  <meta property="og:title" content="Vein — A native AI code editor for Blood">
-  <meta property="og:description" content="Written in Blood. Just 3 MB. Compiler-checked AI edits on macOS.">
+  <meta property="og:title" content="Vein — See what the Blood compiler sees.">
+  <meta property="og:description" content="Follow values with Ownership Vision, trace side effects with Effect Map and review what AI changed with Semantic Diff. A native macOS editor for Blood.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://karamage.github.io/vein/">
   <meta property="og:image" content="https://karamage.github.io/vein/social.jpg">
+  <meta property="og:image:alt" content="Vein — See what the Blood compiler sees. Ownership Vision, Effect Map and Semantic Diff.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="mark.svg">
   <link rel="preload" href="fonts/plus-jakarta-sans-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -37,6 +38,7 @@
     <button class="menu" aria-expanded="false" aria-controls="links" aria-label="Navigation"><span></span><span></span></button>
     <nav id="links" aria-label="Main">
       <a href="#features">Features</a>
+      <a class="watch" href="#agent">Agent demo <svg><use href="#play"/></svg></a>
       <a href="#performance">Performance</a>
       <a href="https://github.com/karamage/vein#readme">Docs <svg><use href="#arrow"/></svg></a>
     </nav>
@@ -46,31 +48,59 @@
     <section class="hero" aria-label="Vein for Mac">
       <div class="art" aria-hidden="true"><div class="threads"></div></div>
       <div class="wrap intro">
-        <a class="release mono" href="https://github.com/karamage/vein/releases/latest"><b></b> v0.1.1 <i></i> Open source</a>
+        <a class="release mono" href="https://github.com/karamage/vein/releases/latest"><b></b> v0.1.1 <i></i> Native AI editor for macOS</a>
         <h1>Vein</h1>
-        <p>A native AI code editor for Blood.<br><span>Written in Blood. Just 3 MB.</span></p>
+        <p>See what the Blood compiler sees.<br><span lang="ja">Blood コンパイラが見ている世界を、あなたにも。</span></p>
         <div class="actions">
           <a class="download" href="https://github.com/karamage/vein/releases/latest/download/Vein.dmg"><svg><use href="#apple"/></svg>Download for macOS</a>
-          <a class="watch" href="#features"><svg><use href="#play"/></svg>Watch demo</a>
+          <a class="explore" href="#features">Explore features <svg><use href="#arrow"/></svg></a>
         </div>
-        <div class="system">macOS 15+ <span>·</span> Apple silicon</div>
+        <div class="system">macOS 15+ <span>·</span> Apple silicon <span>·</span> 3 MB</div>
         <button class="motion round" hidden aria-label="Pause animation"><svg><use href="#pause"/></svg></button>
       </div>
     </section>
-    <figure class="wrap preview">
-      <a href="vein.png" aria-label="Expand Vein screenshot">
-        <picture><source media="(max-width: 760px)" srcset="editor-small.webp"><img src="vein.png" width="1440" height="900" alt="Vein showing the agent’s Vec2.unit change in the editor alongside three passing tests and the option to keep or undo the edit."></picture>
+    <section class="wrap" id="features" aria-label="Vein features">
+      <div class="views" role="group" aria-label="Choose a feature to preview">
+        <label>
+          <input type="radio" name="feature" value="ownership" checked>
+          <strong>Ownership Vision</strong>
+          <span lang="ja">値の流れが見える</span>
+          <span>Follow a value through borrows, clones and moves.</span>
+        </label>
+        <label>
+          <input type="radio" name="feature" value="effects">
+          <strong>Effect Map</strong>
+          <span lang="ja">副作用の流れが見える</span>
+          <span>Trace file access and other side effects through function calls.</span>
+        </label>
+        <label>
+          <input type="radio" name="feature" value="semantic">
+          <strong>Semantic Diff</strong>
+          <span lang="ja">AI が変えた意味が見える</span>
+          <span>Review changes to services, errors and public APIs in AI edits.</span>
+        </label>
+      </div>
+      <figure class="preview">
+        <a class="ownership" href="ownership-vision.webp" aria-label="Expand Ownership Vision screenshot">
+          <img src="ownership-vision.webp" width="1200" height="750" alt="Ownership Vision shows where first borrows from names, where that borrow ends and where names moves into Crew.">
+        </a>
+        <a class="effects" href="effect-map.webp" aria-label="Expand Effect Map screenshot">
+          <img src="effect-map.webp" width="1200" height="750" loading="lazy" alt="Effect Map traces file access from note through read_log to Fs.read, and through append to Fs.write_atomic.">
+        </a>
+        <a class="semantic" href="semantic-diff.webp" aria-label="Expand Semantic Diff screenshot">
+          <img src="semantic-diff.webp" width="1200" height="750" loading="lazy" alt="All three tests passed. Semantic Diff shows that both new log readers need Fs and only first can fail with IoError.">
+        </a>
         <span class="lights"></span>
         <span class="round"><svg><use href="#expand"/></svg></span>
-      </a>
-    </figure>
-    <section class="wrap section" id="features" aria-labelledby="agent-title">
+      </figure>
+    </section>
+    <section class="wrap section" id="agent" aria-labelledby="agent-title">
       <div class="feature">
         <div>
           <p class="eyebrow mono">AI agent</p>
           <h2 id="agent-title">Claude writes.<br><span>Blood checks.</span></h2>
           <p class="body">Ask for a change with <kbd>⌘L</kbd>. Vein runs the Blood compiler and your tests on the agent’s edits. If either fails, Claude gets the error and can try again up to three times.</p>
-          <p class="body">Review each change in place. Keep it or undo it.</p>
+          <p class="body">In this example, Semantic Diff shows that Claude added a public method. Review it before you choose Keep or Undo.</p>
           <a class="text-link" href="https://github.com/karamage/vein#ai-setup-claude-code-or-the-claude-api">Set up Claude <svg><use href="#arrow"/></svg></a>
         </div>
         <div class="demo" role="group" aria-label="Interactive demo of a Vein test session" data-step="3">
@@ -89,6 +119,7 @@
 <span>    <b>else</b> { a.<u>times</u>(<strong>1.0</strong> / n) }</span>
 <span>}</span></code></pre>
             </div>
+            <p class="summary">Semantic Diff <code>+ public fn Vec2.unit</code></p>
             <div class="result" role="status">
               <p>Checks pass, 3 tests pass</p>
               <div class="review" hidden>
@@ -151,7 +182,7 @@
       <div class="wrap">
         <img src="mark.svg" alt="" width="50" height="70">
         <h2 id="install-title">Get Vein for Mac.</h2>
-        <p class="body">Free and open source. Signed and notarized by Apple.</p>
+        <p class="body">Written in Blood. Free and open source. Signed and notarized by Apple.</p>
         <a class="download" href="https://github.com/karamage/vein/releases/latest/download/Vein.dmg"><svg><use href="#apple"/></svg>Download for macOS</a>
         <p class="requirements">Requires macOS 15+ on Apple silicon and the <a href="https://blood-lang.org">Blood compiler <svg><use href="#arrow"/></svg></a></p>
       </div>
@@ -166,7 +197,7 @@
   </footer>
   <dialog aria-label="Vein editor screenshot">
     <button class="round" aria-label="Close screenshot" autofocus><svg><use href="#cross"/></svg></button>
-    <div tabindex="0" role="group" aria-label="Scrollable screenshot"><img width="1440" height="900" alt="Vec2.unit highlighted in the Vein editor, with the project files on the left, Claude on the right and three passing tests below."></div>
+    <div tabindex="0" role="group" aria-label="Scrollable screenshot"><img width="1200" height="750" alt=""></div>
   </dialog>
 </body>
 </html>

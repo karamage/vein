@@ -1,12 +1,47 @@
-# Vein: a fast, lightweight AI code editor for the Blood programming language
+# Vein
 
-Vein is a native macOS code editor (IDE) for [Blood](https://blood-lang.org), written in Blood itself. The whole app is 3 MB, with no Electron and no web view. Its AI coding agent runs on Claude Code or the Claude API, and the Blood compiler checks its edits before you see them as done.
+> **See what the Blood compiler sees.**<br>
+> Blood コンパイラが見ている世界を、あなたにも。
 
-[Website and interactive demo](https://karamage.github.io/vein/) · [Download for macOS](https://github.com/karamage/vein/releases/latest/download/Vein.dmg)
+Vein is a native macOS editor for [Blood](https://blood-lang.org) with a built-in AI coding agent. Vein itself is written in Blood. Follow a value, trace a side effect and review what an AI edit changes before you accept it.
 
-![Vein, a code editor for the Blood programming language, showing an AI agent's edit with passing compiler checks and tests](docs/vein.png)
+| Feature | What you can see |
+| --- | --- |
+| [**Ownership Vision**](#ownership-vision) | 値の流れが見える<br>Where a value is borrowed, cloned or moved |
+| [**Effect Map**](#effect-map) | 副作用の流れが見える<br>Which call needs file access and where errors are handled |
+| [**Semantic Diff**](#semantic-diff) | AI が変えた意味が見える<br>Which services, errors and public APIs changed in an AI edit |
+
+[Download for macOS](https://github.com/karamage/vein/releases/latest/download/Vein.dmg) · [Explore the three features](https://karamage.github.io/vein/#features) · [Interactive agent demo](https://karamage.github.io/vein/#agent)
+
+## Features
+
+### Ownership Vision
+
+**When can I change `names` again?** In [voyage.blood](tests/sample/src/voyage.blood#L10-L17), `first` borrows from `names` on line 11. The blue line ends at `first.len()` on line 12, the last use of that borrow. You can change `names` after that line.
+
+Place the caret on a local variable, a parameter or a `let` line. Vein uses the compiler’s analysis to mark ownership, loans, clones and moves. Select a borrower to see its owner and last use. If the compiler reports an ownership error, Vein connects it to the line that caused it. Toggle the marks with **⌥⌘O**.
+
+![Ownership Vision tracks names from its declaration through two borrows and a clone to the move into Crew.](docs/ownership-vision.webp)
+
+### Effect Map
+
+**Why does `note` need file access?** Open [logbook.blood](tests/sample/src/logbook.blood#L15-L18), click *Effect Map* above `note` or press **⌥⌘E**, and select `Fs`. Follow `note → read_log → Fs.read` to the line that reads the file. Press **Tab** to follow callers back to the test that supplies `MemFs`.
+
+The panel lists the services a function needs or provides and the errors it can raise or handle. Use the arrow keys to explore the tree, ⏎ to jump to a line, ⌥↑ and ⌥↓ to switch services, and ⌥⌘E on a row to start from that function.
+
+![Effect Map shows the calls from note to Fs.read and Fs.write_atomic.](docs/effect-map.webp)
+
+### Semantic Diff
+
+**The tests pass. What did the AI change?** In the example below, the agent added two log readers. Both need `Fs`, but only `first` can fail with `IoError`. Semantic Diff shows that distinction above *Keep* and *Undo*.
+
+Vein compares the Blood source before and after an agent or **⌘K** edit. It flags changes to `needs`, `fails`, public function signatures, explicit `.clone()` calls and FFI symbols. Expand a count to pick a function, then click a change to see the line, even if it was removed. The summary updates as you keep or undo edits.
+
+![Semantic Diff reports two functions requiring Fs and one that can fail with IoError, alongside three passing tests.](docs/semantic-diff.webp)
 
 ## Small, fast and light
+
+The whole app is 3 MB, with no Electron or web view.
 
 | | |
 | --- | --- |
@@ -38,21 +73,15 @@ open build/Vein.app     # or: build/vein path/to/project
 
 An app you build remembers where the compiler was. Started without a path, Vein opens the project you had last.
 
-## Features
+## More editor features
 
-The **AI coding agent (⌘L)** reads and edits the project. When it finishes, Vein runs `blood check` and then the tests. If either fails, the agent gets the message and tries again, up to three times. Every change stays marked in the editor until you keep or undo it, one at a time or all together.
+The **AI coding agent (⌘L)** uses Claude Code or the Claude API to read and edit the project. When it finishes, Vein runs `blood check` and then the tests. If either fails, the agent gets the message and tries again, up to three times. Every change stays marked in the editor until you keep or undo it, one at a time or all together.
 
 **Edit in place (⌘K)** rewrites the lines you selected, or fills in at the caret, and shows the difference as it is written.
-
-**Semantic Diff** appears above Keep and Undo when the agent or ⌘K changes a function’s `needs` or `fails`, a public function signature, an explicit `.clone()` call or an FFI symbol. Click a change to see the line, including a line that was removed. If several functions gained the same service, expand the count to pick one. The summary updates as you keep or undo changes.
 
 **Tab** takes what is suggested in grey: the missing arms of a `match`, the missing fields of a struct, and the next place to carry on a rename. This works offline. *AI suggestions* in the settings adds suggestions from a model.
 
 **Blood language support**: completion that knows the type before the dot, signatures while you type a call, types and docs on hover, errors next to the line, go to definition, find callers, rename across the project, run and test buttons in the code, and an outline.
-
-**Ownership Vision (⌥⌘O turns it off and on)** answers why a value can't be changed here. Rest the caret on a local or a parameter, or anywhere on its `let` line, and Vein marks where it is owned, lent, cloned and moved, with a rail along the lines a loan lasts. On a borrower it shows whose value it is and where its last use is. An ownership error is joined to the line it comes from. All of it is what the compiler says about your code; where that isn't certain, Vein makes no claim.
-
-**Effect Map (⌥⌘E)** answers why a function needs a service. Click *Effect Map* above a function that has `needs` or `fails`, and the panel lists what it needs, provides, fails with and handles. Pick `Fs`, and a tree leads call by call to the operation that touches a file; turn it around, and it leads to the callers, up to the `provide` that supplies the layer or the function that handles the error. Every row goes to its line. ↑↓←→ walk the tree, ⏎ goes there, ⇥ turns it around, ⌥↑ and ⌥↓ pick another service, and ⌥⌘E on a row starts over from that function.
 
 **Settings (⌘,, the gear, or *Vein ▸ Settings…* in the menu bar)**: theme, text size, word wrap, Vim mode, Ownership Vision, the AI backend and its models, on one screen. Changes apply at once and are kept in `~/.config/vein/settings.json`, which *Open Settings File* opens.
 
