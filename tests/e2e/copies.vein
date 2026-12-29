@@ -1,0 +1,39 @@
+# What is copied and what is borrowed, as the real compiler tells it.
+wait 900
+open src/voyage.blood 32 1
+wait 900
+absent ◆ explicit copy
+key ⌥⌘C
+expect Clone Lens is on
+wait 2500
+expect ○ borrows
+expect ◆ explicit copy in a loop, avoidable
+expect ◆ may copy in a loop, avoidable
+expect ◇ plain copy
+absent vein_plain
+shot @OUT/copies.png
+# The list has the loops' copies only, and what the compiler thinks of a borrow.
+cmd Show Copies in Loops
+expect Drop .clone()
+expect Use get_view
+expect A borrow was refused
+absent let spare = names.clone()voyage
+# Taking a borrow changes the file, which still checks.
+click 862 684
+wait 2500
+absent Drop .clone()
+expect Use get_view
+click 862 684
+wait 2500
+absent Use get_view
+expect A borrow was refused
+key ⌘S
+cmd Check Project
+wait 2500
+expect ok: check
+cmd Show Copies in Loops
+key ⌥⌘C
+expect Clone Lens is off
+absent A borrow was refused
+absent ○ borrows
+wait 10

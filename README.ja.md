@@ -153,6 +153,7 @@
 
 - **オフラインで即座に動く Tab 補完**: ネットワークを使わずにグレーの候補を提示し、**Tab** で確定できます。`match` の足りない分岐、構造体リテラルの足りないフィールド、直前の編集・リネームを次に適用すべき箇所をローカルで補完します。設定で *AI suggestions* を有効にすると、モデルによる補完候補も重ねられます。
 - **Derive Peek（`⌥⌘P`）**: `@derive` をクリックすると、コンパイラが生成したコードを型定義の直下で読めます。必要な実装だけを開いたりコピーしたりでき、閉じると元の位置に戻ります。未保存の編集があるときは、保存済みのファイルに対する結果であることを表示します。
+- **Clone Lens（`⌥⌘C`）**: 値を複製する箇所と借用で済んでいる箇所をコードの横に表示します。`◆ explicit copy` は明示的な複製、`◆ may copy` は `Vec.get` のように要素があれば複製する呼び出し、`○ borrows` は借用、`◇ plain copy` は数値などメモリを持たない値の複製です。*Copies* パネルにはループ内の複製が並び、複製をなくしてもコンパイラが受け入れる箇所は、ワンクリックで複製を外すか借用に置き換えられます。初期設定ではオフです。
 - **充実した Blood 言語サポート**:
   - コンパイラのシンボルマップ（`blood map`）にもとづく、ドットの前の型を踏まえた補完
   - 関数呼び出し入力中のシグネチャ表示、ホバーでの型とドキュメント表示（**⌃K**）
@@ -162,7 +163,7 @@
 ### 6. Vim モード・設定・エディタ機能
 
 - **本格的な Vim モード**: 設定画面または **⇧⌘P** の *Toggle Vim Mode* で有効化できます。Normal / Insert / Visual / Visual Line モード、各種モーション、オペレータ（`d`, `c`, `y`, `<`, `>`, `gu`, `gU`, `g~`, `gc`）、テキストオブジェクト（`iw`/`aw`、引用符、括弧、段落）、回数指定、レジスタ（`"+` はクリップボード）、`.` リピート、`/`・`?` 検索、折りたたみ（`za`/`zo`/`zc`/`zM`/`zR`）、ジャンプ履歴（`⌃O`/`⌃I`）、よく使う `:` コマンドを Vein の `⌘` ショートカットと併用できます。コマンド入力は IME を通さず処理されるため、日本語入力がオンのままでも操作できます。
-- **1 画面で完結する設定（`⌘,`）**: テーマ（Dark / Light）、文字サイズ、折り返し、Vim モード、Ownership Vision、AI バックエンドとモデル、エージェント自動検証、AI 補完を 1 画面で変更できます。変更は即時反映され、`~/.config/vein/settings.json` に保存されます（*Open Settings File* で直接開けます）。
+- **1 画面で完結する設定（`⌘,`）**: テーマ（Dark / Light）、文字サイズ、折り返し、Vim モード、Ownership Vision、Clone Lens、AI バックエンドとモデル、エージェント自動検証、AI 補完を 1 画面で変更できます。変更は即時反映され、`~/.config/vein/settings.json` に保存されます（*Open Settings File* で直接開けます）。
 - **日常の開発に必要なネイティブ機能**: ファイルパレット（**⌘P**）、コマンドパレット（**⇧⌘P**）、ファイル内・プロジェクト内シンボル検索（**⇧⌘O** / **⌘T**）、マルチカーソル（**⌥⌘↑/↓**, **⌘D**, **⇧⌘L**）、コード折りたたみ（**⌥⌘[** / **⌥⌘]**）、プロジェクト横断の検索・置換（**⇧⌘F**）、Git の変更一覧・前回コミットとの比較・ステージ・コミット（**⌃⇧G**）、内蔵 PTY ターミナル（**⌃`**）。
 
 ## ⚡ 小さく、速く、軽い
@@ -238,7 +239,7 @@ build/vein tests/sample
 | --- | --- | --- | --- |
 | コマンドパレット | **⇧⌘P** | ファイルを開く | **⌘P** |
 | Ownership Vision 切り替え | **⌥⌘O** | Effect Map を表示 | **⌥⌘E** |
-| Derive Peek 切り替え | **⌥⌘P** | | |
+| Derive Peek 切り替え | **⌥⌘P** | Clone Lens 切り替え | **⌥⌘C** |
 | AI エージェント開閉 | **⌘L** | インライン AI 編集 | **⌘K** |
 | AI 変更をすべて Keep | **⌘⏎** | AI 変更をすべて Undo | **⌘⌫** |
 | 問題を AI で修正 | **⇧⌘.** | 選択範囲をチャットへ追加 | **⇧⌘A** |
@@ -261,6 +262,7 @@ build/vein tests/sample
   "word_wrap": false,
   "vim_mode": false,
   "ownership_vision": true,
+  "clone_lens": false,
   "ai_backend": "claude",
   "ai_model": "",
   "ai_tab": false,
@@ -332,6 +334,7 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 │   ├── Effect Map（src/effects.blood）— blood show --callers とシグネチャからサービス／エラー経路を構築
 │   ├── Semantic Diff（src/semantic.blood）— 編集前後のソースから副作用・エラー・公開 API・clone・FFI を比較
 │   ├── Derive Peek（src/peek.blood）— blood show --expanded から生成コードを取得
+│   ├── Clone Lens（src/copies.blood）— blood lsp が解決した署名を読み、関数の写しで借用への置き換えを検証
 │   └── オフライン補完（src/complete.blood, src/flow.blood）— 型認識ドット補完とゴーストテキスト提案
 ├── AI バックエンド（src/ai.blood, src/agent.blood）
 │   ├── Claude Code の stream-json と Anthropic SSE を共通イベントへ統合
@@ -354,6 +357,7 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 - `blood fmt` がまだ存在しないため、*Tidy Indentation* はインデントのみを整えます。
 - リネームと *プロジェクト内置換* は意味解析ではなく単語単位で動作します。同じ名前が複数の用途で使われている場合は変更内容を確認してください。
 - Ownership Vision はトップレベル関数とテストの `let` および引数を対象とし、パターン、ループ、クロージャ引数の名前は対象外です。開いているプロジェクトに属しエラーのないファイルで動作し、条件を満たさない場合はカーソル位置に理由を表示します。非常に長い関数では一部の文のみを解析します。
+- Clone Lens が示すのは複製が起こりうる箇所で、実際の回数やコストではありません。実測には `blood profile --alloc` を使ってください。対象は、前面のファイルにある `.clone()`、`.to_owned()`、標準ライブラリの呼び出し、添字で値を取り出す `let` です。借用への置き換えは、エラーのないファイルのトップレベル関数とテストについて、1 箇所ずつ検証します。
 - Effect Map は保存済みのファイルを読み込みます。呼び出し関係はコンパイラから取得し、呼び出し行はその関数内で名前が一致する最初の行を示します。ライブラリ内部の呼び出しは辿らず、`Result` から `?` で伝播されたエラーの発生元は追跡しません。
 - Semantic Diff は各ファイル内で Blood のソースを比較します。トップレベル関数とメソッドを名前で対応づけるため、リネームやファイル間移動は削除と追加として表示されることがあります。変更行内の明示的な clone 呼び出しと、`extern service` および `@export` の名前付き FFI インポート・エクスポートを集計します。エイリアスの解決や実行時コピーの推定は行いません。
 - Vim モードでは矩形選択、マクロ、マークに対応しておらず、`/` と `:s` は正規表現ではなくプレーンテキストで検索します。
@@ -383,6 +387,7 @@ vein/
 │   ├── effects.blood          # Effect Map（呼び出し・サービス／エラーグラフ）
 │   ├── semantic.blood         # Semantic Diff（副作用・エラー・公開 API・clone・FFI）
 │   ├── peek.blood             # Derive Peek（@derive の生成コード）
+│   ├── copies.blood           # Clone Lens（複製・借用の表示と置き換えの検証）
 │   ├── ai.blood               # AI エージェント・⌘K インライン編集・Tab 補完・ストリーム処理
 │   ├── agent.blood            # Messages API ツールループ＆プロジェクトルート境界チェック
 │   ├── lsp.blood              # blood lsp クライアント
@@ -392,11 +397,11 @@ vein/
 │   ├── paint*.blood           # フレーム・エディタ・パネル・Semantic Diff 描画
 │   ├── settings.blood         # アプリ内設定画面
 │   ├── cmd.blood              # コマンド一覧と macOS ショートカット定義
-│   └── *_test.blood           # ユニットテスト（buffer / sight / effects / semantic / vim / settings / logic）
+│   └── *_test.blood           # ユニットテスト（buffer / sight / effects / semantic / peek / copies / vim / settings / logic）
 ├── mac/menu.m                 # ネイティブ AppKit メニューバー統合
 ├── tests/
 │   ├── sample/                # Orbit サンプル Blood プロジェクト（voyage / logbook / vec2 / main）
-│   ├── e2e/*.vein             # ヘッドレス E2E セッションテスト（16 スイート）
+│   ├── e2e/*.vein             # ヘッドレス E2E セッションテスト（17 スイート）
 │   └── stub/                  # オフライン E2E 用の claude / curl スタブ
 ├── scripts/
 │   ├── app.sh                 # build/Vein.app をビルド（--dev またはサイズ最適化リリース）
@@ -410,7 +415,7 @@ vein/
 ### コマンド
 
 ```sh
-scripts/test.sh                                   # ユニットテストと 16 件の E2E セッション（AI アカウント不要）
+scripts/test.sh                                   # ユニットテストと 17 件の E2E セッション（AI アカウント不要）
 scripts/bench.sh                                  # ビルド済みアプリのサイズ、速度、メモリを計測
 scripts/app.sh --dev                              # build/Vein.app の高速デバッグビルド
 build/vein PROJECT --script FILE.vein             # 非表示ウィンドウでセッションを再生

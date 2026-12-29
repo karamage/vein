@@ -250,7 +250,7 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
             a.search.found = parse_grep(out, a.search.asked, a.search.exact || a.search.regex, a.root)
             if code == 2 { a.say(err.trim()) }
         }
-        .MapStd => { let m = std.mem.replace(mut a.map_std, MapFeed {}); if code == 0 && !m.found.is_empty() { a.known_std = m.found; a.effects_changed(true) } else { let _ = a.map_again() } }
+        .MapStd => { let m = std.mem.replace(mut a.map_std, MapFeed {}); if code == 0 && !m.found.is_empty() { a.known_std = m.found; a.worth = Map.new(); a.effects_changed(true) } else { let _ = a.map_again() } }
         .MapHere => { let m = std.mem.replace(mut a.map_here, MapFeed {}); let ok = code == 0 && !m.found.is_empty(); a.map_lost = !ok; if ok { a.known = m.found }; if ok || !a.map_again() { a.effects_changed(ok); a.peeks_changed() } }
         .Guide => if code == 0 { a.guide = out.clone() }
         // Closing the window without choosing is an error to osascript and nothing to us.
@@ -736,6 +736,7 @@ priv fn App.load_settings(mut a: App, text: str) {
     s.wrap = sub_bool(v, "word_wrap")
     s.vim = sub_bool(v, "vim_mode")
     if v.get_view("ownership_vision") is .Some(x) { s.ownership = x.as_bool() ?? true }
+    s.clone_lens = sub_bool(v, "clone_lens")
     a.settings = s.clone()
     a.theme = if s.dark { Theme.dark() } else { Theme.light() }
     a.want_guide()
@@ -744,7 +745,7 @@ priv fn App.load_settings(mut a: App, text: str) {
 
 pub fn App.settings_text(a: App) -> str {
     let s = a.settings
-    "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"word_wrap\": ${s.wrap},\n  \"vim_mode\": ${s.vim},\n  \"ownership_vision\": ${s.ownership},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
+    "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"word_wrap\": ${s.wrap},\n  \"vim_mode\": ${s.vim},\n  \"ownership_vision\": ${s.ownership},\n  \"clone_lens\": ${s.clone_lens},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
 }
 
 pub fn App.keep_settings(mut a: App) {
@@ -807,6 +808,7 @@ pub fn App.keep_session(mut a: App) {
 pub fn App.tick(mut a: App, now: u64) {
     a.now = now
     a.watch_caret()
+    a.watch_copies()
     let t = a.timers
     if t.lsp != 0 && t.lsp <= now {
         a.timers.lsp = 0
@@ -827,6 +829,7 @@ pub fn App.tick(mut a: App, now: u64) {
     if t.tree != 0 && t.tree <= now { a.timers.tree = 0; a.ask_for(.Tree) }
     if t.session != 0 && t.session <= now { a.timers.session = 0; a.keep_session() }
     if t.sight != 0 && t.sight <= now { a.timers.sight = 0; a.look() }
+    if a.timers.copies != 0 && a.timers.copies <= now { a.timers.copies = 0; a.copies_due() }
     if t.maps != 0 && t.maps <= now { a.timers.maps = 0; a.read_maps() }
     if t.hover != 0 && t.hover <= now { a.timers.hover = 0; a.hover_now() }
     if !a.toast.is_empty() && a.toast_until <= now { a.toast = ""; a.stale = true }
@@ -844,7 +847,7 @@ pub fn App.nap(a: App) -> u64 {
     // With the focus elsewhere only the check for changed files is left.
     let until = a.now + (if a.focused && !a.resting() { 530 - (a.now - a.typed_at) / MS % 530 + 1 } else { 1000 }) * MS
     let t = a.timers
-    for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, t.sight, t.maps, a.toast_until] {
+    for due in [t.lsp, t.symbols, t.search, t.complete, t.ghost, t.tree, t.session, t.hover, t.sight, t.copies, t.maps, a.toast_until] {
         if due > a.now && due < until { until = due }
     }
     std.num.max((until - a.now) / MS, 5)

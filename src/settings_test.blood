@@ -44,7 +44,7 @@ test "settings: keys reach every row and leave the file alone" {
     press(mut a, "↑")
     press(mut a, "↑")
     press(mut a, "↑")
-    assert a.setting_at == 9
+    assert a.setting_at == 10
     press(mut a, "⎋")
     assert a.focus is .Editor
 }

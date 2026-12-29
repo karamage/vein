@@ -19,3 +19,16 @@ pub fn launch(ship: str) -> u64 {
     size += lead.len()
     size + spare.len() + board(move crew)
 }
+
+/// Everyone on board, crew by crew. Two of the copies in here could be borrows.
+pub fn muster(crews: Vec<Crew>, ports: Map<str, str>, berths: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..crews.len() {
+        let ship = crews[i].ship.clone()
+        let port = ports.get(ship) ?? "at sea"
+        let room = berths.get(i) ?? 0
+        if ship.len() + port.len() > room { continue }
+        for n in crews[i].names { out.push(n.clone()) }
+    }
+    out
+}

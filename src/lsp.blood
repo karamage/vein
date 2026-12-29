@@ -2,7 +2,7 @@
 namespace vein
 
 @derive(Copy, Eq)
-pub enum Want { Init, Hover, Definition, Symbols, Folds, TypeOf }
+pub enum Want { Init, Hover, Definition, Symbols, Folds, TypeOf, Copies }
 
 pub struct Asked {
     pub id: u64
@@ -124,6 +124,7 @@ pub fn App.lsp_sync(mut a: App) {
         a.lsp_send(body)
         // Another question came first, so the one about ownership has to be asked again.
         if a.lsp.gaze is .Some(g) && g.doc == a.docs[i].id { a.lsp.gaze = .None; a.timers.sight = a.after(400) }
+        if a.copies.version != 0 && a.copies.doc == a.docs[i].id { a.put_off_copies() }
     }
 }
 
@@ -132,13 +133,37 @@ pub fn App.lsp_sync(mut a: App) {
 pub fn App.lsp_probe(mut a: App, ix: u64, text: str, move g: Gaze) {
     a.lsp_sync()
     let g = g
-    g.version = a.lsp.version + 1 + a.lsp.version % 2
-    a.lsp.version = g.version
-    a.lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":${q(uri_of(a.docs[ix].path))},\"version\":${g.version}},\"contentChanges\":[{\"text\":${q(text)}}]}}")
+    g.version = a.lsp_show(ix, text)
     a.lsp.gaze = .Some(g)
     // The sync above may have taken back an older question; this one replaces it.
     a.timers.sight = 0
+}
+
+/// The same for Clone Lens. Returns the version the answer will carry.
+pub fn App.lsp_try(mut a: App, ix: u64, text: str) -> u64 {
+    a.lsp_sync()
+    a.lsp_show(ix, text)
+}
+
+priv fn App.lsp_show(mut a: App, ix: u64, text: str) -> u64 {
+    let version = a.lsp.version + 1 + a.lsp.version % 2
+    a.lsp.version = version
+    a.lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":${q(uri_of(a.docs[ix].path))},\"version\":$version},\"contentChanges\":[{\"text\":${q(text)}}]}}")
     a.docs[ix].lsp_rev = .Some(std.u64.MAX)
+    version
+}
+
+/// Asks what stands at many places of an open document at once. Takes back what `want` asked before.
+pub fn App.lsp_ask_all(mut a: App, ix: u64, spots: Vec<Pos>, want: Want) {
+    a.lsp_sync()
+    a.lsp.asked.retain({ x => x.want != want })
+    let path = a.docs[ix].path.clone()
+    for at in spots {
+        let id = a.lsp.next
+        a.lsp.next += 1
+        a.lsp.asked.push(Asked { id, want, path: path.clone(), at })
+        a.lsp_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${q(uri_of(path))}},\"position\":{\"line\":${at.line},\"character\":${to_utf16(a.docs[ix].buf.lines[at.line], at.col)}}}}")
+    }
 }
 
 pub fn App.lsp_close(mut a: App, path: str) {
@@ -196,7 +221,7 @@ priv fn App.on_lsp_message(mut a: App, m: std.json.Value) {
     if method == "textDocument/publishDiagnostics" {
         let p = sub(m, "params")
         let version = sub_num(p, "version")
-        if version % 2 == 1 { a.on_probe(version, list_of(sub(p, "diagnostics"))) } else { a.on_diagnostics(path_of(sub_str(p, "uri")), list_of(sub(p, "diagnostics"))) }
+        if version % 2 == 1 && version == a.copies.version { a.on_copies_tried(list_of(sub(p, "diagnostics"))) } else if version % 2 == 1 { a.on_probe(version, list_of(sub(p, "diagnostics"))) } else { a.on_diagnostics(path_of(sub_str(p, "uri")), list_of(sub(p, "diagnostics"))) }
         return
     }
     if !method.is_empty() {
@@ -219,6 +244,7 @@ priv fn App.on_lsp_message(mut a: App, m: std.json.Value) {
         }
         .Hover => a.on_hover(was, sub_str(sub(r, "contents"), "value"))
         .TypeOf => a.on_type(was, sub_str(sub(r, "contents"), "value"))
+        .Copies => a.on_copy_sig(was, sub_str(sub(r, "contents"), "value"))
         .Definition => {
             let spot = if r.is_array() { (r.at_view(0).map({ move v => v.to_owned() })) ?? std.json.Value.Null } else { r }
             let uri = sub_str(spot, "uri")

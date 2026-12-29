@@ -1,0 +1,181 @@
+namespace vein
+
+const GET: str = "pub fn std.Vec.get<T: std.Clone>(v: std.Vec<T>, i: u64) -> T fails { std.NotFound }"
+const VIEW: str = "pub fn std.Vec.get_view<T>(v: std.Vec<T>, i: u64) -> std.Option<view T>"
+const KEYS: str = "pub fn std.Map.keys<K: std.Clone, V>(m: std.Map<K, V>) -> std.Vec<K>"
+const KEYS_VIEW: str = "pub fn std.Map.keys_view<K, V>(m: std.Map<K, V>) -> std.Vec<view K> from { m }"
+
+const HOLD: str = "namespace app\n\npub fn go(xs: Vec<str>, ns: Vec<u64>) -> u64 {\n    let n: u64 = 0\n    for i in 0..xs.len() {\n        let a = xs.get(i) ?? \"\"\n        n += a.len() + (ns.get(i) ?? 0)\n    }\n    let b = xs[0]\n    let c = b.clone()\n    n + c.len()\n}\n"
+
+priv fn known_here() -> Vec<Known> {
+    let out: Vec<Known> = []
+    for s in [GET, VIEW, KEYS, KEYS_VIEW] { out.push(Known { name: s[7..(try s.find("<")).ok() ?? 7].clone(), kind: "fn", sig: s.clone() }) }
+    out
+}
+
+priv fn names_worth(names: Vec<str>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for n in names { out.insert(n.clone(), true) }
+    out
+}
+
+/// The places in the body of a function, as method and whether a loop is around it.
+priv fn found(body: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for h in handings_in(split_lines("fn f() {\n$body\n}"), names_worth(["get", "keys"])) { out.push((h.method.clone(), h.looped)) }
+    out
+}
+
+/// An app with the lens on and the server there, after it was asked about the file.
+priv fn lens_app(text: str) -> App {
+    let a = app_with(text)
+    a.w = 1600.0
+    a.settings.ownership = false
+    a.settings.clone_lens = true
+    a.known_std = known_here()
+    a.lsp.started = true
+    a.lsp.ready = true
+    a.tick(a.now + MS)
+    a.tick(a.now + 500 * MS)
+    a
+}
+
+priv fn hear(mut a: App, body: str) { a.on_lsp(std.bytes.Bytes.from_vec(std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n$body"))) }
+
+/// Answers every question about a call as the server would.
+priv fn resolve(mut a: App) {
+    for q in a.lsp.asked.clone() {
+        if !(q.want is .Copies) { continue }
+        let word = a.docs[0].buf.lines[q.at.line][q.at.col..].clone()
+        let sig = if word.starts_with("get_view(") { VIEW } else { GET }
+        hear(mut a, "{\"jsonrpc\":\"2.0\",\"id\":${q.id},\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```blood\\n${sig[4..]}\\n```\\n\\n---\\n\\nWords.\"}}}")
+    }
+}
+
+/// Refuses the lines given, and the canary.
+priv fn refuse(mut a: App, lines: Vec<u64>, canary: bool) {
+    let items: Vec<str> = []
+    let all = lines.clone()
+    if canary { all.push(a.copies.canary) }
+    for l in all { items.push("{\"range\":{\"start\":{\"line\":$l,\"character\":0},\"end\":{\"line\":$l,\"character\":1}},\"severity\":1,\"code\":\"${if l == a.copies.canary { "use_after_move" } else { "type_argument" }}\",\"message\":\"rejected\"}") }
+    hear(mut a, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p/src/a.blood\",\"version\":${a.copies.version},\"diagnostics\":[${std.text.join(items, ",")}]}}")
+}
+
+/// First line of the trial for what stands on `line`.
+priv fn trial_of(a: App, line: u64, swap: bool) -> u64 {
+    for t in a.copies.trials { if a.copies.sites[t.site].line == line && t.swap == swap { return t.from } }
+    assert false
+    0
+}
+
+test "copies: a signature tells a copy from a borrow" {
+    assert hand_of(GET) is .Maybe
+    assert hand_of(VIEW) is .Borrows
+    assert hand_of(KEYS) is .Copies
+    assert hand_of(KEYS_VIEW) is .Borrows
+    assert hand_of("fn std.Vec.append_cloned<T: std.Clone>(mut v: std.Vec<T>, more: std.Vec<T>)") is .Copies
+    // Moved in and out again, made anew, and not the standard library's.
+    assert hand_of("fn std.Option.or<T: std.Clone>(move o: std.Option<T>, move d: T) -> T") is .Unknown
+    assert hand_of("fn std.Vec.len<T>(v: std.Vec<T>) -> u64") is .Unknown
+    assert hand_of("fn app.get<T: std.Clone>(v: std.Vec<T>) -> T") is .Unknown
+    assert hand_of("") is .Unknown
+    assert twin_of(known_here(), GET) == "get_view"
+    assert twin_of(known_here(), KEYS) == "keys_view"
+    assert twin_of(known_here(), "fn std.Set.items<T: std.Clone>(s: std.Set<T>) -> std.Vec<T>") == ""
+}
+
+test "copies: loops are what is done again, and not what they walk" {
+    assert found("    let a = b.clone()") == [("clone", false)]
+    assert found("    for x in xs.clone() { f(x.clone()) }\n    y.clone()") == [("clone", false), ("clone", true), ("clone", false)]
+    assert found("    while m.get(i) is .Some(x) {\n        i += 1\n    }\n    m.get(i)") == [("get", true), ("get", false)]
+    assert found("    loop { if a { b.keys() } }") == [("keys", true)]
+    assert found("    for x in xs.map({ y => y.clone() }) {\n        x.clone()\n    }") == [("clone", false), ("clone", true)]
+    assert found("    let v = [x.clone() for x in m.keys()]") == [("clone", true), ("keys", false)]
+    // Strings and comments aren't code, what a string interpolates is.
+    assert found("    // a.clone()\n    \"a.clone() $${b.clone()}\"") == [("clone", false)]
+    assert found("    let a = xs[0].name\n    let b = xs[0..2]\n    let c = f(xs[0])") == [("", false)]
+    assert handings_in(split_lines("impl std.Show for A {\n    fn show(a: A) { a.b.clone() }\n}"), Map.new()).any({ h => !h.looped && h.unit is .None })
+}
+
+test "copies: what is tried is the same line with one call changed" {
+    let h = handings_in(split_lines("fn f() {\n    let a = b.c[0].clone() + d.get(1)\n}"), names_worth(["get"]))
+    assert h[0].tried(false, "") == "    let a = vein_plain(b.c[0]) + d.get(1)"
+    assert Handing { sig: GET, hand: .Maybe, ..h[1].clone() }.tried(false, "vein_plain_3") == "    let a = b.c[0].clone() + vein_plain_3(d, 1)"
+    let dots = handings_in(split_lines("fn f() {\n    g(A { ..s.t.clone() }, 0..a[1..2].clone())\n}"), Map.new())
+    assert dots[0].tried(false, "") == "    g(A { ..vein_plain(s.t) }, 0..a[1..2].clone())"
+    assert dots[1].tried(false, "") == "    g(A { ..s.t.clone() }, 0..vein_plain(a[1..2]))"
+    assert plain_twin(GET, 3) == "fn vein_plain_3<T: std.Copy>(v: std.Vec<T>, i: u64) -> T fails { std.NotFound } { std.Vec.get(v, i)? }"
+    assert plain_twin("fn std.Map.grow<V: std.Clone>(mut m: std.Map<str, V>) -> V", 0).is_empty()
+    assert sig_in("```blood\nfn std.a(\n    x: u8,\n)\n```\n\n---\n\nfn no()") == "fn std.a( x: u8, )"
+}
+
+test "copies: marks come from the compiler's answers" {
+    let a = lens_app(HOLD)
+    assert a.copies.stage is .Asking
+    resolve(mut a)
+    a.paint()
+    assert a.copies.stage is .Trying && a.copies.version % 2 == 1
+    assert shows(a, "◆ may copy in a loop") && shows(a, "◆ explicit copy") && shows(a, "○ borrows")
+    a.panel_open = true
+    a.panel = .Copies
+    a.paint()
+    assert shows(a, "Checking…")
+    // `ns` holds numbers: only that call's trial isn't refused, and neither is the borrow on line 5.
+    let no: Vec<u64> = [trial_of(a, 5, false), trial_of(a, 6, true), trial_of(a, 8, false), trial_of(a, 9, false)]
+    refuse(mut a, no, true)
+    a.paint()
+    assert a.copies.stage is .Rest && a.copies.version == 0
+    assert shows(a, "◆ may copy in a loop, avoidable") && shows(a, "◇ plain copy")
+    assert a.copies.in_loops().len() == 1 && shows(a, "Use get_view")
+    // The questions never show as problems, and the file's own text went back.
+    assert a.diags.is_empty() && a.docs[0].lsp_rev == Option<u64>.Some(a.docs[0].buf.rev)
+    a.act(.Borrow(a.copies.in_loops()[0]), 0.0, 0.0, ui.Mods {}, 1)
+    assert a.docs[0].buf.lines[5] == "        let a = xs.get_view(i) ?? \"\""
+    a.run(.Undo)
+    assert a.docs[0].buf.text() == HOLD
+}
+
+test "copies: silence counts for nothing without the canary" {
+    let a = lens_app(HOLD)
+    resolve(mut a)
+    refuse(mut a, [], false)
+    a.paint()
+    assert a.copies.stage is .Rest && !a.copies.sites.any({ s => s.plain || s.fit is .Fits })
+    // The checker stumbled over one trial: the others are sent once more without it.
+    let c = lens_app(HOLD)
+    resolve(mut c)
+    let n = c.copies.trials.len()
+    refuse(mut c, [trial_of(c, 5, true)], false)
+    assert c.copies.stage is .Trying && c.copies.trials.len() == n - 1
+    refuse(mut c, [], true)
+    assert c.copies.stage is .Rest && !c.copies.sites.any({ s => s.line == 5 && s.fit is .Fits }) && c.copies.sites.any({ s => s.plain })
+    let b = lens_app(HOLD)
+    resolve(mut b)
+    // An error in the file itself.
+    refuse(mut b, [3], true)
+    assert !b.copies.sites.any({ s => s.plain || s.fit is .Fits })
+}
+
+test "copies: an edit moves the marks and asks again, and other questions put it off" {
+    let a = lens_app(HOLD)
+    resolve(mut a)
+    let n = a.copies.todo.len() + a.copies.trials.len()
+    // Another question gives the server the file's own text back.
+    assert a.lsp_at(0, Pos {}, .Symbols)
+    assert a.copies.version == 0 && a.copies.trials.is_empty() && a.copies.todo.len() == n
+    a.tick(a.now + 400 * MS)
+    assert a.copies.version != 0
+    a.docs[0].buf.select(Sel.point(Pos.at(2, 0)))
+    press(mut a, "⏎")
+    a.tick(a.now + MS)
+    assert a.copies.stage is .Rest && a.copies.version == 0
+    assert a.copies.sites.any({ s => s.line == 10 && s.method == "clone" })
+    a.docs[0].buf.select(Sel.point(Pos.at(10, 0)))
+    a.type_text("/")
+    a.tick(a.now + MS)
+    assert !a.copies.sites.any({ s => s.method == "clone" })
+    press(mut a, "⌥⌘C")
+    a.tick(a.now + MS)
+    a.paint()
+    assert a.copies.sites.is_empty() && !shows(a, "○ borrows") && a.timers.copies == 0
+}

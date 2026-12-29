@@ -153,6 +153,7 @@
 
 - **Instant offline Tab suggestions**: press **Tab** to accept grey ghost text computed locally with zero network calls — missing arms of a `match`, missing fields of a struct literal, and the next site to carry on an edit or rename. Enable *AI suggestions* in Settings to layer model completions on top.
 - **Derive Peek (`⌥⌘P`)**: click `@derive` to read the code the compiler generates for a type right below it. Open only the implementations you want, copy one, and close it to return to where you were. After an unsaved edit it says that it shows the file as saved.
+- **Clone Lens (`⌥⌘C`)**: see where values are copied and where they are only borrowed — `◆ explicit copy`, `◆ may copy` for calls such as `Vec.get`, `○ borrows`, and `◇ plain copy` for numbers and other values that own no memory. The *Copies* panel lists the copies made in loops. Where the compiler accepts the code without the copy, one click takes it out or puts a borrow in its place. Off until you turn it on.
 - **Full Blood language support**:
   - Type-aware dot completion derived from the compiler’s symbol map (`blood map`)
   - Signature help while typing calls, plus types and docs on hover (**⌃K**)
@@ -162,7 +163,7 @@
 ### 6. Vim Mode, Settings & Everyday Editing
 
 - **First-class Vim mode**: enable in Settings or via *Toggle Vim Mode* in **⇧⌘P**. Supports normal, insert, visual and visual line modes, motions, operators (`d`, `c`, `y`, `<`, `>`, `gu`, `gU`, `g~`, `gc`), text objects (`iw`/`aw`, quotes, brackets, paragraphs), counts, registers (`"+` for system clipboard), `.` repeat, `/` and `?` search, folds (`za`/`zo`/`zc`/`zM`/`zR`), jump list (`⌃O`/`⌃I`), and common `:` commands alongside Vein’s `⌘` shortcuts. Normal/visual commands bypass the macOS IME so they work smoothly even with Japanese input enabled.
-- **One-screen Settings (`⌘,`)**: adjust theme (Dark / Light), text size, word wrap, Vim mode, Ownership Vision, AI backend, model, agent verification, and AI suggestions with instant live apply. Stored as plain JSON in `~/.config/vein/settings.json` (*Open Settings File* opens it directly).
+- **One-screen Settings (`⌘,`)**: adjust theme (Dark / Light), text size, word wrap, Vim mode, Ownership Vision, Clone Lens, AI backend, model, agent verification, and AI suggestions with instant live apply. Stored as plain JSON in `~/.config/vein/settings.json` (*Open Settings File* opens it directly).
 - **Complete native workbench**: fuzzy file palette (**⌘P**), command palette (**⇧⌘P**), symbol search in file (**⇧⌘O**) and project (**⌘T**), multiple carets (**⌥⌘↑/↓**, **⌘D**, **⇧⌘L**), code folding (**⌥⌘[** / **⌥⌘]**), project search & replace (**⇧⌘F**), Git changes / diff comparison / staging / commits (**⌃⇧G**), and a built-in PTY terminal (**⌃`**).
 
 ## ⚡ Small, fast and light
@@ -238,7 +239,7 @@ build/vein tests/sample
 | --- | --- | --- | --- |
 | Show All Commands | **⇧⌘P** | Go to File | **⌘P** |
 | Toggle Ownership Vision | **⌥⌘O** | Show Effect Map | **⌥⌘E** |
-| Toggle Derive Peek | **⌥⌘P** | | |
+| Toggle Derive Peek | **⌥⌘P** | Toggle Clone Lens | **⌥⌘C** |
 | Toggle Agent | **⌘L** | Edit with AI (inline) | **⌘K** |
 | Accept All AI Changes | **⌘⏎** | Reject All AI Changes | **⌘⌫** |
 | Fix Problem with AI | **⇧⌘.** | Add Selection to Chat | **⇧⌘A** |
@@ -261,6 +262,7 @@ Settings live in `~/.config/vein/settings.json` (editable in the **⌘,** Settin
   "word_wrap": false,
   "vim_mode": false,
   "ownership_vision": true,
+  "clone_lens": false,
   "ai_backend": "claude",
   "ai_model": "",
   "ai_tab": false,
@@ -331,6 +333,7 @@ Vein.app (~3.0 MB native Blood binary + AppKit menu shim)
 │   ├── Effect Map (src/effects.blood) — builds call/effect graph from blood show --callers & signatures
 │   ├── Semantic Diff (src/semantic.blood) — compares Blood source signatures, effects, clones & FFI
 │   ├── Derive Peek (src/peek.blood) — reads generated code from blood show --expanded
+│   ├── Clone Lens (src/copies.blood) — reads resolved signatures from blood lsp & tries borrows on copies of a function
 │   └── Offline Completion (src/complete.blood, src/flow.blood) — type-aware dot completion & ghost text
 ├── AI Backends (src/ai.blood, src/agent.blood)
 │   ├── Streaming parser for Claude Code stream-json and Anthropic SSE
@@ -353,6 +356,7 @@ Vein.app (~3.0 MB native Blood binary + AppKit menu shim)
 - `blood fmt` doesn't exist yet, so *Tidy Indentation* only fixes indentation.
 - Rename and *replace in project* work on whole words, not on meaning. Check the changes when a name is used for two things.
 - Ownership Vision asks about names from `let` and parameters of top-level functions and tests, not about those from patterns, loops and closure parameters. The file has to be part of the open project and free of errors; if not, Vein says so at the caret. In very long functions it asks about some of the statements only.
+- Clone Lens shows where a copy can happen, not how often one does or what it costs; `blood profile --alloc` measures that. It covers `.clone()`, `.to_owned()`, calls into the standard library and `let` from an index, in the file in front. Borrows are tried in top-level functions and tests of a file without errors, one at a time.
 - Effect Map reads the files as saved. Who calls whom comes from the compiler; the line of a call is the first in the function that fits its name. Calls inside the libraries aren't followed, and an error passed on with `?` from a `Result` is not traced to its source.
 - Semantic Diff compares Blood source within each file. It matches top-level functions and methods by name, so a rename or a move between files can appear as a removal and an addition. It counts explicit clone calls in changed lines and named FFI imports and exports in `extern service` and `@export`. It does not resolve aliases or infer runtime copies.
 - Vim mode has no block selection, macros or marks, and `/` and `:s` look for plain text, not patterns.
@@ -382,6 +386,7 @@ vein/
 │   ├── effects.blood          # Effect Map (call & service/error graph)
 │   ├── semantic.blood         # Semantic Diff (effects, errors, pub API, clones, FFI)
 │   ├── peek.blood             # Derive Peek (code generated for @derive)
+│   ├── copies.blood           # Clone Lens (copies, borrows & borrow trials)
 │   ├── ai.blood               # AI agent, ⌘K inline edit, Tab suggestions & streaming
 │   ├── agent.blood            # Messages API tool loop & project-root path sandbox
 │   ├── lsp.blood              # blood lsp client
@@ -391,11 +396,11 @@ vein/
 │   ├── paint*.blood           # Frame, code, panels, and Semantic Diff painters
 │   ├── settings.blood         # In-app Settings screen
 │   ├── cmd.blood              # Command registry & macOS shortcut table
-│   └── *_test.blood           # Blood unit tests (buffer, sight, effects, semantic, vim, settings, logic)
+│   └── *_test.blood           # Blood unit tests (buffer, sight, effects, semantic, peek, copies, vim, settings, logic)
 ├── mac/menu.m                 # Native AppKit menu bar integration
 ├── tests/
 │   ├── sample/                # Orbit sample Blood project (voyage, logbook, vec2, main)
-│   ├── e2e/*.vein             # End-to-end headless session scripts (16 suites)
+│   ├── e2e/*.vein             # End-to-end headless session scripts (17 suites)
 │   └── stub/                  # Deterministic claude / curl stubs for offline E2E tests
 ├── scripts/
 │   ├── app.sh                 # Build build/Vein.app (--dev or size-optimized release)
@@ -409,7 +414,7 @@ vein/
 ### Commands
 
 ```sh
-scripts/test.sh                                   # unit tests and 16 E2E sessions (no AI account needed)
+scripts/test.sh                                   # unit tests and 17 E2E sessions (no AI account needed)
 scripts/bench.sh                                  # size, speed and memory of the built app
 scripts/app.sh --dev                              # fast debug build of build/Vein.app
 build/vein PROJECT --script FILE.vein             # play a session in a hidden window

@@ -1,0 +1,639 @@
+/// Clone Lens: where a value is copied, and where it is only borrowed.
+///
+/// What a call does is read from the signature the language server resolves it to: a function that asks
+/// for `Clone` and hands out what it cloned makes a copy, one that returns a `view` doesn't. Whether a
+/// copy costs anything, and whether a borrow would do, Vein asks with code, as Ownership Vision does:
+/// copies of the function with one call changed go below the file's own text, and the compiler refuses
+/// them or not. These are places where a copy can happen; how often one does is for a profiler to say.
+namespace vein
+
+/// What an expression does with the value it hands over.
+@derive(Copy, Eq)
+pub enum Hand {
+    /// Not answered yet, or nothing to do with copying.
+    Unknown
+    /// `.clone()` and `.to_owned()`, which say so themselves.
+    Explicit
+    /// A function of the standard library that returns a copy, and one that does if there is something.
+    Copies
+    Maybe
+    Borrows
+}
+
+/// Whether it would do without the copy.
+@derive(Copy, Eq)
+pub enum Fit { Unasked, Asked, Fits, Refused }
+
+/// What to write in place of columns `from..to` to make no copy.
+pub struct Swap {
+    pub from: u64
+    pub to: u64
+    pub text: str
+}
+
+/// A place where a value is copied or borrowed.
+pub struct Handing {
+    pub line: u64
+    /// Where the method's name is, or the value if it is taken by index.
+    pub col: u64
+    /// Where the value the method is called on begins.
+    pub from: u64
+    /// Its whole line, by which it is found again after an edit.
+    pub text: str
+    /// Empty for an index.
+    pub method: str
+    /// First and last line of the function around it, if that can be copied.
+    pub unit: Option<(u64, u64)>
+    pub looped: bool
+    pub hand: Hand
+    pub sig: str = ""
+    /// The compiler said that what is copied owns no memory, like a number.
+    pub plain: bool = false
+    pub swap: Option<Swap> = .None
+    pub fit: Fit = .Unasked
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Rest, Asking, Trying }
+
+/// One changed copy of a function in the text that was sent.
+@derive(Copy)
+pub struct Trial {
+    pub site: u64
+    /// Tries the borrow. Otherwise it asks whether the value is a plain one.
+    pub swap: bool
+    pub from: u64
+    pub to: u64
+    /// The line of the function it calls instead.
+    pub helper: u64
+}
+
+pub struct Copies {
+    pub doc: u64 = 0
+    pub rev: u64 = 0
+    pub sites: Vec<Handing> = []
+    /// How many lines the file had.
+    pub lines: u64 = 0
+    pub stage: Stage = .Rest
+    /// Those whose signatures are being asked for.
+    pub next: Vec<Handing> = []
+    /// What is still to be tried, and what is being tried.
+    pub todo: Vec<(u64, bool)> = []
+    pub trials: Vec<Trial> = []
+    pub canary: u64 = 0
+    /// The text the trials are in, as the server counts. Zero while there is none.
+    pub version: u64 = 0
+    /// The file as saved or typed has errors, so nothing could be tried.
+    pub stuck: bool = false
+}
+
+// --- reading signatures ------------------------------------------------------------------------------
+
+/// `std.Vec.get` in `pub fn std.Vec.get<T: std.Clone>(…)`.
+priv fn name_in(sig: str) -> str {
+    let i = match try sig.find("fn ") { .Ok(i) => i + 3, .Err(_) => return "" }
+    sig[i..sig.skip_bytes(i, { c => is_word(c.to_u32()) || c == '.' })].clone()
+}
+
+/// The type parameters that have to be `Clone`.
+priv fn cloned_types(sig: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let paren = (try sig.find("(")).ok() ?? sig.len()
+    let open = (try sig.find("<")).ok() ?? paren
+    if open + 1 >= paren { return out }
+    for g in split_top(sig[open + 1..paren - 1]) {
+        let colon = match try g.find(":") { .Ok(i) => i, .Err(_) => continue }
+        if !word_hits(g[colon..], "Clone").is_empty() { out.push(g[0..colon].trim()) }
+    }
+    out
+}
+
+/// What a function of the standard library does, by its signature.
+pub fn hand_of(sig: str) -> Hand {
+    let name = name_in(sig)
+    if !name.starts_with("std.") { return .Unknown }
+    let result = result_of(sig)
+    let takes = params_of(sig)
+    // What is moved in can be handed out again without a copy.
+    if takes.is_empty() || takes[0].starts_with("move ") { return .Unknown }
+    let copies = name.ends_with("_cloned")
+    for t in cloned_types(sig) { if word_hits(result, t).any({ h => !result[0..h].ends_with("view ") }) { copies = true } }
+    if copies { return if result.contains("Option<") || sig.contains("NotFound") { .Maybe } else { .Copies } }
+    if result.contains("view ") || result.starts_with("[") { .Borrows } else { .Unknown }
+}
+
+/// The last names of all functions worth asking about.
+pub fn worth_asking(known: Vec<Known>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for k in known { if k.kind == "fn" && !(hand_of(k.sig) is .Unknown) { out.insert(last_part(k.name), true) } }
+    out
+}
+
+/// The function next to `sig` that borrows what it copies, or `""`. Names are only where to look: a
+/// borrow is offered once the compiler has accepted it.
+pub fn twin_of(known: Vec<Known>, sig: str) -> str {
+    let name = name_in(sig)
+    let m = last_part(name)
+    let owner = name[0..name.len() - m.len()].clone()
+    let base = m.replace("_cloned", "")
+    let tries: Vec<str> = ["${m}_view"]
+    for lead in ["get", "lookup"] { if base == lead || base.starts_with("${lead}_") { tries.push("get_view${base[lead.len()..]}") } }
+    if m.ends_with("_at") { tries.push("${m[0..m.len() - 3]}_view_at") }
+    tries.push(base)
+    for t in tries {
+        let whole = "$owner$t"
+        if known.any({ k => k.name == whole && hand_of(k.sig) is .Borrows }) { return t.clone() }
+    }
+    ""
+}
+
+// --- reading the file --------------------------------------------------------------------------------
+
+/// An open bracket. What stands in it before `upto` is done again on every turn if it is a loop's.
+@derive(Copy)
+priv struct Nested { turns: bool, upto: u64 }
+
+/// Every place in the file that copies or borrows, or might: those have the hand `Unknown`.
+pub fn handings_in(lines: Vec<str>, worth: Map<str, bool>) -> Vec<Handing> {
+    let out: Vec<Handing> = []
+    let nest: Vec<u64> = []
+    let open: Vec<Nested> = []
+    // A loop whose body hasn't begun: how deep it stands, and whether its head is done every time too.
+    let due: Option<(u64, bool)> = .None
+    let unit: Option<(u64, u64)> = .None
+    // Copies are written at the end, so in a file of several namespaces they would land in the wrong one.
+    let spaces: u64 = 0
+    for l in lines { if l.starts_with("namespace ") { spaces += 1 } }
+    for i in 0..lines.len() {
+        if unit is .Some((_, to)) && i > to { unit = .None }
+        if unit is .None && open.is_empty() && nest.is_empty() && spaces < 2 { unit = unit_at(lines, i) }
+        let code = bare_line(lines[i], mut nest)
+        let bytes: [u8] = code
+        let k: u64 = 0
+        while k < bytes.len() {
+            let c = bytes[k]
+            if is_word(c.to_u32()) {
+                let end = code.skip_bytes(k, { b => is_word(b.to_u32()) })
+                let w = code[k..end].clone()
+                let dotted = k > 0 && bytes[k - 1] == '.'
+                // At the margin `for` is part of an `impl`.
+                if !dotted && !open.is_empty() && (w == "for" || w == "while" || w == "loop") { due = .Some((open.len(), w == "while")) }
+                let says = w == "clone" || w == "to_owned"
+                if dotted && end < bytes.len() && bytes[end] == '(' && (says || worth.contains(w)) {
+                    let here = i * WIDE + k
+                    let looped = open.any({ f => f.turns && here < f.upto }) || (match due { .Some((_, head)) => head, .None => false })
+                    out.push(Handing { line: i, col: k, from: value_from(code, k - 1), text: lines[i].clone(), method: w, unit, looped, hand: if says { .Explicit } else { .Unknown } })
+                }
+                k = end
+                continue
+            }
+            if c == '{' {
+                let turns = match due { .Some((deep, _)) => deep == open.len(), .None => false }
+                if turns { due = .None }
+                open.push(Nested { turns, upto: std.u64.MAX })
+            }
+            if c == '(' { open.push(Nested { turns: false, upto: std.u64.MAX }) }
+            if c == '[' {
+                let each = for_in_list(code, k)
+                open.push(Nested { turns: each > 0, upto: i * WIDE + each })
+            }
+            if c == '}' || c == ')' || c == ']' {
+                let _ = try open.pop()
+                if due is .Some((deep, _)) && deep > open.len() { due = .None }
+            }
+            k += 1
+        }
+        let at = index_in(code)
+        if at > 0 { out.push(Handing { line: i, col: at, from: at, text: lines[i].clone(), method: "", unit, looped: open.any({ f => f.turns }), hand: .Borrows }) }
+    }
+    out
+}
+
+/// The function or test that begins on line `i`.
+priv fn unit_at(lines: Vec<str>, i: u64) -> Option<(u64, u64)> {
+    match decl_of(lines[i]) {
+        .Some((kind, _)) => if kind == "fn" || kind == "test" { .Some((i, i + code_of(lines, i).len() - 1)) } else { .None }
+        .None => .None
+    }
+}
+
+/// Where the value begins that a method is called on at `dot`. In `..a.clone()` and `0..a.len()` the two
+/// dots aren't part of it.
+priv fn value_from(code: str, dot: u64) -> u64 {
+    let from = dot - receiver_before(code, dot).len()
+    let depth: u64 = 0
+    let bytes: [u8] = code
+    for i in from..dot {
+        let c = bytes[i]
+        if c == '[' || c == '(' { depth += 1 }
+        if (c == ']' || c == ')') && depth > 0 { depth -= 1 }
+        if depth == 0 && c == '.' && i > from && bytes[i - 1] == '.' { from = i + 1 }
+    }
+    from
+}
+
+/// Where `for` stands in `[x.clone() for x in xs]`, or 0.
+priv fn for_in_list(code: str, open: u64) -> u64 {
+    let depth: u64 = 0
+    let bytes: [u8] = code
+    for i in open..bytes.len() {
+        let c = bytes[i]
+        if c == '[' || c == '(' || c == '{' { depth += 1 }
+        if c == ']' || c == ')' || c == '}' { depth -= 1; if depth == 0 { return 0 } }
+        if depth == 1 && c == ' ' && code[i..].starts_with(" for ") { return i }
+    }
+    0
+}
+
+/// Where the value starts in `let a = b[i].c`, or 0. A range is left out: of a `str` it can be either.
+priv fn index_in(code: str) -> u64 {
+    if !code.trim_start().starts_with("let ") { return 0 }
+    let at = match try code.find(" = ") { .Ok(i) => i + 3, .Err(_) => return 0 }
+    let v = code[at..].trim_end()
+    if v.starts_with("[") || !v.contains("[") || v.contains("(") || v.contains("..") || receiver_before(v, v.len()) != v { 0 } else { at }
+}
+
+// --- the questions -----------------------------------------------------------------------------------
+
+/// `vein_plain_3` takes and does what `sig` does, but only for values that are plain. Empty if there is
+/// no such thing.
+pub fn plain_twin(sig: str, k: u64) -> str {
+    let paren = match try sig.find("(") { .Ok(i) => i, .Err(_) => return "" }
+    let open = match try sig.find("<") { .Ok(i) => i, .Err(_) => return "" }
+    if open > paren { return "" }
+    let args: Vec<str> = []
+    for p in params_of(sig) {
+        let colon = match try p.find(":") { .Ok(i) => i, .Err(_) => return "" }
+        // The receiver is written into the call as it stands, so it can only be read.
+        if args.is_empty() && p.starts_with("mut ") { return "" }
+        args.push(p[0..colon].trim())
+    }
+    let ask = if sig[paren..].contains(" fails ") { "?" } else { "" }
+    let types = sig[open..paren].clone().replace("std.Clone", "std.Copy")
+    "fn vein_plain_$k$types${sig[paren..]} { ${name_in(sig)}(${std.text.join(args, ", ")})$ask }"
+}
+
+/// The line of `h` with the call that is tried in place of its own.
+pub fn Handing.tried(h: Handing, swap: bool, helper: str) -> str {
+    let l = h.text
+    if swap { return match h.swap { .Some(s) => "${l[0..s.from]}${s.text}${l[s.to..]}", .None => l.clone() } }
+    if h.method.is_empty() { return "${l[0..h.from]}vein_plain(${l[h.from..].trim_end()})" }
+    let recv = l[h.from..h.col - 1].clone()
+    let after = l[h.col + h.method.len() + 1..].clone()
+    if h.hand is .Explicit { return "${l[0..h.from]}vein_plain($recv$after" }
+    "${l[0..h.from]}$helper($recv${if after.trim_start().starts_with(")") { "" } else { ", " }}$after"
+}
+
+/// Whether there is a way to ask if `h` hands over a plain value.
+priv fn Handing.can_be_plain(h: Handing) -> bool {
+    if h.unit is .None { return false }
+    match h.hand { .Unknown => false, .Borrows => h.method.is_empty(), .Explicit => h.from + 1 < h.col, _ => h.from + 1 < h.col && !plain_twin(h.sig, 0).is_empty() }
+}
+
+pub fn Handing.is_copy(h: Handing) -> bool { h.hand is .Explicit | .Copies | .Maybe && !h.plain }
+
+/// The file with as many trials below it as go at once, and the canary that shows that the checker got
+/// to the end.
+pub fn Copies.text(mut c: Copies, lines: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    for l in lines { out.push_line(l) }
+    let n = lines.len()
+    out.push_line("fn vein_plain<T: std.Copy>(x: T) -> T { x }")
+    n += 1
+    let helpers: Vec<(str, u64)> = []
+    c.trials = []
+    let done: u64 = 0
+    while done < c.todo.len() && n < lines.len() + PROBE_LINES {
+        let (site, swap) = c.todo[done]
+        done += 1
+        let h = c.sites[site].clone()
+        let .Some((from, to)) = h.unit else { continue }
+        let call = ""
+        let helper = lines.len()
+        if !swap && !h.sig.is_empty() {
+            let k = helpers.find_index({ x => x.0 == h.sig }) ?? helpers.len()
+            if k == helpers.len() {
+                out.push_line(plain_twin(h.sig, k))
+                helpers.push((h.sig.clone(), n))
+                n += 1
+            }
+            call = "vein_plain_$k"
+            helper = helpers[k].1
+        }
+        let start = n
+        for i in from..to + 1 {
+            let l = if i == h.line { h.tried(swap, call) } else { lines[i].clone() }
+            out.push_line(if i == from { renamed(l, done) } else { l })
+            n += 1
+        }
+        c.trials.push(Trial { site, swap, from: start, to: n - 1, helper })
+    }
+    c.todo.drop_front(done)
+    c.canary = n
+    out.push_line(CANARY)
+    out.finish()
+}
+
+/// The first line of a function or a test under another name.
+priv fn renamed(head: str, k: u64) -> str {
+    if head.starts_with("test ") {
+        let quote = (try head.find("\"")).ok() ?? 0
+        return "${head[0..quote + 1]}vein $k ${head[quote + 1..]}"
+    }
+    let i = match try head.find("fn ") { .Ok(i) => i + 3, .Err(_) => return head.clone() }
+    let end = head.skip_bytes(i, { c => is_word(c.to_u32()) || c == '.' })
+    "${head[0..end]}_vein_$k${head[end..]}"
+}
+
+/// Takes in the refusals, as line and code. Without the canary the checker didn't get to the end, and
+/// silence says nothing: a trial it stumbled over is left out, and the others are tried again. False
+/// if that can't help, or something is wrong with the file itself.
+pub fn Copies.answer(mut c: Copies, heard: Vec<(u64, str)>) -> bool {
+    let trials = std.mem.take(mut c.trials)
+    let last = c.canary
+    let own = c.lines
+    if heard.any({ d => d.0 < own }) { return false }
+    if !heard.any({ d => d.0 == last && d.1 == "use_after_move" }) {
+        let again: Vec<(u64, bool)> = []
+        for t in trials {
+            if !heard.any({ d => d.0 >= t.from && d.0 <= t.to }) { again.push((t.site, t.swap)) } else if t.swap { c.sites[t.site].fit = .Unasked; c.sites[t.site].swap = .None }
+        }
+        if again.len() == trials.len() { return false }
+        for t in c.todo { again.push(t) }
+        c.todo = again
+        return true
+    }
+    for t in trials {
+        let refused = heard.any({ d => d.0 >= t.from && d.0 <= t.to })
+        if t.swap { c.sites[t.site].fit = if refused { .Refused } else { .Fits } } else { c.sites[t.site].plain = !refused && !heard.any({ d => d.0 == t.helper }) }
+    }
+    true
+}
+
+/// Moves what is known along with an edit, until it is read again.
+pub fn Copies.follow(mut c: Copies, lines: Vec<str>) {
+    let was = c.lines
+    let now = lines.len()
+    let kept: Vec<Handing> = []
+    for h in c.sites {
+        let moved = h.line + now
+        if h.line < now && lines[h.line] == h.text { kept.push(h.clone()) } else if moved >= was && moved - was < now && lines[moved - was] == h.text {
+            let n = h.clone()
+            n.line = moved - was
+            kept.push(n)
+        }
+    }
+    c.sites = kept
+    c.lines = now
+}
+
+/// The copies that are made again on every turn of a loop.
+pub fn Copies.in_loops(c: Copies) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.sites.len() { if c.sites[i].looped && c.sites[i].is_copy() { out.push(i) } }
+    out
+}
+
+// --- asking ------------------------------------------------------------------------------------------
+
+/// Notices when there is something new to read. Called on every turn, so it only compares.
+pub fn App.watch_copies(mut a: App) {
+    let now: Option<(u64, u64, bool, bool)> = .None
+    if a.settings.clone_lens && a.here() is .Some(ix) && a.docs[ix].kind is .File && a.docs[ix].path.ends_with(".blood") {
+        now = .Some((a.docs[ix].id, a.docs[ix].buf.rev, a.lsp.ready, !a.known_std.is_empty()))
+    }
+    if now == a.copied { return }
+    a.copied = now
+    a.stale = true
+    a.timers.copies = 0
+    a.lsp.asked.retain({ x => !(x.want is .Copies) })
+    let trying = a.copies.version != 0
+    let same = match now { .Some(n) => n.0 == a.copies.doc, .None => false }
+    a.copies = Copies { doc: a.copies.doc, sites: if same { a.copies.sites.clone() } else { [] }, lines: a.copies.lines }
+    // The server still has the text with the trials.
+    if trying { a.lsp_sync() }
+    let .Some(ix) = a.here() else { return }
+    if now is .None { return }
+    if same { let lines = a.docs[ix].buf.lines.clone(); a.copies.follow(lines) }
+    a.timers.copies = a.after(450)
+}
+
+pub fn App.copies_due(mut a: App) {
+    match a.copies.stage {
+        .Rest => a.read_copies()
+        // Put off, because the server was needed for something else.
+        .Trying if a.copies.version == 0 => a.try_copies()
+        _ => a.copies_end(true)
+    }
+}
+
+/// Reads the file in front, and asks what each call resolves to.
+priv fn App.read_copies(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if !a.lsp.ready || a.copied is .None { return }
+    // Asking anything else would take back the question about ownership.
+    if a.lsp.gaze is .Some(_) { a.timers.copies = a.after(200); return }
+    if a.worth.is_empty() { a.worth = worth_asking(a.known_std) }
+    let next = handings_in(a.docs[ix].buf.lines, a.worth)
+    let spots: Vec<Pos> = []
+    for h in next { if h.hand is .Unknown { spots.push(Pos.at(h.line, h.col)) } }
+    a.copies.doc = a.docs[ix].id
+    a.copies.rev = a.docs[ix].buf.rev
+    a.copies.next = next
+    a.copies.stage = .Asking
+    a.stale = true
+    if spots.is_empty() { a.copies_read(ix); return }
+    a.timers.copies = a.after(ANSWER_MS)
+    a.lsp_ask_all(ix, spots, .Copies)
+}
+
+/// The signature behind one call.
+pub fn App.on_copy_sig(mut a: App, was: Asked, said: str) {
+    if a.copies.next.find_index({ h => h.line == was.at.line && h.col == was.at.col }) is .Some(k) {
+        let sig = sig_in(said)
+        a.copies.next[k].hand = hand_of(sig)
+        a.copies.next[k].sig = sig
+    }
+    if a.lsp.asked.any({ x => x.want is .Copies }) { return }
+    if a.here() is .Some(ix) && a.docs[ix].id == a.copies.doc { a.copies_read(ix) }
+}
+
+/// The code in a hover, on one line.
+pub fn sig_in(said: str) -> str {
+    let out = ""
+    let inside = false
+    for l in said.lines() {
+        if l.starts_with("```") { if inside { break }; inside = true; continue }
+        if inside { if !out.is_empty() { out.push(" ") }; out.push(l.trim()) }
+    }
+    out
+}
+
+/// All signatures are there: shows what they say and goes on to what has to be tried.
+priv fn App.copies_read(mut a: App, ix: u64) {
+    let next = std.mem.take(mut a.copies.next)
+    next.retain({ h => !(h.hand is .Unknown) })
+    let borrows: Vec<(u64, bool)> = []
+    let plains: Vec<(u64, bool)> = []
+    for i in 0..next.len() {
+        // What was a plain value before the edit most likely still is.
+        next[i].plain = a.copies.sites.any({ o => o.plain && o.col == next[i].col && o.text == next[i].text })
+        if next[i].can_be_plain() { plains.push((i, false)) }
+        if !next[i].looped || next[i].hand is .Borrows || next[i].unit is .None { continue }
+        let h = next[i].clone()
+        let end = h.col + h.method.len()
+        if h.hand is .Explicit {
+            if h.text[end..].starts_with("()") { next[i].swap = .Some(Swap { from: h.col - 1, to: end + 2, text: "" }) }
+        } else {
+            let twin = twin_of(a.known_std, h.sig)
+            if !twin.is_empty() { next[i].swap = .Some(Swap { from: h.col, to: end, text: twin }) }
+        }
+        if next[i].swap is .Some(_) { next[i].fit = .Asked; borrows.push((i, true)) }
+    }
+    for p in plains { borrows.push(p) }
+    a.copies.sites = next
+    a.copies.lines = a.docs[ix].buf.lines.len()
+    a.copies.todo = borrows
+    a.copies.stage = .Trying
+    a.stale = true
+    a.try_copies()
+}
+
+/// Sends the next trials, if the server is free.
+priv fn App.try_copies(mut a: App) {
+    let .Some(ix) = a.here() else { return }
+    if a.copies.todo.is_empty() { a.copies_end(false); return }
+    if a.docs[ix].diags.any({ d => d.severity is .Error }) { a.copies_end(true); return }
+    if a.lsp.gaze is .Some(_) { a.timers.copies = a.after(200); return }
+    let lines = a.docs[ix].buf.lines.clone()
+    let text = a.copies.text(lines)
+    if a.copies.trials.is_empty() { a.copies_end(false); return }
+    a.copies.version = a.lsp_try(ix, text)
+    a.timers.copies = a.after(ANSWER_MS)
+}
+
+/// The server got the file's own text back before it could answer.
+pub fn App.put_off_copies(mut a: App) {
+    let again: Vec<(u64, bool)> = []
+    for t in a.copies.trials { again.push((t.site, t.swap)) }
+    for t in a.copies.todo { again.push(t) }
+    a.copies.trials = []
+    a.copies.todo = again
+    a.copies.version = 0
+    a.timers.copies = a.after(300)
+}
+
+pub fn App.on_copies_tried(mut a: App, items: Vec<std.json.Value>) {
+    let heard: Vec<(u64, str)> = []
+    for d in items { if sub_num(d, "severity") == 1 { heard.push((sub_num(sub(sub(d, "range"), "start"), "line"), sub_str(d, "code"))) } }
+    a.copies.version = 0
+    a.lsp_sync()
+    a.stale = true
+    if a.copies.answer(heard) { a.try_copies() } else { a.copies_end(true) }
+}
+
+priv fn App.copies_end(mut a: App, stuck: bool) {
+    let trying = a.copies.version != 0
+    a.copies.stage = .Rest
+    a.copies.version = 0
+    a.copies.trials = []
+    a.copies.todo = []
+    a.copies.stuck = stuck
+    a.timers.copies = 0
+    for i in 0..a.copies.sites.len() { if a.copies.sites[i].fit is .Asked { a.copies.sites[i].fit = .Unasked } }
+    a.stale = true
+    if trying { a.lsp_sync() }
+}
+
+/// Puts the borrow the compiler accepted into the file.
+pub fn App.borrow_instead(mut a: App, i: u64) {
+    let .Some(ix) = a.here() else { return }
+    if a.copies.doc != a.docs[ix].id || a.copies.rev != a.docs[ix].buf.rev || i >= a.copies.sites.len() { return }
+    let h = a.copies.sites[i].clone()
+    if !(h.fit is .Fits) { return }
+    if h.swap is .Some(s) {
+        a.docs[ix].buf.replace(Pos.at(h.line, s.from), Pos.at(h.line, s.to), s.text)
+        a.edited(ix)
+        a.say("Line ${h.line + 1} makes no copy now. ⌘Z brings it back")
+    }
+}
+
+// --- drawing -----------------------------------------------------------------------------------------
+
+/// What to say about one place, behind its line.
+pub fn Handing.words(h: Handing) -> str {
+    if h.plain { return "◇ plain copy" }
+    let what = match h.hand { .Explicit => "◆ explicit copy", .Copies => "◆ copies", .Maybe => "◆ may copy", .Borrows => return "○ borrows", .Unknown => return "" }
+    if h.looped { what.push(" in a loop") }
+    if h.fit is .Fits { what.push(", avoidable") }
+    what
+}
+
+/// The words behind a line, from `x` on.
+pub fn App.paint_copies(a: App, mut c: Canvas, ix: u64, line: u64, x: f32, y: f32, room: f32, lh: f32) {
+    if !a.settings.clone_lens || a.copies.doc != a.docs[ix].id { return }
+    let t = a.theme
+    let said: Vec<(str, ui.Color, u64)> = []
+    for h in a.copies.sites {
+        if h.line != line || a.docs[ix].buf.lines[line] != h.text { continue }
+        let w = h.words()
+        if said.find_index({ s => s.0 == w }) is .Some(k) { said[k].2 += 1; continue }
+        said.push((w, if h.plain { t.faint } else if h.is_copy() { t.ty } else { t.dim }, 1))
+    }
+    let ty = Type { face: FACE_MONO_ITALIC, pt: a.settings.code_pt - 1.0 }
+    let at = x
+    let left = room
+    for (w, ink, n) in said {
+        if left < 60.0 { return }
+        let used = c.label(rect(at, y, left, lh), if n > 1 { "$w ×$n" } else { w.clone() }, ty, ink.with_alpha(0.9)) + a.cell * 2.0
+        at += used
+        left -= used
+    }
+}
+
+/// The panel: every copy in a loop of the file in front, with the borrow that would do.
+pub fn App.paint_copy_list(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    if !a.settings.clone_lens {
+        a.empty_note(mut c, at, "Clone Lens is off")
+        let _ = c.button(t, at.x + 18.0, at.y + 32.0, 25.0, "", "Turn On ⌥⌘C", .Do(.CloneLens), .Soft)
+        return
+    }
+    let .Some(ix) = a.here() else { a.empty_note(mut c, at, "Open a Blood file to see what its loops copy"); return }
+    if a.copied is .None { a.empty_note(mut c, at, "Open a Blood file to see what its loops copy"); return }
+    let busy = !(a.copies.stage is .Rest) || a.timers.copies != 0
+    let all = a.copies.in_loops()
+    if all.is_empty() {
+        a.empty_note(mut c, at, if busy { "Reading ${a.docs[ix].name}…" } else if !a.lsp.ready { "The language server isn't running" } else { "No loop in ${a.docs[ix].name} copies anything" })
+        return
+    }
+    let h: f32 = 27.0
+    let mono = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let content = all.len().to_f32() * h + 8.0
+    let off = a.offset(.Panel, content, at.h)
+    let fresh = a.copies.rev == a.docs[ix].buf.rev
+    for k in 0..all.len() {
+        let y = at.y + k.to_f32() * h - off
+        if y < at.y - h || y > at.y + at.h { continue }
+        let s = a.copies.sites[all[k]]
+        let r = rect(at.x + 8.0, y, at.w - 20.0, h)
+        if c.hit(r, .At { path: a.docs[ix].path.clone(), line: s.line, col: s.col }) { c.fill(r, t.hover, 5.0) }
+        let _ = c.label(rect(at.x + 16.0, y, 16.0, h), "◆", T_UI, t.ty)
+        let right = at.x + at.w - 26.0
+        let place = "${a.docs[ix].name}:${s.line + 1}"
+        let _ = c.label_right(rect(at.x, y, at.w - 26.0, h), place, T_SMALL, t.dim)
+        right -= c.width(place, T_SMALL) + 16.0
+        let note = if !fresh || s.fit is .Asked { "Checking…" } else if s.fit is .Refused { "A borrow was refused" } else if s.fit is .Unasked && s.swap is .Some(_) && a.copies.stuck { "Couldn't be checked" } else { "" }
+        if fresh && s.fit is .Fits && s.swap is .Some(w) {
+            let label = if w.text.is_empty() { "Drop .${s.method}()" } else { "Use ${w.text}" }
+            right -= c.width(label, T_UI_M) + 37.0
+            let _ = c.button(t, right, y + 2.0, 23.0, "checkmark", label, .Borrow(all[k]), .Soft)
+        } else if !note.is_empty() {
+            right -= c.width(note, T_SMALL)
+            let _ = c.label(rect(right, y, 200.0, h), note, T_SMALL, t.dim)
+        }
+        let room = right - at.x - 52.0
+        if room > 40.0 { let _ = c.label(rect(at.x + 36.0, y, room, h), s.text.trim(), mono, t.text) }
+    }
+    c.scrollbar(t, at, .Panel, content, off)
+}

@@ -168,7 +168,7 @@ pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, 
 pub enum Side { Files, Search, Git, Outline }
 
 @derive(Copy, Eq)
-pub enum Tab { Problems, Output, Tests, Effects, Terminal }
+pub enum Tab { Problems, Output, Tests, Effects, Copies, Terminal }
 
 /// Scrolling areas that are not the editor.
 @derive(Copy, Eq)
@@ -238,6 +238,8 @@ pub enum Act {
     /// Opens the code generated for a type, or closes it; and one definition in it.
     Peek(str)
     OpenMade(u64, u64)
+    /// Puts the borrow Clone Lens found in place of a copy.
+    Borrow(u64)
     Link(str)
 }
 
@@ -419,6 +421,7 @@ pub struct Settings {
     pub wrap: bool = false
     pub vim: bool = false
     pub ownership: bool = true
+    pub clone_lens: bool = false
 }
 
 pub struct Find {
@@ -536,6 +539,10 @@ pub struct App {
     pub sight: Option<Sight> = .None
     pub gazed: Option<(u64, u64, Pos)> = .None
     pub gaze_since: u64 = 0
+    /// What Clone Lens shows, what it was last read for, and the names it asks about.
+    pub copies: Copies = Copies {}
+    pub copied: Option<(u64, u64, bool, bool)> = .None
+    pub worth: Map<str, bool> = Map.new()
     pub effects: Effects = Effects {}
     /// Types whose generated code was asked for. The first one is being answered.
     pub peeking: Vec<str> = []
@@ -600,6 +607,7 @@ pub struct Timers {
     pub symbols: u64 = 0
     pub hover: u64 = 0
     pub sight: u64 = 0
+    pub copies: u64 = 0
     pub maps: u64 = 0
     pub search: u64 = 0
     pub complete: u64 = 0

@@ -416,6 +416,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .Tests => a.show_panel(.Tests)
         .Effects => a.open_effects()
         .DerivePeek => a.peek_here()
+        .Copies => a.show_panel(.Copies)
         .Terminal => if a.panel_open && a.panel is .Terminal && a.focus is .Term { a.panel_open = false; a.focus = .Editor } else { a.open_terminal() }
         .NewTerminal => { a.ask_for(.TermStop); a.term_on = false; a.open_terminal() }
         .ZoomIn => a.choose(.TextSize, 1)
@@ -425,6 +426,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .Wrap => a.choose_next(.Wrap)
         .Vim => { a.choose_next(.Vim); a.say(if a.settings.vim { "Vim mode is on" } else { "Vim mode is off" }) }
         .Ownership => { a.choose_next(.Ownership); a.say(if a.settings.ownership { "Ownership Vision is on" } else { "Ownership Vision is off" }) }
+        .CloneLens => { a.choose_next(.CloneLens); a.say(if a.settings.clone_lens { "Clone Lens is on" } else { "Clone Lens is off" }) }
         .Run => a.start_task(.Run, "blood run", ["run"])
         .Build => a.start_task(.Build, "blood build", ["build"])
         .Check => a.start_task(.Check, "blood check", ["check"])
@@ -706,6 +708,7 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .EffectMap(name) => if a.maps(name) { a.panel_open = false; a.focus = .Editor } else { a.show_effects(name, "") }
         .Peek(name) => { a.focus = .Editor; a.peek(name) }
         .OpenMade(p, i) => a.open_made(p, i)
+        .Borrow(i) => a.borrow_instead(i)
         .Link(u) => a.ask_for(.Reveal { path: u })
     }
 }
