@@ -162,6 +162,7 @@ priv fn App.on_file(mut a: App, path: str, text: str, stamp: u64, why: ReadFor) 
             }
             a.timers.lsp = a.after(1)
             if a.keep_next is .Some(f) && f.path == path { let g = f.clone(); a.keep_next = .None; a.keep_in(ix, g) }
+            if a.save_play && a.playing is .Some(k) && a.plays[k].path == path { a.save_play_in(ix) }
         }
     }
     a.stale = true
@@ -271,6 +272,7 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
         .Shelf => a.on_shelf(out)
         .Trace => a.on_trace(out, err)
         .Retrace => a.on_retrace(out, err)
+        .Play => a.on_play(out, err)
         .Verify => a.on_verify(out, err)
         .Tool => a.tool_done(code == 0, if err.is_empty() { out.clone() } else { "$out\n$err" })
         .Agent | .Inline | .Tab | .Message => a.on_ai_exit(job, code, err)

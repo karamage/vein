@@ -1,0 +1,36 @@
+# A function tried with a file that isn't real, and what came out kept as a test.
+wait 900
+open src/logbook.blood 16 5
+wait 300
+expect Try
+key ⌥⌘G
+wait 500
+expect note(path: str, entry: str)
+expect ARGUMENTS
+expect SERVICES
+expect MemFs
+expect Fixed
+expect "file.txt"
+key ⇥
+type All well
+key ⏎
+wait 500
+expect Returned
+expect result == 1
+expect 0 All well
+expect changed
+shot @OUT/play_returned.png
+cmd Save Playground as Test
+expect test "note returns 1" {
+expect provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+expect let result = note("file.txt", "All well")?
+expect assert result == 1
+expect This is a test now
+type the first note counts
+expect test "the first note counts" {
+key ⌘S
+wait 900
+cmd Run Test at Caret
+wait 500
+expect Passed
+shot @OUT/play_kept.png

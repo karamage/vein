@@ -1,0 +1,26 @@
+# Values of the project's own types and a changed argument, by the parts they are made of.
+wait 900
+open src/main.blood 17 5
+wait 300
+key ⌥⌘G
+wait 500
+expect .Empty
+key ⌘A
+type .Square(1.5)
+key ⏎
+wait 500
+expect result == 2.25
+open src/main.blood 26 5
+key ⌥⌘G
+wait 300
+expect mut Vec<Body>
+key ⌘A
+type [Body { name: "Sun", mass: 1.0, at: Vec2 { x: 0.0, y: 0.0 }, speed: Vec2 { x: 1.0, y: 0.0 } }]
+key ⇥
+type 2.0
+key ⏎
+wait 500
+expect Returned, without a value
+expect bodies afterwards
+expect x: 2.0, y: 0.0 }
+shot @OUT/play_values.png

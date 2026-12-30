@@ -218,7 +218,7 @@ priv fn App.test_head(a: App, name: str) -> str {
     ""
 }
 
-priv fn App.text_of(a: App, path: str) -> Vec<str> {
+pub fn App.text_of(a: App, path: str) -> Vec<str> {
     if a.doc_at(path) is .Some(ix) { return a.docs[ix].buf.lines.clone() }
     if a.sources.find_index({ s => s.path == path }) is .Some(i) { return split_lines(a.sources[i].text) }
     []

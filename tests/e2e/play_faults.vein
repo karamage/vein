@@ -1,0 +1,54 @@
+# A function that can fail in two ways, and one whose error Vein can't take apart.
+wait 900
+open src/vec2.blood 1 1
+key ⌘↓
+key ⏎
+type enum Fault { Dry, Deep { by: u64 } }
+key ⏎
+type struct Well { depth: u64, marks: Vec<(str, bool)> }
+key ⏎
+type @derive(Eq) enum Odd { One }
+key ⏎
+type fn odd() -> Well needs { std.sys.Fs } fails { Odd, std.sys.IoError } { fail .One }
+key ⏎
+type fn draw(deep: u64) -> Well needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+key ⏎
+type if deep > 9 { fail .Deep { by: deep } }
+key ⏎
+type std.sys.Fs.write("well.txt", std.bytes.of_str("wet"))?
+key ⏎
+type Well { depth: deep, marks: [("a$$b", true)] }
+wait 900
+key ⌥⌘G
+key ⌘A
+type 3
+key ⏎
+wait 500
+expect Well { depth: 3, marks: [("a$$b", true)] }
+expect well.txt
+absent Failed
+shot @OUT/play_well.png
+key ⌘A
+type 12
+key ⏎
+wait 500
+expect Fault.Deep { by: 12 }
+expect fails Fault.Deep { .. }
+cmd Save Playground as Test
+key ⌘S
+wait 900
+cmd Run Test at Caret
+wait 500
+expect Passed
+open src/vec2.blood 28 3
+key ⌥⌘G
+wait 300
+expect odd() -> Well
+key ⌥⌘G
+wait 500
+expect Failed
+expect Odd
+expect fails _
+cmd Save Playground as Test
+expect _ => true
+expect test "odd fails" {

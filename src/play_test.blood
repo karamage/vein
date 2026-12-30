@@ -1,0 +1,150 @@
+namespace vein
+
+const VAULT: str = "namespace app\n\nenum Oops { Dry, Deep { by: u64 }, Two(u64, str) }\nstruct Box { n: u64, tags: Vec<str> }\n\nfn load(path: str, mut seen: Vec<u64>, n: u64 = 3) -> Box needs { std.sys.Fs, std.sys.Env } fails { Oops } {\n    let _ = std.sys.Fs.read_text(\"conf.json\")\n    let _ = std.sys.Env.var(\"HOME_DIR\")\n    Box { n, tags: [] }\n}\n\nfn plain(a: u64) -> u64 { a + 1 }\n"
+
+priv fn vault_app() -> App {
+    let a = app_with(VAULT)
+    a.shapes = scan_shapes(split_lines(VAULT))
+    for (name, kind, sig) in [
+        ("std.sys.Fs", "service", "pub shareable service std.sys.Fs default std.sys.SystemFs"), ("std.sys.Env", "service", "pub shareable service std.sys.Env default std.sys.Env.Live")
+        ("std.sys.SystemFs", "layer", "pub layer std.sys.SystemFs(): std.sys.Fs"), ("std.sys.MemFs", "layer", "pub layer std.sys.MemFs(): std.sys.Fs"), ("std.sys.Fs.Rooted", "layer", "pub layer std.sys.Fs.Rooted(root: str): std.sys.Fs")
+        ("std.sys.Env.Live", "layer", "pub layer std.sys.Env.Live(): std.sys.Env"), ("std.sys.Env.Test", "layer", "pub layer std.sys.Env.Test(): std.sys.Env")
+    ] { a.known_std.push(Known { name: name.clone(), kind: kind.clone(), sig: sig.clone() }) }
+    a.known.push(Known { name: "app.Fake", kind: "layer", sig: "pub layer app.Fake(): std.sys.Fs" })
+    a.known.push(Known { name: "app.Net", kind: "layer", sig: "pub layer app.Net(): std.sys.Fs needs { std.sys.Net }" })
+    a.reqs = []
+    a
+}
+
+priv fn code_text(all: Vec<Said>) -> str { std.text.join([s.text.clone() for s in all], "\n") }
+
+/// The run's answer: what the observing test said, and how the test with the checks went.
+priv fn play_said(seen: str, stop: str, kept: str) -> str {
+    let one = "{\"name\":\"app.vein playground\",\"refusal\":\"\",\"observation\":{\"stop\":\"Failed\",\"detail\":${q(seen)}}}"
+    let two = "{\"name\":\"app.vein playground, kept\",\"refusal\":\"\",\"observation\":{\"stop\":\"$stop\",\"detail\":${q(kept)}}}"
+    "{\"ok\":false,\"choices\":[$one,$two],\"refusals\":[]}"
+}
+
+test "play: text as code" {
+    assert code_str("a\"b\\\n$$x") == "\"a\\\"b\\\\\\n$$$$x\""
+    assert code_str("\x01é") == "\"\\x01é\""
+}
+
+test "play: parameters and names in the code" {
+    assert param_of("mut xs: Vec<u64>") == ("xs", "Vec<u64>", "mut", "")
+    assert param_of("n: u64 = 3") == ("n", "u64", "", "3")
+    assert literals_after("let a = Fs.read_text(\"a.json\")? + Fs.write(\"b\", c)", "Fs", ["read"]) == ["a.json"]
+}
+
+test "play: a function comes with what it asks for" {
+    let a = vault_app()
+    a.play("app.load")
+    assert a.panel is .Play && a.panel_open
+    let p = a.plays[0]
+    assert [g.input.text() for g in p.args] == ["\"file.txt\"", "[]", "3"]
+    // Neither the real one, nor one with parameters, nor one that wants the network.
+    assert p.needs[0].layers == ["std.sys.MemFs", "app.Fake"]
+    assert p.needs[1].layers == ["std.sys.Env.Test"]
+    assert [f.path.text() for f in p.files] == ["conf.json", "file.txt"]
+    assert p.vars[0].name.text() == "HOME_DIR"
+}
+
+test "play: what is typed in outlives a new signature" {
+    let a = vault_app()
+    a.play("app.load")
+    a.play_edit(.Arg(0), { mut b => b.select_all(); b.paste("\"x\"") })
+    let ix = a.here() ?? 0
+    let line = a.docs[ix].buf.lines[5].clone()
+    a.docs[ix].buf.replace(Pos.at(5, 0), Pos.at(5, line.len()), line.replace("n: u64 = 3", "far: bool"))
+    a.play("app.load")
+    assert [g.input.text() for g in a.plays[0].args] == ["\"x\"", "[]", "false"]
+}
+
+test "play: a file that is unticked isn't made" {
+    let a = vault_app()
+    a.play("app.load")
+    let all = code_text(a.kept_play(a.plays[0], "t", false))
+    assert all.contains("std.sys.Fs.write(\"conf.json\"") && all.contains("provide { std.sys.MemFs, std.sys.Env.Test } {")
+    assert all.contains("let seen: Vec<u64> = []") && all.contains("load(\"file.txt\", mut seen, 3)?")
+    a.play_act(.There(.Path(0)))
+    let less = code_text(a.kept_play(a.plays[0], "t", false))
+    assert !less.contains("conf.json") && less.contains("file.txt")
+}
+
+test "play: a failure that is expected" {
+    let a = vault_app()
+    a.play("app.load")
+    a.plays[0].checks = [PlayCheck { input: Buffer.new("fails Oops.Deep { .. }") }]
+    let all = code_text(a.kept_play(a.plays[0], "t", false))
+    assert all.contains("Oops.Deep { .. } => true") && all.contains("_ => false") && all.contains("assert failed")
+    // Nothing would be left for a second arm.
+    a.plays[0].checks = [PlayCheck { input: Buffer.new("fails _") }]
+    assert !code_text(a.kept_play(a.plays[0], "t", false)).contains("_ => false")
+}
+
+test "play: a run that returns, and what it suggests" {
+    let a = vault_app()
+    a.play("app.plain")
+    a.play_run()
+    assert told_to(a, .Play).ends_with("app.vein playground")
+    let text = rehearsed(a)
+    assert text.contains("test \"vein playground\" {")
+    // The file in the editor stays as it is.
+    assert a.docs[0].buf.text() == VAULT
+    finish(mut a, .Play, play_said("src/a.blood:40: vein:[\"returned\",\"1\",\"\"]\nblood failure: assert failed in app:app.x (src/a.blood:50)", "Complete", ""))
+    let p = a.plays[0]
+    assert !p.running
+    assert p.out is .Some(o) && o.kind == "returned" && o.text == "1"
+    assert p.checks.len() == 1 && p.checks[0].input.text() == "result == 1" && !p.checks[0].own
+}
+
+test "play: a check that was typed in stays, and is judged" {
+    let a = vault_app()
+    a.play("app.plain")
+    a.play_act(.Add(.Check(0)))
+    a.play_edit(.Check(0), { mut b => b.paste("result == 2") })
+    a.play_run()
+    assert told_to(a, .Play).ends_with("app.vein playground, kept")
+    let text = rehearsed(a)
+    let at = (text.find_index({ l => l.trim() == "assert result == 2" }) ?? 0) + 1
+    finish(mut a, .Play, play_said("src/a.blood:40: vein:[\"returned\",\"1\",\"\"]\nblood failure: assert failed in app:app.x (src/a.blood:50)", "Failed", "blood failure: assert failed in app:app.x (src/a.blood:$at)\n1 != 2\n"))
+    assert a.plays[0].checks.len() == 1
+    assert a.plays[0].checks[0].held == .Some(false)
+    assert a.plays[0].checks[0].note == "assert failed: 1 != 2"
+}
+
+test "play: a refusal goes to the box it is about" {
+    let a = vault_app()
+    a.play("app.plain")
+    a.play_edit(.Arg(0), { mut b => b.select_all(); b.paste("nope") })
+    a.play_run()
+    let at = (rehearsed(a).find_index({ l => l.trim() == "nope," }) ?? 0) + 1
+    finish(mut a, .Play, "{\"ok\":false,\"choices\":[],\"refusals\":[{\"name\":\"request\",\"why\":${q("[load] rejected unbound_name: nope (src/a.blood) at src/a.blood:$at:9\n  --> src/a.blood:$at:9\n")}}]}")
+    assert a.plays[0].bad == .Some((.Arg(0), "Unknown name: nope"))
+    assert a.plays[0].out is .None && !a.plays[0].running
+}
+
+test "play: an empty box isn't run" {
+    let a = vault_app()
+    a.play("app.plain")
+    a.play_edit(.Arg(0), { mut b => b.select_all(); b.paste("") })
+    a.play_run()
+    assert told_to(a, .Play).is_empty()
+    assert a.plays[0].bad is .Some((.Arg(0), _))
+}
+
+test "play: kept below the function, and undone in one step" {
+    let a = vault_app()
+    a.play("app.plain")
+    a.plays[0].checks = [PlayCheck { input: Buffer.new("result == 1") }]
+    a.play_save()
+    let text = a.docs[0].buf.text()
+    assert text.contains("fn plain(a: u64) -> u64 { a + 1 }\n\ntest \"plain returns 1\" {\n    let result = plain(0)\n    assert result == 1\n}\n")
+    assert a.focus is .Editor
+    a.play_save()
+    assert a.docs[0].buf.text().contains("test \"plain returns 1 2\" {")
+    a.run(.Undo)
+    assert a.docs[0].buf.text() == text
+    a.run(.Undo)
+    assert a.docs[0].buf.text() == VAULT
+}

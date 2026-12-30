@@ -6,7 +6,7 @@ namespace vein
 
 /// Which conversation with a child process something belongs to.
 @derive(Copy, Eq)
-pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf, Trace, Retrace }
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf, Trace, Retrace, Play }
 
 /// Why a file was read.
 @derive(Copy, Eq)
@@ -171,13 +171,13 @@ pub fn Doc.new(id: u64, path: str, name: str, text: str) -> Doc {
 
 /// Who gets the keys.
 @derive(Copy, Eq)
-pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree, Settings, Effects }
+pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree, Settings, Effects, Play(PlayBox) }
 
 @derive(Copy, Eq)
 pub enum Side { Files, Search, Git, Outline }
 
 @derive(Copy, Eq)
-pub enum Tab { Problems, Output, Tests, Effects, Copies, Terminal }
+pub enum Tab { Problems, Output, Tests, Play, Effects, Copies, Terminal }
 
 /// Scrolling areas that are not the editor.
 @derive(Copy, Eq)
@@ -226,6 +226,9 @@ pub enum Act {
     FixFailure(u64)
     DropFailure(u64)
     CloseTrace
+    /// Opens a function in the Test Playground, or does something there.
+    TryOut(str)
+    Playing(PlayAct)
     Stage(str)
     Unstage(str)
     Discard(str)
@@ -604,6 +607,11 @@ pub struct App {
     pub traced: Option<Traced> = .None
     /// Becomes a test as soon as its file is open.
     pub keep_next: Option<Failure> = .None
+    /// Functions that were tried in the Test Playground, and which one it shows.
+    pub plays: Vec<Play> = []
+    pub playing: Option<u64> = .None
+    /// What it shows becomes a test as soon as the file is open.
+    pub save_play: bool = false
     pub compiler: str = ""
 
     pub branch: str = ""

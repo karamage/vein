@@ -1,0 +1,29 @@
+# Checks that don't hold, that the compiler doesn't take, and one that comes from a file.
+wait 900
+open src/logbook.blood 16 5
+wait 300
+key ⌥⌘G
+wait 500
+key ⏎
+wait 500
+expect result == 1
+key ⇥
+key ⇥
+key ⇥
+type result == 2
+key ⏎
+wait 500
+expect assert failed: 1 != 2
+shot @OUT/play_check.png
+key ⌘A
+type result == nothing
+key ⏎
+wait 500
+expect Returned
+expect Unknown name: nothing
+key ⌘A
+type result == 1
+key ⏎
+wait 500
+absent Unknown name
+absent assert failed

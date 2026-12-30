@@ -1,0 +1,35 @@
+# A function that isn't saved yet: variables, what it prints, and a trap.
+wait 900
+open src/logbook.blood 1 1
+key ⌘↓
+key ⏎
+type enum Tone { Calm, Loud { by: u64 } }
+key ⏎
+type fn tone(steps: Vec<u64>, at: u64) -> Option<Tone> needs { std.sys.Env, std.sys.Stdio } {
+key ⏎
+type if std.sys.Env.var("TONE") is .Some(_) { std.sys.Stdio.eprintln("on air"); return .Some(.Loud { by: steps[at] }) }
+key ⏎
+type .None
+wait 900
+key ⌥⌘G
+wait 500
+expect ENVIRONMENT
+expect TONE
+expect Capture
+key ⌘A
+type [4, 7]
+key ⇥
+type 1
+key ⏎
+wait 500
+expect .Some(.Loud { by: 7 })
+expect on air
+shot @OUT/play_env.png
+key ⌘A
+type 5
+key ⏎
+wait 500
+expect Stopped
+expect bounds_check
+absent on air
+shot @OUT/play_trap.png

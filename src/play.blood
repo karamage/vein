@@ -1,0 +1,1286 @@
+/// Test Playground: one function, called with services that are made up on the spot.
+///
+/// The function's signature says what it takes, what it needs and how it can fail. Each service gets a
+/// layer that stays in memory, with files and variables to put in it. A run happens in a temporary copy of
+/// the project, in a test behind the function's own file, and what came out can be kept as a test.
+namespace vein
+
+/// A text box of the playground.
+@derive(Copy, Eq)
+pub enum PlayBox { Arg(u64), Path(u64), Text(u64), Name(u64), Value(u64), Check(u64) }
+
+pub struct PlayArg {
+    pub name: str
+    pub ty: str
+    /// `mut`, `move`, or nothing.
+    pub way: str
+    pub input: Buffer
+}
+
+/// A service the function needs, and the layers that can stand in for it.
+pub struct PlayNeed {
+    pub service: str
+    pub layers: Vec<str>
+    pub at: u64 = 0
+}
+
+pub struct PlayFile {
+    pub path: Buffer
+    pub text: Buffer
+    /// Files can be missing without being forgotten.
+    pub there: bool = true
+    pub open: bool = false
+}
+
+pub struct PlayVar {
+    pub name: Buffer
+    pub value: Buffer
+    pub there: bool = true
+}
+
+/// Something that should hold: an expression with `result` in it, or `fails` and a pattern.
+pub struct PlayCheck {
+    pub input: Buffer
+    /// Typed in, and not taken from what the last run did.
+    pub own: bool = false
+    pub held: Option<bool> = .None
+    pub note: str = ""
+}
+
+/// A file after the run. `how` is `new`, `changed`, `same` or `gone`.
+pub struct PlayLeft {
+    pub path: str
+    pub text: str
+    pub how: str
+    /// Whether it is text.
+    pub whole: bool = true
+}
+
+pub struct PlayOut {
+    /// `returned`, `failed`, `stopped` when it trapped or took too long, `refused` by the compiler.
+    pub kind: str
+    pub text: str = ""
+    /// Matches the failure.
+    pub pattern: str = ""
+    /// Whether `text` is code for the value.
+    pub exact: bool = false
+    pub place: Option<(str, u64)> = .None
+    /// What became of `mut` arguments.
+    pub after: Vec<(str, str)> = []
+    pub files: Vec<PlayLeft> = []
+    pub out: str = ""
+    pub err: str = ""
+    /// What `dbg` said.
+    pub said: Vec<str> = []
+}
+
+pub struct Play {
+    /// The function by its whole name.
+    pub name: str
+    pub path: str
+    pub ns: str
+    pub sig: str
+    pub gives: str = ""
+    pub fails: Vec<str> = []
+    pub args: Vec<PlayArg> = []
+    pub needs: Vec<PlayNeed> = []
+    pub files: Vec<PlayFile> = []
+    pub vars: Vec<PlayVar> = []
+    pub checks: Vec<PlayCheck> = []
+    pub running: bool = false
+    pub out: Option<PlayOut> = .None
+    /// Something has changed since the last run.
+    pub old: bool = false
+    /// The box the compiler didn't like, and why.
+    pub bad: Option<(PlayBox, str)> = .None
+    /// How little of the values is shown: 0 as code, 1 the way `Show` has it, 2 not at all.
+    priv level: u64 = 0
+    /// Failures that can't be shown are told by their type alone.
+    priv quiet: bool = false
+    priv tries: u64 = 0
+    /// Whether the checks run along, and what was sent: from which line of the file on, and where in it
+    /// the test with the checks begins.
+    priv checking: bool = true
+    priv exact: bool = false
+    priv base: u64 = 0
+    priv kept_at: u64 = 0
+    priv sent: Vec<Said> = []
+}
+
+/// A line of generated code, and the box it came from.
+pub struct Said {
+    pub text: str
+    pub from: Option<PlayBox> = .None
+}
+
+const MEM_FS: str = "std.sys.MemFs"
+const ENV_TEST: str = "std.sys.Env.Test"
+const CAPTURE: str = "std.sys.Stdio.Capture"
+const IO_ERROR: str = "std.sys.IoError"
+
+// --- setting it up -----------------------------------------------------------------------------------------------
+
+/// Text as a literal in Blood code.
+pub fn code_str(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        out.push(match c {
+            '"' => "\\\"", '\\' => "\\\\", '\n' => "\\n", '\t' => "\\t", '\r' => "\\r", '$' => "$$$$"
+            _ => if c < 32 || c == 127 { "\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}" } else { std.text.from_scalar(c) }
+        })
+    }
+    "$out\""
+}
+
+/// Opens the function around the caret.
+pub fn App.play_here(mut a: App) {
+    if a.focus is .Play(_) { a.play_run(); return }
+    let name = a.at_caret()
+    let .Some(ix) = a.here() else { return }
+    if name.is_empty() || a.sig_now(a.docs[ix].path, name).is_empty() { a.say("Put the caret in a function to try it"); return }
+    // Without a box to press Enter in, the same key runs it.
+    if a.tries_out(name) && a.plays[a.playing ?? 0].boxes().is_empty() { a.play_run() } else { a.play(name) }
+}
+
+/// Opens a function of the document in front.
+pub fn App.play(mut a: App, name: str) {
+    let .Some(ix) = a.here() else { return }
+    let path = a.docs[ix].path.clone()
+    let i = a.plays.find_index({ p => p.name == name && p.path == path }) ?? a.plays.len()
+    if i == a.plays.len() { a.plays.push(Play { name: name.clone(), path, ns: "", sig: "" }) }
+    a.playing = .Some(i)
+    if !a.refit(i) { a.say("“${last_part(name)}” has a signature Vein can't read"); return }
+    a.panel_open = true
+    a.panel = .Play
+    // Lower than this, what should hold is out of sight.
+    let room = std.f32.min(ROOMY, a.h - 260.0)
+    if a.panel_h < room { a.panel_h = room; a.relayout() }
+    a.scroll[Region.Panel.index()] = 0.0
+    let boxes = a.plays[i].boxes()
+    a.focus = if boxes.is_empty() { .Editor } else { .Play(boxes[0]) }
+    a.with_play_box({ mut b => select_value(mut b) })
+    a.stale = true
+}
+
+/// The signature as it stands in the editor, saved or not.
+priv fn App.sig_now(a: App, path: str, name: str) -> str {
+    let all = sigs_here(a.text_of(path), name)
+    if all.is_empty() { "" } else { all[0].clone() }
+}
+
+/// Brings a playground in line with the function's signature. What was typed in stays. False when the
+/// function isn't there any more.
+priv fn App.refit(mut a: App, i: u64) -> bool {
+    let was = a.plays[i].clone()
+    let sig = a.sig_now(was.path, was.name)
+    if sig.is_empty() { return false }
+    let lines = a.text_of(was.path)
+    let first = was.sig.is_empty()
+    let p = was.clone()
+    p.sig = sig.clone()
+    p.ns = namespace_of(lines)
+    p.gives = result_of(sig)
+    p.fails = [a.named(p.ns, e) for e in row_of_sig(sig, "fails")]
+    let services = [a.named(p.ns, s) for s in row_of_sig(sig, "needs")]
+    p.needs = []
+    for s in services {
+        let need = PlayNeed { service: s.clone(), layers: a.layers_for(p.ns, s, services) }
+        if was.needs.find_index({ n => n.service == s }) is .Some(k) && was.needs[k].at < was.needs[k].layers.len() {
+            let had = was.needs[k].layers[was.needs[k].at].clone()
+            need.at = need.layers.find_index({ l => l == had }) ?? 0
+        }
+        p.needs.push(need)
+    }
+    if first { a.note_literals(mut p, lines) }
+    p.args = []
+    for x in params_of(sig) {
+        let (name, ty, way, given) = param_of(x)
+        if was.args.find_index({ g => g.name == name && g.ty == ty }) is .Some(k) { let g = was.args[k].clone(); g.way = way; p.args.push(g); continue }
+        let file = p.uses(MEM_FS) && ty == "str" && (has(["path", "file", "filename"], name) || name.ends_with("_path") || name.ends_with("_file"))
+        let value = if !given.is_empty() { given } else if file { "\"file.txt\"" } else { a.first_value(p.ns, ty, 0) }
+        if file && !p.files.any({ f => f.path.text() == "file.txt" }) { p.files.push(PlayFile { path: Buffer.new("file.txt"), text: Buffer.new("") }) }
+        p.args.push(PlayArg { name, ty, way, input: Buffer.new(value) })
+    }
+    a.plays[i] = p
+    true
+}
+
+/// `mut xs: Vec<u64>` as its name, its type, `mut`, and what it is when left out.
+pub fn param_of(x: str) -> (str, str, str, str) {
+    let k = match try x.find(":") { .Ok(k) => k, .Err(_) => return (x.trim(), "", "", "") }
+    let name = x[0..k].trim().clone()
+    let ty = x[k + 1..].trim().clone()
+    let way = ""
+    for w in ["mut", "move", "view"] { if name.starts_with("$w ") { way = if w == "view" { "" } else { w.clone() }; name = name[w.len() + 1..].trim() } }
+    let given = ""
+    if (try ty.find(" = ")) is .Ok(e) {
+        // The words of strings are blanked out in a signature that was read from the file.
+        if !ty[e..].contains("\"") { given = ty[e + 3..].trim() }
+        ty = ty[0..e].trim()
+    }
+    (name, ty, way, given)
+}
+
+/// The least there is of a type, to begin with. Empty if Vein doesn't know.
+priv fn App.first_value(a: App, ns: str, ty: str, depth: u64) -> str {
+    let t = ty.trim()
+    let plain = blank_for(t)
+    if !plain.is_empty() { return plain }
+    if t.starts_with("Map<") || t.starts_with("std.Map<") { return "Map.new()" }
+    if depth > 3 || t.contains("<") { return "" }
+    let whole = a.named(ns, t)
+    let .Some(s) = a.shape_of(whole) else { return "" }
+    if s.is_enum { return match s.parts.find_index({ x => x.1.is_empty() }) { .Some(k) => ".${s.parts[k].0}", .None => "" } }
+    let out: Vec<str> = []
+    for (name, kind) in s.parts {
+        let v = a.first_value(owner_of(whole), kind, depth + 1)
+        if v.is_empty() { return "" }
+        out.push("$name: $v")
+    }
+    "${near(ns, whole)} { ${std.text.join(out, ", ")} }"
+}
+
+/// Files and variables the function names outright are the first that are wanted.
+priv fn App.note_literals(a: App, mut p: Play, lines: Vec<str>) {
+    let .Some(at) = lines.find_index({ l => decl_of(l) is .Some((kind, name)) && kind == "fn" && (name == p.name || "${p.ns}.$name" == p.name) }) else { return }
+    let n = code_of(lines, at).len()
+    for i in at..at + n {
+        if p.uses(MEM_FS) { for s in literals_after(lines[i], "Fs", ["read", "open", "stat", "exists", "size"]) { if !p.files.any({ f => f.path.text() == s }) { p.files.push(PlayFile { path: Buffer.new(s), text: Buffer.new("") }) } } }
+        if p.uses(ENV_TEST) { for s in literals_after(lines[i], "Env", ["var"]) { if !p.vars.any({ v => v.name.text() == s }) { p.vars.push(PlayVar { name: Buffer.new(s), value: Buffer.new("") }) } } }
+    }
+}
+
+/// The texts a line hands to operations of `service` that begin like one of `ops`.
+pub fn literals_after(line: str, service: str, ops: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in word_hits(line, service) {
+        let dot = h + service.len()
+        if dot >= line.len() || line.byte(dot) != '.' { continue }
+        let end = line.skip_bytes(dot + 1, { c => is_word(c.to_u32()) })
+        let op = line[dot + 1..end].clone()
+        if !ops.any({ o => op.starts_with(o) }) || !line[end..].starts_with("(\"") { continue }
+        let .Ok(close) = try line.find_from("\"", end + 2) else { continue }
+        let text = line[end + 2..close].clone()
+        if !text.is_empty() && !text.contains("$") && !text.contains("\\") { out.push(text) }
+    }
+    out
+}
+
+// --- layers --------------------------------------------------------------------------------------------------------
+
+/// The layers that can take the place of `service` in a test, the most useful first. `all` is what the
+/// function needs: a layer that wants anything else can't be had. Layers that reach the machine are left
+/// out, so trying a function never touches real files.
+pub fn App.layers_for(a: App, ns: str, service: str, all: Vec<str>) -> Vec<str> {
+    let real = ""
+    for k in a.known_std { if k.name == service && (try k.sig.find(" default ")) is .Ok(i) { real = k.sig[i + 9..].trim() } }
+    let found: Vec<(u64, str)> = []
+    for own in [true, false] {
+        for k in if own { a.known.view_of() } else { a.known_std.view_of() } {
+            if k.kind != "layer" || !k.sig.contains(last_part(service)) || !layer_row(k.sig).any({ s => is_said(service, s) }) { continue }
+            if own && k.sig.starts_with("priv ") && owner_of(k.name) != ns { continue }
+            // One with parameters would need values of its own.
+            let open = (try k.sig.find("(")).ok() ?? k.sig.len()
+            let colon = (try k.sig.find(":")).ok() ?? 0
+            if open < colon && !k.sig[open..].starts_with("()") { continue }
+            let wants = row_of_sig(k.sig, "needs")
+            if wants.any({ w => is_said(service, w) || !all.any({ s => is_said(s, w) }) }) { continue }
+            let last = last_part(k.name)
+            if !own && (is_said(k.name, real) || last == "Live" || last == "Snapshot" || last.starts_with("System") || last.starts_with("Sim")) { continue }
+            found.push((if has(["MemFs", "Capture", "Fixed"], last) { 0u64 } else if own || last == "Test" { 1 } else { 2 }, k.name.clone()))
+        }
+    }
+    let out: Vec<str> = []
+    for rank in 0..3u64 { for (r, name) in found { if r == rank && !out.contains(name) { out.push(name.clone()) } } }
+    out
+}
+
+/// Whether `word` can stand for the whole name.
+priv fn is_said(whole: str, word: str) -> bool { !word.is_empty() && (whole == word || whole.ends_with(".$word")) }
+
+/// The layers that are chosen, each once.
+priv fn Play.layers(p: Play) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in p.needs { if n.at < n.layers.len() && !out.contains(n.layers[n.at]) { out.push(n.layers[n.at].clone()) } }
+    out
+}
+
+pub fn Play.uses(p: Play, layer: str) -> bool { p.layers().contains(layer) }
+
+// --- values as code ------------------------------------------------------------------------------------------------
+
+/// Functions that write a value as code, one for each type that has parts.
+priv struct Writers {
+    made: Vec<(str, str)> = []
+    code: Vec<str> = []
+}
+
+const NUMBERS: [str; 13] = ["bool", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64"]
+
+/// An expression for the text of `x`, a value of type `ty`. Empty when there is no telling its parts.
+priv fn App.written(a: App, ns: str, ty: str, x: str, mut w: Writers) -> str {
+    let t = ty.trim()
+    if t.starts_with("view ") { t = t[5..].trim() }
+    if t.starts_with("std.") && t.contains("<") { t = t[4..].clone() }
+    if t.is_empty() || t == "()" { return "\"()\"" }
+    if has(NUMBERS, t) { return "\"$${$x}\"" }
+    if t == "str" { return "vein_str($x)" }
+    if w.made.find_index({ m => m.0 == t }) is .Some(k) { return if w.made[k].1.is_empty() { "" } else { "${w.made[k].1}($x)" } }
+    let name = "vein_w${w.made.len()}"
+    // Known by its name before its parts are, since it can be one of them.
+    let slot = w.made.len()
+    w.made.push((t.clone(), name.clone()))
+    let body = a.parts_written(ns, t, mut w)
+    if body.is_empty() { w.made[slot].1 = ""; return "" }
+    w.code.push("priv fn $name(x: $t) -> str { $body }")
+    "$name($x)"
+}
+
+priv fn App.parts_written(a: App, ns: str, t: str, mut w: Writers) -> str {
+    if t.starts_with("(") && t.ends_with(")") {
+        let out: Vec<str> = ["\"(\""]
+        let all = split_top(t[1..t.len() - 1])
+        for k in 0..all.len() {
+            let one = a.written(ns, all[k], "x.$k", mut w)
+            if one.is_empty() { return "" }
+            if k > 0 { out.push("\", \"") }
+            out.push(one)
+        }
+        out.push("\")\"")
+        return "vein_cat([${std.text.join(out, ", ")}])"
+    }
+    if (try t.find("<")) is .Ok(i) {
+        let inner = angled(t, i)
+        match t[0..i] {
+            "Option" => { let one = a.written(ns, inner, "v", mut w); return if one.is_empty() { "" } else { "match x { .Some(v) => vein_cat([\".Some(\", $one, \")\"]), .None => \".None\" }" } }
+            "Vec" => { let one = a.written(ns, inner, "x[i]", mut w); return if one.is_empty() { "" } else { "vein_cat([\"[\", std.text.join(Vec.from_fn<str>(x.len(), { i => $one }), \", \"), \"]\"])" } }
+            _ => return ""
+        }
+    }
+    let whole = a.named(ns, t)
+    let .Some(s) = a.shape_of(whole) else { return "" }
+    if !s.is_enum { return a.fields_written(ns, whole, "${near(ns, whole)} ", s.parts, "x.", mut w) }
+    let arms: Vec<str> = []
+    for (name, carries) in s.parts {
+        let (binds, _, value) = a.variant_written(ns, whole, name, carries, ".", mut w)
+        if value.is_empty() { return "" }
+        arms.push(".$binds => $value")
+    }
+    if arms.is_empty() { "" } else { "match x { ${std.text.join(arms, ", ")} }" }
+}
+
+/// `lead { a: 1, b: 2 }`, with every field read from `from` and its name.
+priv fn App.fields_written(a: App, ns: str, whole: str, lead: str, fields: Vec<(str, str)>, from: str, mut w: Writers) -> str {
+    let out: Vec<str> = [code_str("$lead{")]
+    for k in 0..fields.len() {
+        let one = a.written(ns, a.said_in(owner_of(whole), ns, fields[k].1), "$from${fields[k].0}", mut w)
+        if one.is_empty() { return "" }
+        out.push("\"${if k > 0 { "," } else { "" }} ${fields[k].0}: \"")
+        out.push(one)
+    }
+    out.push("\" }\"")
+    "vein_cat([${std.text.join(out, ", ")}])"
+}
+
+/// A variant three ways: a pattern that binds what it carries, one that doesn't, and the text of it.
+priv fn App.variant_written(a: App, ns: str, whole: str, name: str, carries: str, lead: str, mut w: Writers) -> (str, str, str) {
+    let c = carries.trim()
+    if c.is_empty() { return (name.clone(), name.clone(), code_str("$lead$name")) }
+    let fields: Vec<(str, str)> = []
+    let inner = c[1..std.num.max(c.len(), 2) - 1].clone()
+    if c.starts_with("{") {
+        for x in split_top(inner) { let (n, ty, _, _) = param_of(x); if !n.is_empty() { fields.push((n, ty)) } }
+        let names = [f.0.clone() for f in fields]
+        return ("$name { ${std.text.join(names, ", ")} }", "$name { .. }", a.fields_written(ns, whole, "$lead$name ", fields, "", mut w))
+    }
+    let names: Vec<str> = []
+    let gaps: Vec<str> = []
+    let out: Vec<str> = [code_str("$lead$name(")]
+    let lost = false
+    for x in split_top(inner) {
+        let v = "v${names.len()}"
+        let one = a.written(ns, a.said_in(owner_of(whole), ns, x.trim()), v, mut w)
+        if one.is_empty() { lost = true }
+        if !names.is_empty() { out.push("\", \"") }
+        out.push(one)
+        names.push(v)
+        gaps.push("_")
+    }
+    out.push("\")\"")
+    ("$name(${std.text.join(names, ", ")})", "$name(${std.text.join(gaps, ", ")})", if lost { "" } else { "vein_cat([${std.text.join(out, ", ")}])" })
+}
+
+/// A type written in `from`, the way `ns` has to write it.
+priv fn App.said_in(a: App, from: str, ns: str, ty: str) -> str {
+    if from == ns { return ty.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < ty.len() {
+        let end = ty.skip_bytes(i, { c => is_word(c.to_u32()) || c == '.' })
+        if end == i { let n = i + 1; while !ty.is_char_boundary(n) { n += 1 }; out.push(ty[i..n]); i = n; continue }
+        let word = ty[i..end].clone()
+        let plain = has(NUMBERS, word) || has(["str", "Vec", "Option", "Map", "Set", "Result"], word)
+        out.push(if plain { word } else { near(ns, a.named(from, word)) })
+        i = end
+    }
+    out
+}
+
+// --- the code that runs --------------------------------------------------------------------------------------------
+
+/// What every run has: text as code, and a line Vein can tell from what the function itself prints.
+const HELPERS: str = r#"
+priv fn vein_cat(parts: Vec<str>) -> str { std.text.join(parts, "") }
+priv fn vein_say(what: str, a: str, b: str) { let _ = dbg("vein:[${std.json.encode(what)},${std.json.encode(a)},${std.json.encode(b)}]") }
+priv fn vein_str(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        out.push(match c { '"' => "\\\"", '\\' => "\\\\", '\n' => "\\n", '\t' => "\\t", '\r' => "\\r", '$' => "$$$$", _ => if c < 32 || c == 127 { "\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}" } else { std.text.from_scalar(c) } })
+    }
+    "$out\""
+}"#
+
+/// Tells about every file there is. One that isn't text comes as a single zero.
+const WALK: str = r#"
+priv fn vein_walk(dir: str) needs { std.sys.Fs } {
+    let found: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in found {
+        let p = if dir == "." { e.name.clone() } else if dir == "/" { "/${e.name}" } else { "$dir/${e.name}" }
+        if e.kind is .Dir { vein_walk(p); continue }
+        vein_say("file", p, std.sys.Fs.read_text(p) ?? "\0")
+    }
+}"#
+
+const KIND: str = r#"
+priv fn vein_kind(k: std.sys.IoKind) -> str {
+    match k { .NotFound => ".NotFound", .Denied => ".Denied", .Exists => ".Exists", .NotDir => ".NotDir", .IsDir => ".IsDir", .Invalid => ".Invalid", .NotEmpty => ".NotEmpty", .TimedOut => ".TimedOut", .BrokenPipe => ".BrokenPipe", .UnexpectedEof => ".UnexpectedEof", .WouldBlock => ".WouldBlock", .NotPermitted => ".NotPermitted", _ => ".Other { .. }" }
+}"#
+
+const TRIED: str = "vein playground"
+const KEPT_TRY: str = "vein playground, kept"
+
+priv fn put(mut out: Vec<Said>, text: str, from: Option<PlayBox> = .None) { out.push(Said { text: text.clone(), from }) }
+
+/// The files, the variables, and names for what the function changes.
+priv fn Play.prepare(p: Play, pad: str, mut out: Vec<Said>) {
+    if p.uses(MEM_FS) {
+        let made: Vec<str> = []
+        for i in 0..p.files.len() {
+            let path = p.files[i].path.text().trim().clone()
+            if !p.files[i].there || path.is_empty() { continue }
+            let dir = parent_of(path)
+            if !dir.is_empty() && dir != "/" && dir != "." && !made.contains(dir) { put(mut out, "${pad}std.sys.Fs.make_dir_all(${code_str(dir)})?", .Some(.Path(i))); made.push(dir) }
+            put(mut out, "${pad}std.sys.Fs.write(${code_str(path)}, std.bytes.of_str(${code_str(p.files[i].text.text())}))?", .Some(.Path(i)))
+        }
+    }
+    if p.uses(ENV_TEST) {
+        for i in 0..p.vars.len() {
+            let name = p.vars[i].name.text().trim().clone()
+            if p.vars[i].there && !name.is_empty() { put(mut out, "${pad}std.sys.Env.Test.set(${code_str(name)}, ${code_str(p.vars[i].value.text())})", .Some(.Name(i))) }
+        }
+    }
+    for i in 0..p.args.len() { let g = p.args[i]; if g.way == "mut" { put(mut out, "${pad}let ${g.name}: ${g.ty} = ${g.input.text()}", .Some(.Arg(i))) } }
+}
+
+/// The call between `lead` and `tail`. With `apart` every argument has a line to itself, so that the
+/// compiler's complaints can be told apart.
+priv fn Play.call(p: Play, lead: str, tail: str, apart: bool, mut out: Vec<Said>) {
+    let given = Vec.from_fn<str>(p.args.len(), { i => if p.args[i].way == "mut" { "mut ${p.args[i].name}" } else if p.args[i].way == "move" { "move ${p.args[i].input.text()}" } else { p.args[i].input.text() } })
+    let end = "${if p.fails.is_empty() { "" } else { "?" }}$tail"
+    let whole = "$lead${near(p.ns, p.name)}(${std.text.join(given, ", ")})$end"
+    if given.is_empty() || (!apart && whole.len() <= 110) { put(mut out, whole); return }
+    let pad = " ".repeat(indent_of(lead))
+    put(mut out, "$lead${near(p.ns, p.name)}(")
+    for i in 0..given.len() { put(mut out, "$pad    ${given[i]},", .Some(.Arg(i))) }
+    put(mut out, "$pad)$end")
+}
+
+/// The pattern in a check for a failure.
+priv fn fault_in(check: str) -> str { let t = check.trim(); if t.starts_with("fails ") { t[6..].trim() } else { "" } }
+
+/// The test that can be kept: the services, the call, and what should hold.
+pub fn App.kept_play(a: App, p: Play, title: str, apart: bool) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let layers = [near(p.ns, l) for l in p.layers()]
+    put(mut out, "test ${code_str(title)} {")
+    let pad = "    "
+    if !layers.is_empty() { put(mut out, "    provide { ${std.text.join(layers, ", ")} } {"); pad = "        " }
+    p.prepare(pad, mut out)
+    let fault: Option<u64> = p.checks.find_index({ x => !fault_in(x.input.text()).is_empty() })
+    if fault is .Some(k) && !p.fails.is_empty() {
+        let pattern = fault_in(p.checks[k].input.text())
+        put(mut out, "${pad}let failed = try {")
+        p.call("$pad    ${if p.is_unit() { "" } else { "let _ = " }}", "", apart, mut out)
+        put(mut out, "$pad    false")
+        put(mut out, "$pad} catch {")
+        put(mut out, "$pad    $pattern => true", .Some(.Check(k)))
+        // An arm that nothing is left for is an error.
+        if !a.catches_all(p, pattern) { put(mut out, "$pad    _ => false") }
+        put(mut out, "$pad}")
+        put(mut out, "${pad}assert failed", .Some(.Check(k)))
+    } else {
+        let read = p.checks.any({ x => !word_hits(x.input.text(), "result").is_empty() })
+        p.call("$pad${if read { "let result = " } else if p.is_unit() { "" } else { "let _ = " }}", "", apart, mut out)
+    }
+    for i in 0..p.checks.len() {
+        let text = p.checks[i].input.text().trim().clone()
+        if !text.is_empty() && fault != Option<u64>.Some(i) { put(mut out, "${pad}assert $text", .Some(.Check(i))) }
+    }
+    if !layers.is_empty() { put(mut out, "    }") }
+    put(mut out, "}")
+    out
+}
+
+priv fn Play.is_unit(p: Play) -> bool { p.gives.is_empty() || p.gives == "()" }
+
+/// Whether no failure of the function is left for another arm.
+priv fn App.catches_all(a: App, p: Play, pattern: str) -> bool {
+    if pattern.trim() == "_" { return true }
+    if p.fails.len() != 1 { return false }
+    let end = pattern.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })
+    let head = a.named(p.ns, pattern[0..end].clone())
+    let rest = pattern[end..].trim()
+    if head == p.fails[0] { return rest == "{ .. }" }
+    if a.shape_of(p.fails[0]) is .Some(s) { s.is_enum && s.parts.len() == 1 && (rest.is_empty() || rest == "{ .. }" || rest.trim_matches("(_, )").is_empty()) } else { false }
+}
+
+/// The arms that tell how it failed.
+priv fn App.telling_arms(a: App, p: Play, mut w: Writers) -> Vec<str> {
+    if p.level > 1 { return ["_ => vein_say(\"failed\", \"\", \"\")"] }
+    let out: Vec<str> = []
+    let strange: Vec<str> = []
+    for e in p.fails {
+        let said = near(p.ns, e)
+        if e == IO_ERROR {
+            out.push("$said { kind, path } => vein_say(\"failed\", vein_cat([\"$said { kind: \", vein_kind(kind), \", .. }\"]), vein_cat([\"$said { kind: \", vein_kind(kind), \", path: \", vein_str(path), \" }\"]))")
+            continue
+        }
+        let .Some(s) = a.shape_of(e) else { strange.push(said); continue }
+        if !s.is_enum {
+            let value = a.fields_written(p.ns, e, "$said ", s.parts, "", mut w)
+            let names = [f.0.clone() for f in s.parts]
+            let binds = if value.is_empty() || names.is_empty() { ".." } else { std.text.join(names, ", ") }
+            out.push("$said { $binds } => vein_say(\"failed\", \"$said { .. }\", ${if value.is_empty() { "\"$said\"" } else { value }})")
+            continue
+        }
+        for (name, carries) in s.parts {
+            let (binds, loose, value) = a.variant_written(p.ns, e, name, carries, "$said.", mut w)
+            out.push("$said.${if value.is_empty() { loose } else { binds }} => vein_say(\"failed\", \"$said.$loose\", ${if value.is_empty() { "\"$said.$loose\"" } else { value }})")
+        }
+    }
+    // `e` can only be shown when it has a single type.
+    if strange.len() == 1 && !p.quiet { out.push("e => vein_say(\"failed\", \"\", \"$$e\")") } else if !strange.is_empty() { out.push("_ => vein_say(\"failed\", \"\", ${code_str(std.text.join(strange, " or "))})") }
+    out
+}
+
+/// How a value is told about, as an expression.
+priv fn App.shown(a: App, mut p: Play, ty: str, x: str, mut w: Writers) -> str {
+    if p.level > 1 { return "\"\"" }
+    let code = if p.level == 0 { a.written(p.ns, ty, x, mut w) } else { "" }
+    if code.is_empty() { p.exact = false; "\"$${$x}\"" } else { code }
+}
+
+/// Everything that goes behind the function's file: a test that tells what happens, and the one that
+/// could be kept.
+priv fn App.play_code(a: App, mut p: Play) -> Vec<Said> {
+    let w = Writers {}
+    let body: Vec<Said> = []
+    let layers = [near(p.ns, l) for l in p.layers()]
+    let pad = "        "
+    p.exact = p.level == 0
+    put(mut body, "test \"$TRIED\" {")
+    put(mut body, if layers.is_empty() { "    {" } else { "    provide { ${std.text.join(layers, ", ")} } {" })
+    p.prepare(pad, mut body)
+    let risky = !p.fails.is_empty()
+    if risky { put(mut body, "${pad}try {") }
+    let deep = if risky { "$pad    " } else { pad.clone() }
+    p.call("$deep${if p.level > 1 && !p.is_unit() { "let _ = " } else if p.is_unit() { "" } else { "let result = " }}", "", true, mut body)
+    let value = if p.is_unit() { "\"()\"" } else { a.shown(mut p, p.gives.clone(), "result", mut w) }
+    put(mut body, "${deep}vein_say(\"returned\", $value, \"\")")
+    let exact = p.exact
+    for g in p.args.clone() { if g.way == "mut" { let v = a.shown(mut p, g.ty, g.name, mut w); put(mut body, "${deep}vein_say(\"after\", \"${g.name}\", $v)") } }
+    p.exact = exact
+    if risky {
+        put(mut body, "$pad} catch {")
+        for l in a.telling_arms(p, mut w) { put(mut body, "$pad    $l") }
+        put(mut body, "$pad}")
+    }
+    if p.uses(MEM_FS) { put(mut body, "${pad}vein_walk(\".\")"); put(mut body, "${pad}vein_walk(\"/\")") }
+    if p.uses(CAPTURE) { for s in ["out", "err"] { put(mut body, "${pad}vein_say(\"$s\", std.text.from_utf8_lossy(std.sys.Stdio.Capture.std${s}_bytes()), \"\")") } }
+    // The compiler only hands on what a test printed when the test fails.
+    put(mut body, "${pad}assert false")
+    put(mut body, "    }")
+    put(mut body, "}")
+
+    let out: Vec<Said> = []
+    for l in split_lines(HELPERS) { put(mut out, l) }
+    if p.uses(MEM_FS) { for l in split_lines(WALK) { put(mut out, l) } }
+    if p.fails.contains(IO_ERROR) { for l in split_lines(KIND) { put(mut out, l) } }
+    for l in w.code { put(mut out, l) }
+    for l in body { out.push(l.clone()) }
+    p.kept_at = out.len()
+    if p.checking && p.checks.any({ x => !x.input.text().trim().is_empty() }) { for l in a.kept_play(p, KEPT_TRY, true) { out.push(l.clone()) } }
+    out
+}
+
+// --- running -----------------------------------------------------------------------------------------------------
+
+/// How many seconds a function gets.
+const PATIENCE: u64 = 20
+
+pub fn App.play_run(mut a: App) {
+    let .Some(i) = a.playing else { a.say("Put the caret in a function and choose Try Function in Playground"); return }
+    if a.tools.blood.is_empty() { a.say("The blood compiler wasn't found. See blood-lang.org to install it"); return }
+    if !a.refit(i) { a.say("“${last_part(a.plays[i].name)}” isn't in the file any more"); return }
+    a.stop_play()
+    a.stale = true
+    a.panel_open = true
+    a.panel = .Play
+    a.plays[i].bad = .None
+    if a.plays[i].needs.find_index({ n => n.layers.is_empty() }) is .Some(k) { a.say("There is no test layer for ${last_part(a.plays[i].needs[k].service)}"); return }
+    if a.plays[i].args.find_index({ g => g.input.text().trim().is_empty() }) is .Some(k) {
+        a.plays[i].bad = .Some((.Arg(k), "This needs a value: ${a.plays[i].args[k].ty}"))
+        a.to_box(.Arg(k))
+        return
+    }
+    a.plays[i].running = true
+    a.plays[i].level = 0
+    a.plays[i].quiet = false
+    a.plays[i].tries = 0
+    a.plays[i].checking = true
+    for k in 0..a.plays[i].checks.len() { a.plays[i].checks[k].held = .None; a.plays[i].checks[k].note = "" }
+    a.send_play(i)
+}
+
+/// The playground on screen is that of `name`.
+pub fn App.tries_out(a: App, name: str) -> bool { a.panel_open && a.panel is .Play && a.playing is .Some(i) && a.plays[i].name == name }
+
+pub fn App.playing_now(a: App) -> bool { a.plays.any({ p => p.running }) }
+
+pub fn App.stop_play(mut a: App) {
+    if !a.playing_now() { return }
+    a.ask_for(.Stop { job: .Play })
+    for i in 0..a.plays.len() { a.plays[i].running = false }
+    a.stale = true
+}
+
+/// Sends the project off as it stands in the editor, unsaved text and all.
+priv fn App.send_play(mut a: App, i: u64) {
+    let p = a.plays[i].clone()
+    p.sent = a.play_code(mut p)
+    let own = a.text_of(p.path)
+    p.base = own.len()
+    let files: Vec<Saved> = []
+    for d in a.docs { if d.kind is .File && d.path != p.path && d.path.ends_with(".blood") && d.buf.is_modified() && d.path.starts_with("${a.root}/") { files.push(Saved { path: a.short(d.path), text: d.buf.text() }) } }
+    for s in p.sent { own.push(s.text.clone()) }
+    files.push(Saved { path: a.short(p.path), text: std.text.join(own, "\n") })
+    let argv: Vec<str> = [a.tools.blood.clone(), "--json", "test", "--timeout", "$PATIENCE", "--engine", "native", p.test_name(TRIED)]
+    if p.kept_at < p.sent.len() { argv.push(p.test_name(KEPT_TRY)) }
+    a.plays[i] = p
+    a.ask_for(.Rehearse { job: .Play, files, argv })
+}
+
+priv fn Play.test_name(p: Play, title: str) -> str { if p.ns.is_empty() { title.clone() } else { "${p.ns}.$title" } }
+
+pub fn App.on_play(mut a: App, out: str, err: str) {
+    let .Some(i) = a.plays.find_index({ p => p.running }) else { return }
+    a.stale = true
+    if turned_away(out) && a.plays[i].tries < 5 { a.plays[i].tries += 1; a.send_play(i); return }
+    let v = parse_json(out)
+    let p = a.plays[i].clone()
+    let why: Vec<str> = []
+    for r in list_of(sub(v, "refusals")) { why.push(sub_str(r, "why").trim()) }
+    let seen = std.json.Value.Null
+    let kept = std.json.Value.Null
+    for c in list_of(sub(v, "choices")) {
+        if sub_str(c, "name") == p.test_name(TRIED) { seen = c.clone() }
+        if sub_str(c, "name") == p.test_name(KEPT_TRY) { kept = c.clone() }
+    }
+    let all = refusals_in(std.text.join(why, "\n"))
+    if !sub(seen, "observation").is_object() {
+        if a.play_refused(i, all) { return }
+        if all.is_empty() { a.plays[i].out = .Some(PlayOut { kind: "refused", text: first_line(refusal_of(v, err)) }) }
+        a.plays[i].running = false
+        a.plays[i].old = false
+        return
+    }
+    p.running = false
+    p.old = false
+    p.out = .Some(p.outcome(sub_str(sub(seen, "observation"), "detail"), a.root))
+    p.judge(kept, all)
+    a.propose(mut p)
+    a.plays[i] = p
+}
+
+/// The line of the generated code a place is in.
+priv fn Play.spot(p: Play, path: str, line: u64) -> Option<u64> { if p.path.ends_with(path) && line >= p.base && line - p.base < p.sent.len() { .Some(line - p.base) } else { .None } }
+
+/// A refusal without the names of what only Vein knows about.
+priv fn why_not(d: Diag) -> str {
+    let s = first_line(d.text)
+    // Of a name that isn't known, the text is nothing but the name.
+    if d.code == "unbound_name" { s = "Unknown name: $s" }
+    if s.ends_with(")") && (try s.rfind(" (")) is .Ok(i) && (s[i..].contains(".blood") || s[i..].contains(TRIED)) { s = s[0..i].clone() }
+    s
+}
+
+/// The compiler took none of it. True when it has been asked again, for less.
+priv fn App.play_refused(mut a: App, i: u64, all: Vec<Diag>) -> bool {
+    if all.is_empty() { return false }
+    let p = a.plays[i].clone()
+    let mine = false
+    for d in all {
+        let .Some(k) = p.spot(d.path, d.from.line) else { continue }
+        mine = true
+        if k >= p.kept_at { continue }
+        if p.sent[k].from is .Some(box) {
+            a.plays[i].bad = .Some((box, why_not(d)))
+            a.plays[i].out = .None
+            a.to_box(box)
+            return false
+        }
+    }
+    if !mine {
+        // The project doesn't compile, with or without the playground.
+        a.plays[i].out = .Some(PlayOut { kind: "refused", text: why_not(all[0]), place: .Some((a.full(all[0].path[if all[0].path.starts_with("/") { 1 } else { 0 }..].clone()), all[0].from.line)) })
+        return false
+    }
+    // A check that can't be read keeps everything else from running, too.
+    for d in all {
+        let .Some(k) = p.spot(d.path, d.from.line) else { continue }
+        if k < p.kept_at || !p.checking { continue }
+        a.plays[i].checking = false
+        if p.sent[k].from is .Some(.Check(n)) { a.plays[i].checks[n].held = .Some(false); a.plays[i].checks[n].note = why_not(d) }
+        a.send_play(i)
+        return true
+    }
+    let mute = all.any({ d => p.spot(d.path, d.from.line) is .Some(k) && p.sent[k].text.trim().starts_with("e => ") })
+    if mute && !p.quiet { a.plays[i].quiet = true; a.send_play(i); return true }
+    if p.level < 2 { a.plays[i].level += 1; a.send_play(i); return true }
+    a.plays[i].out = .Some(PlayOut { kind: "refused", text: why_not(all[0]) })
+    false
+}
+
+/// Reads what the test told.
+priv fn Play.outcome(p: Play, detail: str, root: str) -> PlayOut {
+    let o = PlayOut { kind: "" }
+    let lines = split_lines(detail)
+    let end = lines.len()
+    for k in 0..lines.len() {
+        let l = lines[k]
+        if (try l.find(": vein:[")) is .Ok(at) {
+            let v = list_of(parse_json(l[at + 7..].clone()))
+            if v.len() == 3 {
+                let x = v[1].as_str() ?? ""
+                let y = v[2].as_str() ?? ""
+                match v[0].as_str() ?? "" {
+                    "returned" => { o.kind = "returned"; o.text = x.clone(); o.exact = p.exact }
+                    "failed" => { o.kind = "failed"; o.pattern = x.clone(); o.text = y.clone(); o.exact = !x.is_empty() }
+                    "after" => o.after.push((x.clone(), y.clone()))
+                    "file" => o.files.push(p.left(x, y))
+                    "out" => o.out = x.clone()
+                    "err" => o.err = x.clone()
+                    _ => ()
+                }
+                continue
+            }
+        }
+        if l.starts_with("blood failure: ") || l.starts_with("blood trap: ") || l.starts_with("case timed out") { end = k; break }
+        // `src/a.blood:9: ` stands in front of what `dbg` says.
+        let said = if place_in(l) is .Some((_, _, _, _, to)) && l[to..].starts_with(": ") { l[to + 2..].clone() } else { l.clone() }
+        o.said.push(said)
+    }
+    for f in p.files {
+        let path = f.path.text().trim()
+        if p.uses(MEM_FS) && f.there && !path.is_empty() && !o.kind.is_empty() && !o.files.any({ x => x.path == same_path(path) }) { o.files.push(PlayLeft { path, text: "", how: "gone" }) }
+    }
+    if !o.kind.is_empty() { return o }
+    o.kind = "stopped"
+    let last = std.text.join(lines[end..].to_vec(), "\n")
+    o.text = first_line(why_of(last))
+    if last.starts_with("case timed out") { o.text = "It took more than $PATIENCE seconds" }
+    if place_in(first_line(last)) is .Some((path, line, _, _, _)) && p.spot(path, line) is .None { o.place = .Some(("$root/$path", line)) }
+    if last.contains(" returned error ") { o.text = "The files can't be set up like this" }
+    o
+}
+
+priv fn same_path(path: str) -> str { let t = path.clone(); while t.starts_with("./") { t = t[2..].clone() }; t }
+
+priv fn Play.left(p: Play, path: str, text: str) -> PlayLeft {
+    let how = "new"
+    for f in p.files { if f.there && same_path(f.path.text().trim()) == path { how = if f.text.text() == text { "same" } else { "changed" } } }
+    let whole = text != "\0"
+    PlayLeft { path: path.clone(), text: if whole { text.clone() } else { "" }, how, whole }
+}
+
+/// Which of the checks held.
+priv fn Play.judge(mut p: Play, kept: std.json.Value, all: Vec<Diag>) {
+    let o = sub(kept, "observation")
+    if !o.is_object() {
+        for d in all { if p.spot(d.path, d.from.line) is .Some(k) && k >= p.kept_at && p.sent[k].from is .Some(.Check(n)) { p.checks[n].held = .Some(false); p.checks[n].note = why_not(d) } }
+        return
+    }
+    let good = sub_str(o, "stop") == "Complete"
+    let at: Option<u64> = .None
+    let said = sub_str(o, "detail")
+    for l in split_lines(said) {
+        if !l.starts_with("blood failure: ") { continue }
+        if place_in(l) is .Some((path, line, _, _, _)) && p.spot(path, line) is .Some(k) && p.sent[k].from is .Some(.Check(n)) { at = .Some(n) }
+    }
+    if !good && at is .None { return }
+    // A check for a failure comes first, wherever it stands.
+    let fault = p.checks.find_index({ x => !fault_in(x.input.text()).is_empty() })
+    for n in 0..p.checks.len() {
+        if p.checks[n].input.text().trim().is_empty() { continue }
+        if at is .Some(k) {
+            if n == k { p.checks[n].held = .Some(false); p.checks[n].note = std.text.join(split_lines(why_of(blame(said))), "  ") } else if (n < k && fault != Option<u64>.Some(k)) || fault == Option<u64>.Some(n) { p.checks[n].held = .Some(true) }
+        } else { p.checks[n].held = .Some(true) }
+    }
+}
+
+/// The part of a test's output that says why it failed.
+priv fn blame(said: str) -> str { match try said.find("blood failure: ") { .Ok(i) => said[i..].clone(), .Err(_) => said.clone() } }
+
+/// The longest value that makes a readable check.
+const READABLE: u64 = 160
+
+/// Offers what just happened as what should happen, unless checks were typed in.
+priv fn App.propose(a: App, mut p: Play) {
+    if p.checks.any({ x => x.own }) { return }
+    p.checks = []
+    let .Some(o) = p.out.clone() else { return }
+    let out: Vec<str> = []
+    if o.kind == "failed" {
+        if !o.pattern.is_empty() { out.push("fails ${o.pattern}") } else { out.push("fails _") }
+    }
+    if o.kind == "returned" {
+        if !p.is_unit() && o.exact && o.text.len() <= READABLE {
+            if p.gives == "bool" { out.push(if o.text == "true" { "result" } else { "!result" }) } else if a.can(p.path, p.ns, [], p.gives, "Eq") { out.push("result == ${o.text}") } else if o.text.starts_with(".") && !o.text.contains("(") && !o.text.contains("{") { out.push("result is ${o.text}") }
+        }
+        for g in p.args { if g.way == "mut" && p.level == 0 && a.can(p.path, p.ns, [], g.ty, "Eq") { for (name, value) in o.after { if name == g.name && value.len() <= READABLE && a.written(p.ns, g.ty, "x", mut Writers {}) != "" { out.push("$name == $value") } } } }
+        if out.is_empty() && p.is_unit() { if o.files.find_index({ f => has(["new", "changed"], f.how) && f.whole && f.text.len() <= READABLE }) is .Some(k) { out.push(file_check(o.files[k])) } }
+    }
+    for text in out { p.checks.push(PlayCheck { input: Buffer.new(text), held: .Some(true) }) }
+}
+
+priv fn file_check(f: PlayLeft) -> str { if f.how == "gone" { "!std.sys.Fs.exists(${code_str(f.path)})?" } else { "std.sys.Fs.read_text(${code_str(f.path)})? == ${code_str(f.text)}" } }
+
+// --- keeping it --------------------------------------------------------------------------------------------------
+
+/// Writes the test below the function. It is an edit like any other, and can be undone.
+pub fn App.play_save(mut a: App) {
+    let .Some(i) = a.playing else { a.say("Nothing has been tried yet"); return }
+    if a.plays[i].args.any({ g => g.input.text().trim().is_empty() }) || a.plays[i].needs.any({ n => n.layers.is_empty() }) { a.play_run(); return }
+    let path = a.plays[i].path.clone()
+    match a.doc_at(path) {
+        .Some(ix) => { a.activate(ix); a.save_play_in(ix) }
+        .None => { a.save_play = true; a.open_path(path, true) }
+    }
+}
+
+pub fn App.save_play_in(mut a: App, ix: u64) {
+    a.save_play = false
+    let .Some(i) = a.playing else { return }
+    if !a.refit(i) { a.say("“${last_part(a.plays[i].name)}” isn't in the file any more"); return }
+    let p = a.plays[i].clone()
+    let lines = a.docs[ix].buf.lines.clone()
+    let .Some(at) = lines.find_index({ l => decl_of(l) is .Some((kind, name)) && kind == "fn" && (name == p.name || "${p.ns}.$name" == p.name) }) else { return }
+    let title = p.title()
+    let n: u64 = 2
+    let free = title.clone()
+    while lines.any({ l => l.starts_with("test ${code_str(free)}") }) { free = "$title $n"; n += 1 }
+    let text = "\n"
+    for s in a.kept_play(p, free, false) { text.push("${s.text}\n") }
+    let to = at + code_of(lines, at).len()
+    a.docs[ix].buf.seal()
+    if to >= lines.len() { let e = a.docs[ix].buf.end(); a.docs[ix].buf.replace(e, e, "\n${text[0..text.len() - 1]}") } else { a.docs[ix].buf.replace(Pos.at(to, 0), Pos.at(to, 0), text) }
+    // The name is there to be typed over.
+    a.docs[ix].buf.select(Sel.span(Pos.at(to + 1, 6), Pos.at(to + 1, 4 + code_str(free).len())))
+    a.edited(ix)
+    a.focus = .Editor
+    a.show_line(ix, to + 1)
+    a.reveal = true
+    a.say(if p.checks.any({ x => !x.input.text().trim().is_empty() }) { "This is a test now. Type to give it another name" } else { "This is a test now, but it checks no more than that the call goes through" })
+}
+
+/// A name for the test, from what the function did.
+priv fn Play.title(p: Play) -> str {
+    let name = near(p.ns, p.name)
+    for x in p.checks {
+        let text = x.input.text().trim()
+        let fault = fault_in(text)
+        if !fault.is_empty() {
+            if fault == "_" { return "$name fails" }
+            if fault.starts_with(IO_ERROR) && (try fault.find("kind: .")) is .Ok(k) { return "$name fails with ${fault[k + 7..fault.skip_bytes(k + 7, { c => is_word(c.to_u32()) })]}" }
+            return "$name fails with ${last_part(fault[0..fault.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })].clone())}"
+        }
+        if text.starts_with("result == ") && text.len() < 34 && !text.contains("\"") { return "$name returns ${text[10..]}" }
+    }
+    "$name works"
+}
+
+// --- typing and clicking -----------------------------------------------------------------------------------------
+
+/// Every text box, in the order Tab goes through them.
+pub fn Play.boxes(p: Play) -> Vec<PlayBox> {
+    let out: Vec<PlayBox> = []
+    for r in p.rows() {
+        match r {
+            .Arg(i) => out.push(.Arg(i)), .Text(i) => out.push(.Text(i)), .Check(i) => out.push(.Check(i))
+            .File(i) => out.push(.Path(i))
+            .Var(i) => { out.push(.Name(i)); out.push(.Value(i)) }
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn App.play_text(a: App, b: PlayBox) -> Buffer {
+    let .Some(i) = a.playing else { return Buffer.new("") }
+    let p = a.plays[i]
+    match b {
+        .Arg(k) if k < p.args.len() => p.args[k].input.clone()
+        .Path(k) if k < p.files.len() => p.files[k].path.clone()
+        .Text(k) if k < p.files.len() => p.files[k].text.clone()
+        .Name(k) if k < p.vars.len() => p.vars[k].name.clone()
+        .Value(k) if k < p.vars.len() => p.vars[k].value.clone()
+        .Check(k) if k < p.checks.len() => p.checks[k].input.clone()
+        _ => Buffer.new("")
+    }
+}
+
+/// Runs `f` on a text box. Whatever it changes makes the last outcome an old one.
+pub fn App.play_edit(mut a: App, b: PlayBox, f: |mut Buffer| -> ()) {
+    let .Some(i) = a.playing else { return }
+    let was = a.play_text(b).rev
+    match b {
+        .Arg(k) if k < a.plays[i].args.len() => f(mut a.plays[i].args[k].input)
+        .Path(k) if k < a.plays[i].files.len() => f(mut a.plays[i].files[k].path)
+        .Text(k) if k < a.plays[i].files.len() => f(mut a.plays[i].files[k].text)
+        .Name(k) if k < a.plays[i].vars.len() => f(mut a.plays[i].vars[k].name)
+        .Value(k) if k < a.plays[i].vars.len() => f(mut a.plays[i].vars[k].value)
+        .Check(k) if k < a.plays[i].checks.len() => f(mut a.plays[i].checks[k].input)
+        _ => ()
+    }
+    if a.play_text(b).rev == was { return }
+    a.plays[i].old = true
+    if a.plays[i].bad is .Some((box, _)) && box == b { a.plays[i].bad = .None }
+    if b is .Check(k) { a.plays[i].checks[k].own = true; a.plays[i].checks[k].held = .None; a.plays[i].checks[k].note = "" }
+}
+
+/// The code of the project has changed.
+pub fn App.play_outdated(mut a: App) { for i in 0..a.plays.len() { a.plays[i].old = true } }
+
+pub fn App.play_next(mut a: App, from: PlayBox, back: bool) {
+    let .Some(i) = a.playing else { return }
+    let all = a.plays[i].boxes()
+    if all.is_empty() { return }
+    let n = all.len()
+    let at = all.find_index({ b => b == from }) ?? 0
+    a.to_box(all[if back { (at + n - 1) % n } else { (at + 1) % n }])
+    a.with_play_box({ mut b => select_value(mut b) })
+}
+
+/// Selects what is typed over first: of a string, what stands between its quotes.
+priv fn select_value(mut b: Buffer) {
+    b.select_all()
+    let l = b.lines[0].clone()
+    if b.line_count() == 1 && l.len() > 1 && l.starts_with("\"") && l.ends_with("\"") { b.select(Sel.span(Pos.at(0, 1), Pos.at(0, l.len() - 1))) }
+}
+
+priv fn App.with_play_box(mut a: App, f: |mut Buffer| -> ()) { if a.focus is .Play(b) { a.play_edit(b, f) } }
+
+/// Puts the caret in a text box and brings it into view.
+priv fn App.to_box(mut a: App, b: PlayBox) {
+    let .Some(i) = a.playing else { return }
+    if b is .Text(k) && k < a.plays[i].files.len() { a.plays[i].files[k].open = true }
+    a.focus = .Play(b)
+    let y: f32 = 0.0
+    for r in a.plays[i].rows() {
+        let h = a.plays[i].row_h(r)
+        let here = match (r, b) { (.Arg(x), .Arg(z)) => x == z, (.File(x), .Path(z)) => x == z, (.Text(x), .Text(z)) => x == z, (.Var(x), .Name(z)) => x == z, (.Var(x), .Value(z)) => x == z, (.Check(x), .Check(z)) => x == z, _ => false }
+        if here {
+            let room = std.f32.max(a.frame().panel.h - 36.0 - PLAY_TOP, PLAY_H)
+            let k = Region.Panel.index()
+            if y < a.scroll[k] { a.scroll[k] = y }
+            if y + h > a.scroll[k] + room { a.scroll[k] = y + h - room }
+        }
+        y += h
+    }
+}
+
+/// Something to click in the playground.
+@derive(Copy, Eq)
+pub enum PlayAct {
+    Run
+    Save
+    /// Takes a layer for a service.
+    Layer(u64, u64)
+    /// Whether a file or a variable is there.
+    There(PlayBox)
+    Open(u64)
+    /// Adds one more of its kind, or takes this one away.
+    Add(PlayBox)
+    Drop(PlayBox)
+    /// Makes a check of a file as the run left it.
+    Expect(u64)
+}
+
+pub fn App.play_act(mut a: App, act: PlayAct) {
+    let .Some(i) = a.playing else { return }
+    if !(act is .Run | .Save | .Open(_)) { a.plays[i].old = true }
+    match act {
+        .Run => if a.plays[i].running { a.stop_play() } else { a.play_run() }
+        .Save => a.play_save()
+        .Layer(n, k) => if n < a.plays[i].needs.len() { a.plays[i].needs[n].at = k }
+        .There(.Name(k)) => a.plays[i].vars[k].there = !a.plays[i].vars[k].there
+        .There(.Path(k)) => a.plays[i].files[k].there = !a.plays[i].files[k].there
+        .Open(k) => { a.plays[i].files[k].open = !a.plays[i].files[k].open; if a.plays[i].files[k].open { a.to_box(.Text(k)) } else { a.focus = .Play(.Path(k)) } }
+        .Add(.Name(_)) => { a.plays[i].vars.push(PlayVar { name: Buffer.new(""), value: Buffer.new("") }); a.to_box(.Name(a.plays[i].vars.len() - 1)) }
+        .Add(.Path(_)) => { a.plays[i].files.push(PlayFile { path: Buffer.new(""), text: Buffer.new(""), open: true }); a.to_box(.Path(a.plays[i].files.len() - 1)) }
+        .Add(_) => { a.plays[i].checks.push(PlayCheck { input: Buffer.new(""), own: true }); a.to_box(.Check(a.plays[i].checks.len() - 1)) }
+        .Drop(b) => {
+            match b { .Name(k) => { let _ = try a.plays[i].vars.remove(k) }, .Path(k) => { let _ = try a.plays[i].files.remove(k) }, .Check(k) => { let _ = try a.plays[i].checks.remove(k) }, _ => () }
+            a.plays[i].bad = .None
+            a.focus = .Editor
+        }
+        .Expect(k) => if a.plays[i].out is .Some(o) && k < o.files.len() {
+            let text = file_check(o.files[k])
+            // What the run itself suggested stays, too.
+            for n in 0..a.plays[i].checks.len() { a.plays[i].checks[n].own = true }
+            a.plays[i].checks.push(PlayCheck { input: Buffer.new(text), own: true })
+            a.to_box(.Check(a.plays[i].checks.len() - 1))
+        }
+        _ => ()
+    }
+    a.stale = true
+}
+
+// --- drawing -----------------------------------------------------------------------------------------------------
+
+priv enum PlayRow { Head(str), Arg(u64), Need(u64), File(u64), Text(u64), Var(u64), Check(u64), Add(str, PlayBox), Note(str) }
+
+const PLAY_H: f32 = 27.0
+const PLAY_TOP: f32 = 32.0
+
+/// The height the panel gets when a function is opened, if the window has it.
+const ROOMY: f32 = 400.0
+
+/// What the left side has, from top to bottom.
+priv fn Play.rows(p: Play) -> Vec<PlayRow> {
+    let out: Vec<PlayRow> = []
+    if !p.args.is_empty() { out.push(.Head("ARGUMENTS")) }
+    for i in 0..p.args.len() { out.push(.Arg(i)); p.blamed(.Arg(i), mut out) }
+    if !p.needs.is_empty() { out.push(.Head("SERVICES")) }
+    for i in 0..p.needs.len() { out.push(.Need(i)) }
+    if p.uses(MEM_FS) {
+        out.push(.Head("FILES"))
+        for i in 0..p.files.len() { out.push(.File(i)); p.blamed(.Path(i), mut out); if p.files[i].open { out.push(.Text(i)) } }
+        out.push(.Add("Add File", .Path(0)))
+    }
+    if p.uses(ENV_TEST) {
+        out.push(.Head("ENVIRONMENT"))
+        for i in 0..p.vars.len() { out.push(.Var(i)); p.blamed(.Name(i), mut out) }
+        out.push(.Add("Add Variable", .Name(0)))
+    }
+    out.push(.Head("SHOULD HOLD"))
+    for i in 0..p.checks.len() { out.push(.Check(i)); if !p.checks[i].note.is_empty() { out.push(.Note(p.checks[i].note.clone())) } }
+    out.push(.Add("Add Check", .Check(0)))
+    out
+}
+
+priv fn Play.blamed(p: Play, b: PlayBox, mut out: Vec<PlayRow>) { if p.bad is .Some((box, why)) && box == b { out.push(.Note(why.clone())) } }
+
+priv fn Play.row_h(p: Play, r: PlayRow) -> f32 {
+    match r {
+        .Text(i) => std.f32.clamp(p.files[i].text.line_count().to_f32(), 3.0, 10.0) * FIELD_LINE + 18.0
+        .Head(_) => 24.0, .Note(_) => 20.0, _ => PLAY_H
+    }
+}
+
+pub fn App.paint_play(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    let .Some(i) = a.playing else { a.empty_note(mut c, at, "Click Try above a function, or press ⌥⌘G in one, to call it with files and services that aren't real"); return }
+    let p = a.plays[i]
+    let mono = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let x = at.x + at.w - 14.0
+    x -= c.width("Save as Test", T_SMALL) + 14.0
+    let _ = c.button(t, x, at.y + 4.0, 21.0, "", "Save as Test", .Playing(.Save), .Soft)
+    let run = if p.running { "Stop" } else { "Run" }
+    x -= c.width(run, T_SMALL) + 39.0
+    let _ = c.button(t, x, at.y + 4.0, 21.0, if p.running { "stop.fill" } else { "play.fill" }, run, .Playing(.Run), .Primary)
+    let line = match a.text_of(p.path).find_index({ l => decl_of(l) is .Some((kind, name)) && kind == "fn" && "${p.ns}.$name" == p.name }) { .Some(l) => l, .None => 0 }
+    let name = rect(at.x + 14.0, at.y + 2.0, x - at.x - 28.0, 25.0)
+    let hot = c.hit(name, .At { path: p.path.clone(), line, col: 0 })
+    let _ = c.label(name, short_sig(p.sig), mono, if hot { t.text } else { t.dim })
+    c.hline(at.x, at.y + PLAY_TOP - 2.0, at.w)
+
+    let body = rect(at.x, at.y + PLAY_TOP, at.w, at.h - PLAY_TOP)
+    c.layer(body, .None)
+    let w = std.f32.round(at.w * 0.54)
+    let rows = p.rows()
+    let tall: f32 = 10.0
+    for r in rows { tall += p.row_h(r) }
+    let told = a.play_told(p, (std.f32.max(at.w - w - 60.0, 80.0) / c.width("0", mono)).to_u64())
+    let content = std.f32.max(tall, told.len().to_f32() * 21.0 + 16.0)
+    let off = a.offset(.Panel, content, body.h)
+    let y = body.y - off
+    for r in rows {
+        let h = p.row_h(r)
+        if y + h >= body.y && y <= body.y + body.h { a.paint_play_row(mut c, p, r, rect(body.x + 14.0, y, w - 26.0, h)) }
+        y += h
+    }
+    c.vline(body.x + w, body.y, body.h)
+    let left = body.x + w + 14.0
+    for k in 0..told.len() {
+        let y = body.y + 6.0 + k.to_f32() * 21.0 - off
+        if y < body.y - 21.0 || y > body.y + body.h { continue }
+        let o = told[k]
+        let edge = body.x + body.w - 16.0
+        if o.act is .Some((what, act)) {
+            let bw = c.width(what, T_SMALL) + 14.0
+            let _ = c.button(t, edge - bw, y + 1.0, 18.0, "", what, .Playing(act), .Soft)
+            edge -= bw + 8.0
+        }
+        if !o.icon.is_empty() { c.icon(rect(left, y, 14.0, 21.0), o.icon, 10.0, o.ink) }
+        let from = left + o.indent
+        let box = rect(from, y, edge - from, 21.0)
+        let over = if o.place is .Some((path, line)) { c.hit(box, .At { path: path.clone(), line, col: 0 }) } else { false }
+        let lw = c.label(box, o.text, o.ty, if over { t.text } else { o.ink })
+        if !o.note.is_empty() && box.w - lw > 50.0 { let _ = c.label(rect(from + lw + 10.0, y, box.w - lw - 10.0, 21.0), o.note, T_SMALL, t.faint) }
+    }
+    c.scrollbar(t, body, .Panel, content, off)
+}
+
+priv fn App.paint_play_row(a: App, mut c: Canvas, p: Play, r: PlayRow, at: ui.Rect) {
+    let t = a.theme
+    let mono = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let edge = at.x + at.w
+    match r {
+        .Head(text) => { let _ = c.label(rect(at.x, at.y + 4.0, at.w, at.h - 4.0), text, T_SMALL_B, t.faint) }
+        .Note(text) => { let _ = c.label(rect(at.x + 24.0, at.y, at.w - 24.0, at.h), text, T_SMALL, t.bad) }
+        .Add(text, b) => { let _ = c.button(t, at.x, at.y + 4.0, 20.0, "plus", text, .Playing(.Add(b)), .Plain) }
+        .Arg(i) => {
+            let g = p.args[i]
+            let w = at.w * 0.36
+            let nw = c.label(rect(at.x, at.y, w, at.h), g.name, mono, t.text)
+            if w - nw > 34.0 { let _ = c.label(rect(at.x + nw + 8.0, at.y, w - nw - 14.0, at.h), if g.way.is_empty() { g.ty } else { "${g.way} ${g.ty}" }, T_SMALL, t.faint) }
+            a.field(mut c, rect(at.x + w, at.y + 2.0, at.w - w, at.h - 5.0), .Play(.Arg(i)), g.input, g.ty, mono, false, true)
+        }
+        .Need(i) => {
+            let n = p.needs[i]
+            let w = at.w * 0.36
+            let _ = c.label(rect(at.x, at.y, w - 8.0, at.h), last_part(n.service), mono, t.text)
+            if n.layers.is_empty() { let _ = c.label(rect(at.x + w, at.y, at.w - w, at.h), "No test layer. Write `layer ${last_part(n.service)}.Fake: ${last_part(n.service)}`", T_SMALL, t.warn); return }
+            let x = at.x + w
+            for k in 0..n.layers.len() {
+                let label = last_part(n.layers[k])
+                let bw = c.width(label, T_SMALL) + 14.0
+                if x + bw > edge { break }
+                let b = rect(x, at.y + 3.0, bw, 20.0)
+                let hot = c.hit(b, .Playing(.Layer(i, k)))
+                c.outline(b, if k == n.at { t.active } else if hot { t.hover } else { ui.Color.clear() }, if k == n.at { t.wash(t.blood, 0.75) } else { t.line }, 6.0)
+                c.label_center(b, label, T_SMALL, if k == n.at || hot { t.text } else { t.dim })
+                x += bw + 5.0
+            }
+        }
+        .File(i) => {
+            let f = p.files[i]
+            a.paint_there(mut c, at, .Path(i), f.there)
+            let label = if f.open { "Done" } else { "Edit" }
+            let bw = c.width(label, T_SMALL) + 14.0
+            c.tool(t, rect(edge - 21.0, at.y + 3.0, 20.0, 20.0), "xmark", .Playing(.Drop(.Path(i))), false)
+            let _ = c.button(t, edge - 27.0 - bw, at.y + 3.0, 20.0, "", label, .Playing(.Open(i)), .Soft)
+            let note = if !f.there { "missing" } else if f.text.is_empty() { "empty" } else if f.text.line_count() == 1 { "1 line" } else { "${f.text.line_count()} lines" }
+            let nw = c.width(note, T_SMALL)
+            let _ = c.label(rect(edge - 37.0 - bw - nw, at.y, nw + 2.0, at.h), note, T_SMALL, if f.there { t.faint } else { t.warn })
+            a.field(mut c, rect(at.x + 24.0, at.y + 2.0, edge - 47.0 - bw - nw - at.x - 24.0, at.h - 5.0), .Play(.Path(i)), f.path, "config.json", mono, false, true)
+        }
+        .Text(i) => {
+            let box = rect(at.x + 24.0, at.y + 1.0, at.w - 24.0, at.h - 6.0)
+            let on = a.focus == Focus.Play(.Text(i))
+            c.outline(box, t.base, if on { t.wash(t.blood, 0.85) } else { t.line }, 6.0)
+            a.field(mut c, inset(box, 6.0, 0.0), .Play(.Text(i)), p.files[i].text, "What the file says", mono, true, false)
+        }
+        .Var(i) => {
+            let v = p.vars[i]
+            a.paint_there(mut c, at, .Name(i), v.there)
+            let w = (at.w - 24.0 - 26.0 - 16.0) * 0.45
+            c.tool(t, rect(edge - 21.0, at.y + 3.0, 20.0, 20.0), "xmark", .Playing(.Drop(.Name(i))), false)
+            a.field(mut c, rect(at.x + 24.0, at.y + 2.0, w, at.h - 5.0), .Play(.Name(i)), v.name, "NAME", mono, false, true)
+            c.label_center(rect(at.x + 24.0 + w, at.y, 16.0, at.h), "=", mono, t.dim)
+            a.field(mut c, rect(at.x + 40.0 + w, at.y + 2.0, edge - 27.0 - at.x - 40.0 - w, at.h - 5.0), .Play(.Value(i)), v.value, "value", mono, false, true)
+        }
+        .Check(i) => {
+            let x = p.checks[i]
+            let held = if p.old { Option<bool>.None } else { x.held }
+            let (icon, ink) = match held { .Some(true) => ("checkmark.circle.fill", t.good), .Some(false) => ("xmark.circle.fill", t.bad), .None => ("circle", t.faint) }
+            c.icon(rect(at.x, at.y, 16.0, at.h), icon, 11.0, ink)
+            c.tool(t, rect(edge - 21.0, at.y + 3.0, 20.0, 20.0), "xmark", .Playing(.Drop(.Check(i))), false)
+            a.field(mut c, rect(at.x + 24.0, at.y + 2.0, at.w - 50.0, at.h - 5.0), .Play(.Check(i)), x.input, if p.is_unit() { "std.sys.Fs.exists(\"file.txt\")?" } else { "result == …" }, mono, false, true)
+        }
+    }
+}
+
+priv fn App.paint_there(a: App, mut c: Canvas, at: ui.Rect, b: PlayBox, there: bool) {
+    let r = rect(at.x - 2.0, at.y + 3.0, 20.0, 20.0)
+    let hot = c.hit(r, .Playing(.There(b)))
+    c.icon(r, if there { "checkmark.square.fill" } else { "square" }, 11.5, if there { a.theme.good } else if hot { a.theme.text } else { a.theme.dim })
+}
+
+/// A line of the right side.
+priv struct PlayLine {
+    text: str
+    ink: ui.Color
+    ty: Type
+    icon: str = ""
+    note: str = ""
+    indent: f32 = 20.0
+    act: Option<(str, PlayAct)> = .None
+    place: Option<(str, u64)> = .None
+}
+
+/// Most lines that are shown of one text.
+const TOLD: u64 = 12
+
+/// What the last run did, line by line.
+priv fn App.play_told(a: App, p: Play, cols: u64) -> Vec<PlayLine> {
+    let t = a.theme
+    let mono = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let out: Vec<PlayLine> = []
+    if p.running { return [PlayLine { text: "Running it in a copy of the project…", ink: t.dim, ty: T_UI, indent: 0.0 }] }
+    let .Some(o) = p.out else {
+        out.push(PlayLine { text: if p.bad is .Some(_) { "The compiler doesn't take this. See the note in red" } else { "⏎ runs it. Nothing real is read or changed by a layer in memory" }, ink: t.dim, ty: T_UI, indent: 0.0 })
+        return out
+    }
+    let (icon, ink, lead) = match o.kind { "returned" => ("arrow.turn.down.left", t.good, "Returned"), "failed" => ("exclamationmark.triangle.fill", t.warn, "Failed"), "refused" => ("xmark.circle.fill", t.bad, "Doesn't compile"), _ => ("xmark.circle.fill", t.bad, "Stopped") }
+    out.push(PlayLine { text: if o.kind == "returned" && p.is_unit() { "Returned, without a value" } else { lead }, ink, ty: T_UI_M, icon, note: if p.old { "before the latest changes" } else { "" } })
+    let value = o.text.clone()
+    if value.is_empty() { value = if o.kind == "failed" { std.text.join([near(p.ns, e) for e in p.fails], " or ") } else if o.kind == "returned" { "a ${p.gives}, which has no Show" } else { "" } }
+    if !(o.kind == "returned" && p.is_unit()) { told_lines(mut out, cols, value, t.text, mono, o.place) }
+    for (name, v) in o.after { out.push(PlayLine { text: "$name afterwards", ink: t.dim, ty: T_SMALL }); told_lines(mut out, cols, v, t.text, mono, .None) }
+    for (what, text) in [("Printed", o.out.clone()), ("Printed as errors", o.err.clone()), ("dbg", std.text.join(o.said, "\n"))] {
+        if text.is_empty() { continue }
+        out.push(PlayLine { text: what.clone(), ink: t.dim, ty: T_SMALL })
+        told_lines(mut out, cols, text, t.text, mono, .None)
+    }
+    for k in 0..o.files.len() {
+        let f = o.files[k]
+        if f.how == "same" { continue }
+        out.push(PlayLine { text: f.path.clone(), ink: if f.how == "gone" { t.warn } else { t.info }, ty: mono, icon: "doc", note: if f.how == "gone" { "removed" } else { f.how.clone() }, act: if f.whole { .Some(("Expect This", .Expect(k))) } else { .None } })
+        if f.how != "gone" { told_lines(mut out, cols, if f.whole { f.text } else { "Not text" }, t.dim, mono, .None) }
+    }
+    if !o.files.is_empty() && o.files.all({ f => f.how == "same" }) { out.push(PlayLine { text: "The files are as they were", ink: t.dim, ty: T_SMALL }) }
+    out
+}
+
+priv fn told_lines(mut out: Vec<PlayLine>, cols: u64, text: str, ink: ui.Color, ty: Type, place: Option<(str, u64)>) {
+    let whole = split_lines(text)
+    if whole.len() > 1 && whole[whole.len() - 1].is_empty() { let _ = try whole.pop() }
+    let lines: Vec<str> = []
+    for l in whole { for w in wrap_rows([l.clone()], cols) { lines.push(l[w.from..w.to].clone()) } }
+    for k in 0..lines.len() {
+        if k == TOLD { out.push(PlayLine { text: "… ${lines.len() - TOLD} more lines", ink, ty: T_SMALL }); break }
+        out.push(PlayLine { text: lines[k].clone(), ink, ty, place: place.clone() })
+    }
+}

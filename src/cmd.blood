@@ -11,7 +11,7 @@ pub enum Cmd {
     Definition, References, Hover, Back, Forward, NextProblem, PrevProblem, Bracket
     Files, Search, Git, Outline, Sidebar, Chat, Panel, Problems, Output, Terminal, NewTerminal, Tests, Effects, DerivePeek, Copies
     ZoomIn, ZoomOut, ZoomReset, Theme, Wrap, Vim, Ownership, CloneLens
-    Run, Build, Check, Test, TestHere, FuzzHere, Replay, Trace, KeepInput, Lint, Stop
+    Run, Build, Check, Test, TestHere, FuzzHere, Replay, Trace, KeepInput, TryOut, KeepTry, Lint, Stop
     Ask, NewChat, AddToChat, FixProblem, Explain, WriteTests, AcceptAll, RejectAll, StopAi, Restore, Backend, Model
     Commit, StageAll, GitRefresh, OpenChanges, CommitMessage
     Settings, SettingsFile
@@ -109,6 +109,8 @@ pub fn all_cmds() -> Vec<CmdInfo> {
         ci(.Replay, "Replay Failure", "⌥⌘R"),
         ci(.Trace, "Trace Failure", "⌥⌘T"),
         ci(.KeepInput, "Keep Failing Input as Test", ""),
+        ci(.TryOut, "Try Function in Playground", "⌥⌘G"),
+        ci(.KeepTry, "Save Playground as Test", ""),
         ci(.Lint, "Lint Project", ""),
         ci(.Stop, "Stop Running Task", "⌘."),
         ci(.Ask, "Edit with AI", "⌘K"),

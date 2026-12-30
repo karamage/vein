@@ -53,6 +53,7 @@ priv fn App.with_field(mut a: App, f: |mut Buffer| -> ()) {
         .Commit => f(mut a.message)
         .Ask => if a.ask.clone() is .Some(old) { let box = old.clone(); f(mut box.input); a.ask = .Some(box) }
         .Rename => if a.rename.clone() is .Some(old) { let b = old.clone(); f(mut b); a.rename = .Some(b) }
+        .Play(b) => a.play_edit(b, f)
         _ => ()
     }
     a.stale = true
@@ -71,6 +72,7 @@ pub fn App.field_text(a: App) -> Buffer {
         .Chat => a.chat.input.clone(), .Commit => a.message.clone()
         .Ask => match a.ask { .Some(b) => b.input.clone(), .None => Buffer.new("") }
         .Rename => match a.rename { .Some(b) => b.clone(), .None => Buffer.new("") }
+        .Play(b) => a.play_text(b)
         .Editor => match a.here() { .Some(ix) => a.docs[ix].buf.clone(), .None => Buffer.new("") }
         _ => Buffer.new("")
     }
@@ -118,7 +120,7 @@ pub fn App.paste(mut a: App, text: str) {
         a.reveal = true
         return
     }
-    let one = if a.focus is .Chat | .Commit { text } else { text.replace("\n", " ") }
+    let one = if a.focus is .Chat | .Commit | .Play(.Text(_)) { text } else { text.replace("\n", " ") }
     a.with_field({ mut b => b.paste(one) })
 }
 
@@ -300,7 +302,7 @@ priv fn App.editor_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
 }
 
 priv fn App.field_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
-    let many = a.focus is .Chat | .Commit
+    let many = a.focus is .Chat | .Commit | .Play(.Text(_))
     match key {
         .Escape => {
             if a.focus is .Find | .Replace { a.find.open = false; a.vim.due = .None; a.reveal = true }
@@ -316,6 +318,7 @@ priv fn App.field_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
             .Search => a.run_search()
             .SearchWith => if m.cmd { a.replace_found() }
             .Rename => a.finish_rename()
+            .Play(b) => if b is .Text(_) && !m.cmd { a.with_field({ mut b => b.paste("\n") }) } else { a.play_run() }
             _ => ()
         }
         .Tab => match a.focus {
@@ -324,6 +327,7 @@ priv fn App.field_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
             .Search => a.focus = .SearchWith
             .SearchWith => a.focus = .Search
             .Chat => a.chat.edits = !a.chat.edits
+            .Play(b) => a.play_next(b, m.shift)
             _ => ()
         }
         _ => a.with_field({ mut b => { let _ = edit_key(mut b, key, m, many) } })
@@ -436,8 +440,10 @@ pub fn App.run(mut a: App, cmd: Cmd) {
             .Some(i) => match cmd { .Replay => a.replay(i), .Trace => a.trace_failure(i), _ => a.keep_failure(i) }
             .None => a.say("No test has failed yet")
         }
+        .TryOut => a.play_here()
+        .KeepTry => a.play_save()
         .Lint => a.start_task(.Lint, "blood lint", ["--json", "lint"])
-        .Stop => if a.task is .Some(t) && t.code is .None { a.ask_for(.Stop { job: .Task }); let u = t.clone(); u.code = .Some(130); u.took = a.now - u.started; a.task = .Some(u); a.tests_stopped() } else if a.tracing() { a.close_trace() } else { a.stop_agent() }
+        .Stop => if a.task is .Some(t) && t.code is .None { a.ask_for(.Stop { job: .Task }); let u = t.clone(); u.code = .Some(130); u.took = a.now - u.started; a.task = .Some(u); a.tests_stopped() } else if a.playing_now() { a.stop_play() } else if a.tracing() { a.close_trace() } else { a.stop_agent() }
         .Ask => a.open_ask()
         .NewChat => { a.stop_agent(); a.chat = Chat { edits: a.chat.edits }; a.chat_open = true; a.focus = .Chat }
         .AddToChat => { let _ = a.mention_selection(); a.chat_open = true; a.focus = .Chat }
@@ -691,6 +697,8 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .FixFailure(i) => a.fix_failure(i)
         .DropFailure(i) => a.drop_failure(i)
         .CloseTrace => a.close_trace()
+        .TryOut(name) => a.play(name)
+        .Playing(x) => a.play_act(x)
         .Stage(p) => a.git(["add", "--", p])
         .Unstage(p) => a.git(["restore", "--staged", "--", p])
         .Discard(p) => {
@@ -780,6 +788,7 @@ priv fn App.field_of(a: App, f: Focus) -> Buffer {
         .Palette => match a.palette { .Some(p) => p.input.clone(), .None => Buffer.new("") }
         .Ask => match a.ask { .Some(b) => b.input.clone(), .None => Buffer.new("") }
         .Rename => match a.rename { .Some(b) => b.clone(), .None => Buffer.new("") }
+        .Play(b) => a.play_text(b)
         _ => Buffer.new("")
     }
 }

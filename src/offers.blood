@@ -178,7 +178,7 @@ pub fn App.on_shelf(mut a: App, out: str) {
 // --- names ---------------------------------------------------------------------------------------------------
 
 /// A type or service by its whole name, given how code in namespace `ns` writes it.
-priv fn App.named(a: App, ns: str, word: str) -> str {
+pub fn App.named(a: App, ns: str, word: str) -> str {
     for whole in ["$ns.$word", word.clone(), "std.$word"] {
         if a.shapes.any({ s => s.name == whole }) || a.lib_shapes.any({ s => s.name == whole }) || a.contracts.any({ b => b.name == whole }) { return whole.clone() }
         if a.known.any({ k => k.name == whole && k.kind != "fn" }) || a.known_std.any({ k => k.name == whole && k.kind != "fn" }) { return whole.clone() }
@@ -191,7 +191,7 @@ priv fn near(ns: str, whole: str) -> str {
     if !ns.is_empty() && whole.starts_with("$ns.") { whole[ns.len() + 1..].clone() } else { whole.clone() }
 }
 
-priv fn App.shape_of(a: App, whole: str) -> Option<Shape> {
+pub fn App.shape_of(a: App, whole: str) -> Option<Shape> {
     if a.shapes.find_index({ s => s.name == whole }) is .Some(i) { return .Some(a.shapes[i].clone()) }
     if a.lib_shapes.find_index({ s => s.name == whole }) is .Some(i) { return .Some(a.lib_shapes[i].clone()) }
     .None
@@ -1012,27 +1012,28 @@ priv fn App.derivable(a: App, ix: u64, s: Subject, what: str) -> bool {
         "Default" => if s.shape.is_enum { return s.starts }
         _ => ()
     }
+    let path = a.docs[ix].path
     let ns = namespace_of(a.docs[ix].buf.lines)
     for (_, ty) in s.shape.parts {
-        if !s.shape.is_enum { if !a.can(ix, ns, s.params, ty, what) { return false }; continue }
+        if !s.shape.is_enum { if !a.can(path, ns, s.params, ty, what) { return false }; continue }
         // A variant carries `(A, B)` or `{ a: A, b: B }`.
         for x in split_top(ty.trim_matches("(){} ")) {
             let one = if ty.starts_with("{") { x[match try x.find(":") { .Ok(i) => i + 1, .Err(_) => 0 }..].trim() } else { x.trim() }
-            if !one.is_empty() && !a.can(ix, ns, s.params, one, what) { return false }
+            if !one.is_empty() && !a.can(path, ns, s.params, one, what) { return false }
         }
     }
     true
 }
 
 /// Whether a field of type `ty` lets its owner derive `what`. No for a type Vein can't tell about.
-priv fn App.can(a: App, ix: u64, ns: str, params: Vec<str>, ty: str, what: str) -> bool {
+pub fn App.can(a: App, path: str, ns: str, params: Vec<str>, ty: str, what: str) -> bool {
     let t = ty.trim()
     if has(["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"], t) || params.contains(t) { return true }
     if t == "str" { return what != "Copy" }
-    if t.starts_with("(") { return what != "Json" && split_top(t[1..t.len() - 1]).all({ x => a.can(ix, ns, params, x, what) }) }
+    if t.starts_with("(") { return what != "Json" && split_top(t[1..t.len() - 1]).all({ x => a.can(path, ns, params, x, what) }) }
     if t.starts_with("[") {
         let end = (try t.rfind(";")).ok() ?? 0
-        return end > 0 && what != "Default" && what != "Json" && a.can(ix, ns, params, t[1..end], what)
+        return end > 0 && what != "Default" && what != "Json" && a.can(path, ns, params, t[1..end], what)
     }
     if (try t.find("<")) is .Ok(i) {
         let parts = split_top(angled(t, i))
@@ -1044,12 +1045,12 @@ priv fn App.can(a: App, ix: u64, ns: str, params: Vec<str>, ty: str, what: str) 
             "Set" => what == "Eq" || what == "Show" || what == "Default"
             _ => false
         }
-        return fits && (what == "Default" || parts.all({ x => a.can(ix, ns, params, x, what) }))
+        return fits && (what == "Default" || parts.all({ x => a.can(path, ns, params, x, what) }))
     }
     let last = last_part(t)
     let lead: Vec<str> = [" $what for $last {", " std.$what for $last {"]
-    if derives(a.docs[ix].buf.lines, ns, t, what, lead) { return true }
-    for s in a.sources { if s.path != a.docs[ix].path && s.text.contains(last) && derives(split_lines(s.text), ns, t, what, lead) { return true } }
+    if derives(a.text_of(path), ns, t, what, lead) { return true }
+    for s in a.sources { if s.path != path && s.text.contains(last) && derives(split_lines(s.text), ns, t, what, lead) { return true } }
     false
 }
 

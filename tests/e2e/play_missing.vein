@@ -1,0 +1,37 @@
+# The same function with its file there and then missing, and a value the compiler doesn't take.
+wait 900
+open src/logbook.blood 5 5
+wait 300
+key ⌥⌘G
+wait 500
+expect read_log(path: str) -> str
+key ⏎
+wait 500
+expect Returned
+expect result == ""
+click 272 682
+expect missing
+expect before the latest changes
+key ⏎
+wait 500
+expect Failed
+expect std.sys.IoError { kind: .NotFound, path:
+expect fails std.sys.IoError { kind: .NotFound, .. }
+shot @OUT/play_failed.png
+cmd Save Playground as Test
+expect test "read_log fails with NotFound" {
+expect std.sys.IoError { kind: .NotFound, .. } => true
+key ⌘S
+wait 900
+cmd Run Test at Caret
+wait 500
+expect Passed
+open src/logbook.blood 5 5
+key ⌥⌘G
+key ⌘A
+type nowhere
+key ⏎
+wait 500
+expect Unknown name: nowhere
+absent Returned
+shot @OUT/play_refused.png
