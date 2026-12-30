@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/karamage/vein.svg)](https://bloodpkg.org/pkg/karamage/vein/)
+
 <div align="center">
   <img src="assets/icon.png" alt="Vein logo" width="120" height="120">
 
