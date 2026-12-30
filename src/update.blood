@@ -73,6 +73,7 @@ priv fn App.read_maps(mut a: App) {
     // The latest question wins, and the agent's change is being checked.
     if a.chat.busy && (a.chat.status == "Checking" || a.chat.status == "Testing") { a.timers.maps = a.after(600); return }
     if a.peek_lost { a.peek_lost = false; a.next_peek() }
+    if a.shelf_lost { a.shelf_lost = false; a.want_shelf() }
     if a.check_lost { a.check_lost = false; a.run_blood(.Check, ["--json", "check"]) }
     if a.map_lost { a.map_here = MapFeed {}; a.run_blood(.MapHere, ["--json", "map", "--all", "**"]) }
     if a.known_std.is_empty() { a.map_std = MapFeed {}; a.run_blood(.MapStd, ["--json", "map", "--all", "std.**"]) }
@@ -178,12 +179,15 @@ priv fn App.on_sources(mut a: App, files: Vec<Saved>) {
     let old_tests = a.tests.clone()
     a.sources.retain({ s => fresh.get_cloned(s.path) is .None })
     a.shapes.retain({ s => fresh.get_cloned(s.path) is .None })
+    a.contracts.retain({ b => fresh.get_cloned(b.path) is .None })
+    a.shaped = .None
     a.tests.retain({ t => fresh.get_cloned(t.path) is .None })
     for f in files {
         if f.text.is_empty() { continue }
         a.sources.push(f.clone())
         let lines = split_lines(f.text)
         for s in scan_shapes(lines) { a.shapes.push(Shape { path: f.path.clone(), ..s.clone() }) }
+        for b in scan_contracts(lines) { a.contracts.push(Contract { path: f.path.clone(), ..b.clone() }) }
         for t in scan_tests(f.path, lines) {
             let n = t.clone()
             if states.get_cloned("${t.path}\n${t.name}") is .Some(i) { n.state = old_tests[i].state.clone(); n.note = old_tests[i].note.clone() }
@@ -250,14 +254,15 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
             a.search.found = parse_grep(out, a.search.asked, a.search.exact || a.search.regex, a.root)
             if code == 2 { a.say(err.trim()) }
         }
-        .MapStd => { let m = std.mem.replace(mut a.map_std, MapFeed {}); if code == 0 && !m.found.is_empty() { a.known_std = m.found; a.worth = Map.new(); a.effects_changed(true) } else { let _ = a.map_again() } }
-        .MapHere => { let m = std.mem.replace(mut a.map_here, MapFeed {}); let ok = code == 0 && !m.found.is_empty(); a.map_lost = !ok; if ok { a.known = m.found }; if ok || !a.map_again() { a.effects_changed(ok); a.peeks_changed() } }
+        .MapStd => { let m = std.mem.replace(mut a.map_std, MapFeed {}); if code == 0 && !m.found.is_empty() { a.known_std = m.found; a.worth = Map.new(); a.effects_changed(true); a.want_shelf() } else { let _ = a.map_again() } }
+        .MapHere => { let m = std.mem.replace(mut a.map_here, MapFeed {}); let ok = code == 0 && !m.found.is_empty(); a.map_lost = !ok; if ok { a.known = m.found }; if ok || !a.map_again() { a.effects_changed(ok); a.peeks_changed(); a.want_shelf() } }
         .Guide => if code == 0 { a.guide = out.clone() }
         // Closing the window without choosing is an error to osascript and nothing to us.
         .Choose => if code == 0 && !out.trim().is_empty() { a.open_folder(out.trim()) }
         .Callers => a.on_callers(out)
         .Calls | .Texts => a.on_effects(job, out)
         .Peek => a.on_peek(out)
+        .Shelf => a.on_shelf(out)
         .Verify => a.on_verify(out, err)
         .Tool => a.tool_done(code == 0, if err.is_empty() { out.clone() } else { "$out\n$err" })
         .Agent | .Inline | .Tab | .Message => a.on_ai_exit(job, code, err)

@@ -1,0 +1,46 @@
+# What Tab offers for a borrowed value and for a derive.
+wait 900
+open src/voyage.blood 1 1
+# A borrowed value in a field that owns.
+key ⌘↓
+key ⏎
+type fn enlist(ship: str) -> Crew {
+key ⏎
+type Crew { names: [], ship: ship }
+wait 1800
+expect .clone()
+shot @OUT/tab_own.png
+key ⇥
+expect ship: ship.clone()
+key ⌘↓
+key ⏎
+type fn enlist_all(names: [str]) -> Crew {
+key ⏎
+type Crew { ship: "", names: names }
+wait 1800
+key ⇥
+expect names: names.to_vec()
+# A derive for this type.
+key ⌘↓
+key ⏎
+type pub struct Port { name: str, berths: u64 }
+open src/voyage.blood 1 1
+key ⌘↓
+key Home
+key ⏎
+key ↑
+type @derive(
+wait 300
+expect == and !=
+absent copied, never moved
+shot @OUT/tab_derive.png
+type Eq, S
+wait 300
+absent == and !=
+key ⇥
+expect @derive(Eq, Show)
+key ⌘S
+cmd Check Project
+wait 2500
+expect ok: check
+wait 10

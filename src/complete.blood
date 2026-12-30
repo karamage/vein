@@ -17,6 +17,8 @@ pub fn scan_shapes(lines: Vec<str>) -> Vec<Shape> {
     let open: Option<Shape> = .None
     let depth: u64 = 0
     for raw in lines {
+        // Outside of a type nearly every line is ruled out here.
+        if open is .None && !raw.contains("struct ") && !raw.contains("enum ") { continue }
         let line = match try raw.find("//") { .Ok(i) => raw[0..i].trim(), .Err(_) => raw.trim() }
         if open is .None {
             let t = line.clone()
@@ -43,8 +45,8 @@ pub fn scan_shapes(lines: Vec<str>) -> Vec<Shape> {
                     if end == 0 { continue }
                     let name = p[0..end].clone()
                     let rest = p[end..].trim()
+                    if rest.ends_with("}") && rest.count("{") < rest.count("}") { rest = rest[0..rest.len() - 1].trim() }
                     if shape.is_enum {
-                        if rest.ends_with("}") && rest.count("{") < rest.count("}") { rest = rest[0..rest.len() - 1].trim() }
                         shape.parts.push((name, rest))
                     } else if rest.starts_with(":") {
                         let ty = rest[1..].trim()
@@ -134,7 +136,7 @@ pub fn bare_type(ty: str) -> str {
     }
 }
 
-priv fn App.shape(a: App, name: str) -> Option<Shape> {
+pub fn App.shape(a: App, name: str) -> Option<Shape> {
     let tail = ".$name"
     match a.shapes.find_index({ s => s.name == name }) {
         .Some(i) => .Some(a.shapes[i].clone())
@@ -153,11 +155,16 @@ pub fn short_sig(sig: str) -> str {
     "${std.text.join(Vec.from_fn<str>(parts.len() - k, { i => parts[k + i].clone() }), ".")}${sig[open..]}"
 }
 
-priv fn App.sig_of(a: App, name: str) -> Option<str> {
+pub fn App.sig_of(a: App, name: str) -> Option<str> {
     let ns = "${a.space()}.$name"
     let std_name = "std.$name"
     for k in a.known { if k.name == name || k.name == ns { return .Some(k.sig.clone()) } }
     for k in a.known_std { if k.name == name || k.name == std_name { return .Some(k.sig.clone()) } }
+    // The compiler's map leaves out what a service can do.
+    for b in a.contracts {
+        if b.kind != "service" || !name.contains(".") { continue }
+        for f in b.fns { let whole = "${b.name}.${f.name}"; if whole == name || whole == ns || whole == std_name { return .Some(b.op_sig(f)) } }
+    }
     .None
 }
 
@@ -331,6 +338,12 @@ pub fn App.complete(mut a: App, ix: u64, asked: bool) {
     let word = d.buf.prefix_at(p)
     let start = p.col - word.len()
     let after_dot = start > 0 && line.byte(start - 1) == '.'
+    if is_blood && a.deriving(ix) {
+        a.suggest = a.derives_for(ix)
+        a.scroll[Region.Suggest.index()] = 0.0
+        a.stale = true
+        return
+    }
     if !asked && !after_dot && word.is_empty() { a.suggest = .None; return }
     if !word.is_empty() && std.text.is_ascii_digit(word.byte(0)) { a.suggest = .None; return }
     let pool: Vec<Suggestion> = []
@@ -350,7 +363,7 @@ pub fn App.complete(mut a: App, ix: u64, asked: bool) {
     a.stale = true
 }
 
-priv fn rank(move pool: Vec<Suggestion>, word: str) -> Vec<Suggestion> {
+pub fn rank(move pool: Vec<Suggestion>, word: str) -> Vec<Suggestion> {
     let m = fuzzy.Matcher.new(.Smart)
     let seen: Map<str, u64> = Map.new()
     let out: Vec<Suggestion> = []

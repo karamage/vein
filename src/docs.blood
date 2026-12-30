@@ -112,7 +112,7 @@ priv struct Shell { hunks: Vec<u64>, ghost_line: Option<u64>, ghost_len: u64 }
 priv fn Doc.clone_shell(d: Doc) -> Shell {
     let ghost_line: Option<u64> = .None
     let ghost_len: u64 = 0
-    if d.ghost is .Some(g) && g.jump is .None { ghost_line = .Some(g.at.line); ghost_len = g.lines.len() }
+    if d.ghost is .Some(g) && (g.jump is .None || !g.choices.is_empty()) { ghost_line = .Some(match g.jump { .Some(s) => s.from().line, .None => g.at.line }); ghost_len = g.lines.len() }
     Shell { hunks: Vec.from_fn<u64>(d.hunks.len(), { i => i }), ghost_line, ghost_len }
 }
 

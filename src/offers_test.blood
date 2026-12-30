@@ -1,0 +1,263 @@
+namespace vein
+
+const LOG: str = "namespace app\n\npub enum Bad { Small { n: u64 }, Big(u64), Odd }\npub struct Lost { why: str }\nfn risky(n: u64) -> u64 fails { Bad, Lost } { fail Bad.Odd }\n"
+
+/// An app that knows what the project and a little of the standard library declare.
+priv fn offer_app(body: str) -> App {
+    let text = "$LOG$body"
+    let a = app_with(text)
+    a.contracts = scan_contracts(split_lines("namespace std;\npub shareable service std.sys.Fs default std.sys.SystemFs {\n    /// Opens.\n    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError };\n    fn close(move fd: std.os.Fd) fails { std.sys.IoError };\n}\npub trait Eq {\n    fn eq(a: Self, b: Self) -> bool;\n}"))
+    a.known_std = [
+        Known { name: "std.sys.IoError", kind: "struct", sig: "pub struct std.sys.IoError" }
+        Known { name: "std.sys.Fs", kind: "service", sig: "pub service std.sys.Fs" }
+        Known { name: "std.os.Fd", kind: "struct", sig: "pub linear struct std.os.Fd" }
+        Known { name: "std.sys.Fs.close_quiet", kind: "fn", sig: "pub fn std.sys.Fs.close_quiet(move fd: std.os.Fd) needs { std.sys.Fs }" }
+        Known { name: "std.os.close_quiet", kind: "fn", sig: "pub fn std.os.close_quiet(move fd: std.os.Fd) needs { std.os.Libc }" }
+        Known { name: "std.Vec.get", kind: "fn", sig: "pub fn std.Vec.get<T: std.Clone>(v: std.Vec<T>, i: u64) -> T fails { std.NotFound }" }
+    ]
+    a
+}
+
+/// Puts the caret where `^` stands in `body` and lets Tab look.
+priv fn at_mark(body: str) -> App {
+    let i = (try body.find("^")).ok() ?? 0
+    let a = offer_app("${body[0..i]}${body[i + 1..]}")
+    a.docs[0].buf.select(Sel.point(end_of(Pos {}, "$LOG${body[0..i]}")))
+    a.predict(0)
+    a
+}
+
+priv fn offered(a: App) -> Vec<str> { match a.docs[0].ghost { .Some(g) => [c.label.clone() for c in g.choices], .None => [] } }
+
+/// Which of the choices is on screen.
+priv fn shown(a: App) -> u64 { match a.docs[0].ghost { .Some(g) => g.nth, .None => 99 } }
+
+/// The text of the file below what every test starts with, after taking choice `nth`.
+priv fn taken(mut a: App, nth: u64) -> str {
+    for _ in 0..nth { let _ = a.next_choice(0) }
+    assert a.take_ghost(0)
+    a.docs[0].buf.text()[LOG.len()..].clone()
+}
+
+/// What the server says about the text as it stands.
+priv fn refused(mut a: App, code: str, from: Pos, to: Pos, text: str) {
+    a.docs[0].diags = [Diag { path: a.docs[0].path.clone(), from, to, severity: .Error, code: code.clone(), text: text.clone() }]
+    a.docs[0].heard = .Some(a.docs[0].buf.rev)
+    a.docs[0].ghost = .None
+    a.predict(0)
+}
+
+test "offers: a call that can fail is handed on, given a value, or caught" {
+    let body = "fn f() -> u64 {\n    let x = risky(1)^\n    x\n}\n"
+    let a = at_mark(body)
+    assert offered(a) == ["?", "?? 0", "try … catch"].to_vec()
+    assert taken(mut a, 0).contains("let x = risky(1)?\n")
+    let b = at_mark(body)
+    assert taken(mut b, 1).contains("let x = risky(1) ?? 0\n")
+    // The value is selected, to type over.
+    assert b.docs[0].buf.selected() == "0"
+    let c = at_mark(body)
+    assert taken(mut c, 2) == "fn f() -> u64 {\n    let x = try { risky(1)? } catch {\n        Bad.Small { n } => 0\n        Bad.Big(x) => 0\n        Bad.Odd => 0\n        Lost { why } => 0\n    }\n    x\n}\n"
+    assert c.docs[0].buf.selected() == "0"
+    assert c.docs[0].buf.undo()
+    assert c.docs[0].buf.text().ends_with("let x = risky(1)\n    x\n}\n")
+}
+
+test "offers: going round comes back to the first" {
+    let a = at_mark("fn f() {\n    let x = risky(1)^\n}\n")
+    a.key(.Tab, ui.Mods { shift: true })
+    assert shown(a) == 1
+    a.key(.Tab, ui.Mods { shift: true })
+    a.key(.Tab, ui.Mods { shift: true })
+    assert shown(a) == 0
+    a.key(.Tab, ui.Mods {})
+    assert a.docs[0].buf.text().contains("risky(1)?")
+}
+
+test "offers: a value beside an operator gets brackets" {
+    let a = at_mark("fn f() -> u64 {\n    1 + risky(1)^\n}\n")
+    assert taken(mut a, 1).contains("    1 + (risky(1) ?? 0)\n")
+    let b = at_mark("fn f() -> u64 {\n    std.num.max(risky(1)^, 3)\n}\n")
+    assert taken(mut b, 1).contains("std.num.max(risky(1) ?? 0, 3)")
+    let c = at_mark("fn f(go: bool) -> bool {\n    go == (risky(1)^)\n}\n")
+    assert taken(mut c, 1).contains("(risky(1) ?? 0)")
+}
+
+test "offers: nothing for what is dealt with, and for what can't fail" {
+    for body in ["fn f() {\n    let x = try risky(1)^\n}\n", "fn f() {\n    let x = f()^\n}\n", "fn risky(n)^ {\n}\n", "fn f() {\n    // risky(1)^\n}\n", "fn f() {\n    let s = \"risky(1)^\"\n}\n"] { assert offered(at_mark(body)).is_empty() }
+}
+
+test "offers: in a try the call is handed on to its catch" {
+    let a = at_mark("fn f() -> u64 {\n    try { risky(1)^ } catch {\n        _ => 0\n    }\n}\n")
+    assert offered(a) == ["?", "?? 0"].to_vec()
+}
+
+test "offers: the arms a catch is missing" {
+    let a = at_mark("fn f() -> u64 {\n    try { risky(1)? } catch {\n        ^\n    }\n}\n")
+    assert offered(a) == ["4 arms"].to_vec()
+    assert taken(mut a, 0).contains("        Bad.Small { n } => 0\n        Bad.Big(x) => 0\n        Bad.Odd => 0\n        Lost { why } => 0\n    }\n")
+    let b = at_mark("fn f() -> u64 {\n    try { risky(1)? } catch {\n        Bad.Odd | Bad.Big(_) => 1\n        app.Lost { .. } => 2\n        ^\n    }\n}\n")
+    assert offered(b) == ["1 arm"].to_vec()
+    assert taken(mut b, 0).contains("        app.Lost { .. } => 2\n        Bad.Small { n } => 0\n    }\n")
+    // Nothing is left once an arm takes all of them.
+    assert offered(at_mark("fn f() -> u64 {\n    try { risky(1)? } catch {\n        _ => 1\n        ^\n    }\n}\n")).is_empty()
+}
+
+test "offers: an error Vein knows nothing about gets no arm" {
+    let a = at_mark("fn far() fails { other.Mystery } {}\nfn f() {\n    try { far()? } catch {\n        ^\n    }\n}\n")
+    assert offered(a).is_empty()
+    let b = at_mark("fn far() fails { other.Mystery } {}\nfn f() {\n    far()^\n}\n")
+    assert offered(b) == ["?", "?? ()"].to_vec()
+}
+
+test "offers: what the function may raise itself is left to its caller" {
+    let a = at_mark("fn f() -> u64 fails { Bad } {\n    try { risky(1)? } catch {\n        Lost { .. } => 1\n        ^\n    }\n}\n")
+    assert offered(a) == ["3 arms", "_ => ?"].to_vec()
+    assert taken(mut a, 1).contains("        Lost { .. } => 1\n        _ => ?\n")
+    assert offered(at_mark("fn f() -> u64 fails { Bad } {\n    try { risky(1)? } catch {\n        ^\n    }\n}\n")) == ["4 arms"].to_vec()
+}
+
+test "offers: an inner catch keeps its errors to itself" {
+    let a = at_mark("fn g() fails { Lost } {}\nfn f() {\n    try {\n        let x = try { risky(1)? } catch { _ => 0 }\n        g()?\n    } catch {\n        ^\n    }\n}\n")
+    assert taken(mut a, 0).contains("    } catch {\n        Lost { why } => ()\n    }\n")
+}
+
+test "offers: a value that has to be given back" {
+    let a = at_mark("fn f(p: str) {\n    let fd = std.sys.Fs.open(p, .Read)?^\n}\n")
+    // The one that can't fail comes first, and other ways to close a file aren't about this one.
+    assert offered(a) == ["defer close_quiet", "defer close"].to_vec()
+    assert taken(mut a, 0).contains("(p, .Read)?\n    defer std.sys.Fs.close_quiet(move fd)\n}")
+    let b = at_mark("fn f(p: str) {\n    let fd = std.sys.Fs.open(p, .Read)?\n    ^\n}\n")
+    assert taken(mut b, 1).contains("(p, .Read)?\n    defer std.sys.Fs.close(move fd)?\n}")
+    assert offered(at_mark("fn f(p: str) {\n    let fd = std.sys.Fs.open(p, .Read)?\n    ^\n    std.sys.Fs.close(move fd)?\n}\n")).is_empty()
+}
+
+test "offers: a linear type of the project's own" {
+    let own = "linear struct Token { n: u64 }\nfn take() -> Token { Token { n: 1 } }\nfn Token.give(move t: Token) { let Token { n } = t }\n"
+    let a = at_mark("${own}fn f() {\n    let t = take()^\n}\n")
+    assert taken(mut a, 0).contains("    let t = take()\n    defer Token.give(move t)\n")
+    // Two functions that could do it, and nothing says which.
+    assert offered(at_mark("linear struct Token { n: u64 }\nfn take() -> Token { Token { n: 1 } }\nfn a(move t: Token) {}\nfn b(move t: Token) {}\nfn f() {\n    let t = take()^\n}\n")).is_empty()
+}
+
+test "offers: a service goes into the signature, wherever that ends" {
+    for (head, want) in [
+        ("fn f(p: str) {", "fn f(p: str) needs { std.sys.Fs } {")
+        ("fn f(p: str) -> u64 fails { Bad } {", "fn f(p: str) -> u64 needs { std.sys.Fs } fails { Bad } {")
+        ("fn f(p: str) needs { std.sys.Clock } {", "fn f(p: str) needs { std.sys.Clock, std.sys.Fs } {")
+        ("fn f(g: str -> str needs { A }) {", "fn f(g: str -> str needs { A }) needs { std.sys.Fs } {")
+        ("fn f(\n    p: str,\n) -> u64\n    fails { Bad }\n{", "fn f(\n    p: str,\n) -> u64 needs { std.sys.Fs }\n    fails { Bad }\n{")
+    ] {
+        let a = at_mark("$head\n    let q = std.sys.Fs.exists(p)\n    ^\n}\n")
+        let line = a.docs[0].buf.caret().line - 1
+        refused(mut a, "service_wiring", Pos.at(line, 12), Pos.at(line, 32), "this call needs `std.sys.Fs`, which the enclosing definition does not hold")
+        assert offered(a) == ["needs { std.sys.Fs }"].to_vec()
+        let caret = a.docs[0].buf.caret()
+        assert taken(mut a, 0).starts_with(want)
+        // The caret stays where someone was writing.
+        assert a.docs[0].buf.caret() == caret
+    }
+}
+
+test "offers: a failure handed on goes into the signature" {
+    let a = at_mark("fn f() -> u64 {\n    risky(1)?^\n}\n")
+    let p = a.docs[0].buf.caret()
+    refused(mut a, "unhandled_failure", Pos.at(p.line, 4), p, "`app.Lost` is not handled here — add `app.Lost` to this function's `fails { ... }` clause")
+    // The compiler says one at a time; the call lists the other.
+    assert offered(a) == ["fails { Lost, Bad }", "try … catch"].to_vec()
+    assert taken(mut a, 0).starts_with("fn f() -> u64 fails { Lost, Bad } {\n")
+}
+
+test "offers: what the compiler said about an older text doesn't count" {
+    let a = at_mark("fn f(p: str) {\n    let q = 1\n    ^\n}\n")
+    refused(mut a, "service_wiring", Pos.at(6, 12), Pos.at(6, 13), "this call needs `std.sys.Fs`, which the enclosing definition does not hold")
+    assert !offered(a).is_empty()
+    a.docs[0].heard = .Some(a.docs[0].buf.rev + 1)
+    a.docs[0].ghost = .None
+    a.predict(0)
+    assert offered(a).is_empty()
+}
+
+test "offers: Tab waits for the compiler, but not after Escape" {
+    let a = at_mark("fn f(p: str) {\n    let q = 1\n    ^\n}\n")
+    assert a.docs[0].ghost is .None
+    a.docs[0].diags = [Diag { path: a.docs[0].path.clone(), from: Pos.at(6, 12), to: Pos.at(6, 13), severity: .Error, code: "service_wiring", text: "this call needs `std.sys.Fs`, which" }]
+    a.docs[0].heard = .Some(a.docs[0].buf.rev)
+    a.reconsider(0)
+    assert a.docs[0].ghost is .Some(_)
+    a.key(.Escape, ui.Mods {})
+    a.reconsider(0)
+    assert a.docs[0].ghost is .None
+}
+
+priv fn owned(line: str, code: str, from: u64, to: u64, text: str) -> str {
+    match own_of([line.clone()], Diag { path: "", from: Pos.at(0, from), to: Pos.at(0, to), severity: .Error, code: code.clone(), text: text.clone() }) {
+        .Some((p, how)) => "${line[0..p.col]}$how${line[p.col..]}"
+        .None => ""
+    }
+}
+
+test "offers: a borrowed value is made an owned one" {
+    assert owned("Tag { t: n }", "type_mismatch", 9, 10, "expected `str`, found `view str`; the field takes") == "Tag { t: n.to_owned() }"
+    assert owned("Dog { all: xs }", "type_mismatch", 11, 13, "expected `std.Vec<u64>`, found `[u64]`") == "Dog { all: xs.to_vec() }"
+    assert owned("Dog { all: xs }", "type_mismatch", 11, 13, "expected `u64`, found `str`").is_empty()
+    assert owned("Tag { t: d.name }", "moved_read_param", 9, 15, "write `move` on that parameter, or `.clone()` it") == "Tag { t: d.name.clone() }"
+    assert owned("Tag { v: 1, t: v }", "view_escapes", 0, 18, "borrowed view\nhint: `v` holds a view of `d` past its lender: write `.clone()` where") == "Tag { v: 1, t: v.clone() }"
+    assert owned("Tag { t: d.name[0..2] }", "view_escapes", 0, 23, "borrowed view\nhint: the view borrows `d` past its lender: write `.clone()` where") == "Tag { t: d.name[0..2].clone() }"
+    // It could be either.
+    assert owned("Two { a: d.x, b: d.y }", "view_escapes", 0, 22, "borrowed view\nhint: the view borrows `d` past its lender: write `.clone()` where").is_empty()
+}
+
+test "offers: the methods a trait still wants" {
+    let own = "pub trait Conv<T> {\n    fn conv(x: Self, n: u64) -> T\n    fn grow(mut x: Self)\n    fn both(x: Self) -> str { \"}\" }\n}\npub struct Dog { n: u64 }\n"
+    let a = at_mark("${own}impl Conv<str> for Dog {\n    ^\n}\n")
+    assert offered(a) == ["2 methods"].to_vec()
+    assert taken(mut a, 0).ends_with("impl Conv<str> for Dog {\n    fn conv(x: Dog, n: u64) -> str {\n        \"\"\n    }\n\n    fn grow(mut x: Dog) {\n    }\n}\n")
+    assert a.docs[0].buf.selected() == "\"\""
+    let b = at_mark("${own}impl Eq for Dog {\n^\n}\n")
+    assert taken(mut b, 0).ends_with("impl Eq for Dog {\n    fn eq(a: Dog, b: Dog) -> bool {\n        false\n    }\n}\n")
+    let c = at_mark("${own}impl Conv<str> for Dog {\n    fn grow(mut x: Dog) {\n    }\n    ^\n}\n")
+    assert offered(c) == ["1 method"].to_vec()
+}
+
+test "offers: a body isn't taken for a literal of the type in front of it" {
+    let own = "pub struct Dog { n: u64 }\n"
+    assert at_mark("${own}fn make() -> Dog {\n    ^\n}\n").docs[0].ghost is .None
+    assert at_mark("${own}impl Odd for Dog {\n    ^\n}\n").docs[0].ghost is .None
+    let a = at_mark("${own}fn make() -> Dog {\n    Dog {\n        ^\n    }\n}\n")
+    assert a.take_ghost(0)
+    assert a.docs[0].buf.text().contains("    Dog {\n        n: 0,\n    }")
+}
+
+test "offers: contracts are read with their bodies and rows" {
+    let all = scan_contracts(split_lines("namespace app\n\npriv service Log default Log.Std {\n    /// fn not_this()\n    fn put(s: str) needs { A } fails { B }\n    fn two(\n        n: u64,\n    ) -> u64\n        fails { B }\n}\n// trait No {}\npub trait T<K: Eq, V> { fn a(x: Self) -> K; fn b(x: Self) { x.a() } }"))
+    assert all.len() == 2
+    assert all[0].name == "app.Log"
+    assert all[0].fns[0].sig == "fn put(s: str) needs { A } fails { B }"
+    assert all[0].fns[1].sig == "fn two( n: u64, ) -> u64 fails { B }"
+    assert all[0].op_sig(all[0].fns[1]) == "pub fn app.Log.two( n: u64, ) -> u64 needs { app.Log } fails { B }"
+    assert all[1].params == ["K", "V"].to_vec()
+    assert !all[1].fns[0].done && all[1].fns[1].done
+}
+
+/// What is suggested in the `@derive` where `^` stands.
+priv fn derivable(text: str) -> Vec<str> {
+    let i = (try text.find("^")).ok() ?? 0
+    let a = app_with("${text[0..i]}${text[i + 1..]}")
+    a.docs[0].buf.select(Sel.point(end_of(Pos {}, text[0..i])))
+    a.complete(0, false)
+    match a.suggest { .Some(s) => [x.label.clone() for x in s.items], .None => [] }
+}
+
+test "offers: a derive list has what the type can have" {
+    let plain = derivable("namespace app\n@derive(^)\nstruct P { x: f64, y: Option<u64> }\n")
+    assert plain == ["Copy", "Eq", "Ord", "Hash", "Show", "Default", "std.Json"].to_vec()
+    // Text never copies, and a map has no order.
+    assert derivable("namespace app\n@derive(^)\nstruct P { x: str, m: Map<str, u64> }\n") == ["Eq", "Show", "Default", "std.Json"].to_vec()
+    assert derivable("namespace app\n@derive(Eq, ^, Show)\npub enum E { A, B }\n") == ["Copy", "Ord", "Hash", "std.Json", "std.Name", "std.FromName", "std.Variants"].to_vec()
+    assert derivable("namespace app\n@derive(std.^)\npub enum E { A(u64), B { s: str } }\n") == ["std.Json", "std.Name"].to_vec()
+    assert derivable("namespace app\n@derive(^)\nlinear struct T { n: u64 }\n").is_empty()
+    // A field's type has to have it too.
+    assert derivable("namespace app\n@derive(Eq)\nstruct Q { x: u64 }\nimpl std.Show for Q {\n}\n@derive(^)\nstruct P { q: Q }\n") == ["Eq", "Show"].to_vec()
+    assert derivable("namespace app\n@derive(Eq)^\nstruct Q { x: u64 }\n").is_empty()
+}

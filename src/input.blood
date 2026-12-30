@@ -98,7 +98,7 @@ pub fn App.type_text(mut a: App, text: str) {
         a.edited(ix)
         a.reveal = true
         let c = text.scalar_at(0)
-        if is_word(c) || c == '.' { a.timers.complete = a.after(if a.suggest is .Some(_) { 1 } else { 35 }) } else { a.suggest = .None; a.timers.complete = 0 }
+        if is_word(c) || c == '.' || a.deriving(ix) { a.timers.complete = a.after(if a.suggest is .Some(_) { 1 } else { 35 }) } else { a.suggest = .None; a.timers.complete = 0 }
         a.timers.ghost = a.after(350)
         return
     }
@@ -266,13 +266,14 @@ priv fn App.editor_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     if locked && changes { return }
     match key {
         .Escape => {
-            if a.docs[ix].ghost is .Some(_) { a.docs[ix].ghost = .None; a.docs[ix].laid_rev = 0; a.word_was = .None; return }
+            if a.docs[ix].ghost is .Some(_) { a.docs[ix].ghost = .None; a.docs[ix].laid_rev = 0; a.word_was = .None; a.awaiting = .None; return }
             if a.docs[ix].buf.collapse() { return }
             if a.find.open { a.find.open = false }
             return
         }
         .Tab => {
             if !m.shift && a.take_ghost(ix) { return }
+            if m.shift && a.next_choice(ix) { return }
             if m.shift { a.docs[ix].buf.outdent() } else { a.docs[ix].buf.tab() }
         }
         .Enter => { if m.cmd { a.docs[ix].buf.open_line(m.shift) } else { a.docs[ix].buf.newline() }; a.timers.ghost = a.after(200) }
@@ -709,6 +710,7 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Peek(name) => { a.focus = .Editor; a.peek(name) }
         .OpenMade(p, i) => a.open_made(p, i)
         .Borrow(i) => a.borrow_instead(i)
+        .Offer(i) => a.pick_choice(i)
         .Link(u) => a.ask_for(.Reveal { path: u })
     }
 }

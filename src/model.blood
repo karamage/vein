@@ -6,7 +6,7 @@ namespace vein
 
 /// Which conversation with a child process something belongs to.
 @derive(Copy, Eq)
-pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek }
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf }
 
 /// Why a file was read.
 @derive(Copy, Eq)
@@ -115,6 +115,9 @@ pub struct Ghost {
     pub lines: Vec<str>
     /// Set when accepting it also replaces `Sel` somewhere else in the file.
     pub jump: Option<Sel>
+    /// Everything that could go here, if Vein knows it from the compiler. This is the one numbered `nth`.
+    pub choices: Vec<Choice> = []
+    pub nth: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -148,6 +151,9 @@ pub struct Doc {
     /// Text revision last laid out and last told to the language server.
     pub laid_rev: u64 = 0
     pub lsp_rev: Option<u64> = .None
+    /// The version it was sent as, and the revision `diags` are about, if the server has answered.
+    pub lsp_version: u64 = 0
+    pub heard: Option<u64> = .None
     /// Changed on disk while it had unsaved edits here.
     pub conflict: bool = false
     /// Set until the first click or key: a single click in the tree reuses the tab.
@@ -240,6 +246,8 @@ pub enum Act {
     OpenMade(u64, u64)
     /// Puts the borrow Clone Lens found in place of a copy.
     Borrow(u64)
+    /// Takes one of the things Tab offers.
+    Offer(u64)
     Link(str)
 }
 
@@ -557,6 +565,16 @@ pub struct App {
     pub peek_lost: bool = false
     pub map_tries: u64 = 0
     pub shapes: Vec<Shape> = []
+    /// Traits and services with their functions: the project's, and from `blood show` those of the libraries,
+    /// with the enums their functions fail with.
+    pub contracts: Vec<Contract> = []
+    pub lib_shapes: Vec<Shape> = []
+    pub shelf_for: Vec<str> = []
+    pub shelf_lost: bool = false
+    /// The document and revision whose types, saved or not, `shapes` has.
+    pub shaped: Option<(u64, u64)> = .None
+    /// The document, revision and caret for which Tab had nothing until the compiler has its say.
+    pub awaiting: Option<(u64, u64, Pos)> = .None
     /// Every Blood file of the project, for renames, shapes and tests.
     pub sources: Vec<Saved> = []
     pub diags: Vec<Diag> = []

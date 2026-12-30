@@ -201,7 +201,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
             if composing { c.fill(rect(at, y + lh - 3.0, shift, 1.5), t.text) }
         }
         // Where Tab would change something.
-        if d.ghost is .Some(g) && g.jump is .Some(s) && s.from().line == row.line && s.from().col >= row.from && s.from().col <= row.to {
+        if d.ghost is .Some(g) && g.choices.is_empty() && g.jump is .Some(s) && s.from().line == row.line && s.from().col >= row.from && s.from().col <= row.to {
             let at = cell_x(cx, a.cell, line, s.from().col, zero)
             let w = cell_x(cx, a.cell, line, s.to().col, zero) - at
             c.outline(rect(at - 1.0, y + 1.0, w + 2.0, lh - 2.0), t.del_bg, t.wash(t.bad, 0.6), 3.0)
@@ -213,6 +213,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
             c.label_center(rect(end + gw + 12.0, y + 2.0, 30.0, lh - 4.0), "Tab", T_SMALL, t.dim)
         }
         let right = cell_x(cx, a.cell, line, row.to, zero) + shift
+        if d.ghost is .Some(g) && !g.choices.is_empty() && row.to == line.len() { right = a.paint_offer(mut c, ix, g, row.line, right, y, ty_y, lh) }
         if row.to == line.len() {
             if d.folded.contains(row.line) {
                 let hidden: u64 = 0
@@ -272,6 +273,36 @@ pub fn first_line(s: str) -> str { match try s.find("\n") { .Ok(i) => s[0..i].cl
 priv fn clip_to(col: u64, row: Row) -> u64 { if col < row.from { row.from } else if col > row.to { row.to } else { col } }
 
 priv fn cell_x(x: f32, cell: f32, line: str, col: u64, zero: u64) -> f32 { x + (vis_col(line, floor_at(line, col)).to_f32() - zero.to_f32()) * cell }
+
+/// What Tab offers, as far as it shows on this line: what goes, what comes instead, and the choices. From
+/// a line that is out of sight it is told at the caret. Returns where the line's other notes can go.
+priv fn App.paint_offer(a: App, mut c: Canvas, ix: u64, g: Ghost, line: u64, right: f32, y: f32, ty_y: f32, lh: f32) -> f32 {
+    let t = a.theme
+    let d = a.docs[ix]
+    let several = g.choices.len() > 1
+    let .Some(s) = g.jump else { return if line == g.at.line && several { a.paint_ways(mut c, g, right + a.cell * 2.0, y, lh) } else { right } }
+    let e = a.frame().editor
+    let there = a.row_y(ix, row_of(d.rows, s.from())) - d.scroll_y
+    let hidden = there < 0.0 || there + lh > e.h
+    if hidden && line == g.at.line {
+        let at = a.paint_ways(mut c, g, right + a.cell * 2.0, y, lh)
+        return at + c.label(rect(at, y, 420.0, lh), "line ${s.from().line + 1}: ${g.choices[g.nth].label}", T_SMALL, t.dim) + 8.0
+    }
+    if s.from().line != line { return right }
+    let x = right - vis_col(d.buf.lines[line], d.buf.lines[line].len()).to_f32() * a.cell
+    let from = x + vis_col(d.buf.lines[line], s.from().col).to_f32() * a.cell
+    let to = x + vis_col(d.buf.lines[line], s.to().col).to_f32() * a.cell
+    if s.is_point() { c.fill(rect(from - 1.0, y + 1.0, 2.0, lh - 2.0), t.good) } else { c.outline(rect(from - 1.0, y + 1.0, to - from + 2.0, lh - 2.0), t.del_bg, t.wash(t.bad, 0.6), 3.0) }
+    let at = right + a.cell * 2.0
+    let first = g.lines[0].trim()
+    if !first.is_empty() {
+        let w = vis_col(first, first.len()).to_f32() * a.cell
+        c.outline(rect(at - 6.0, y + 1.0, w + 12.0, lh - 2.0), t.add_bg, t.wash(t.good, 0.6), 4.0)
+        c.code(at, ty_y, first, 0, first.len(), 0, Type { face: ui.FACE_MONO, pt: a.settings.code_pt }, t.good)
+        at += w + 12.0
+    }
+    a.paint_ways(mut c, g, at, y, lh)
+}
 
 /// How many indentation steps a line sits in; a blank line sits as deep as its neighbours.
 priv fn guide_depth(lines: Vec<str>, at: u64) -> u64 {

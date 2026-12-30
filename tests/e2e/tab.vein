@@ -1,0 +1,66 @@
+# What Tab offers for calls that can fail, values to give back, and services, as the real compiler tells it.
+wait 900
+open src/logbook.blood 1 1
+key ⌘↓
+key ⏎
+type fn peek(path: str) -> str {
+key ⏎
+type let fd = std.sys.Fs.open(path, .Read)
+wait 700
+expect .Read)?
+expect ?try … catch
+shot @OUT/tab.png
+# A click takes the choice it is on.
+click 766 838
+wait 50
+expect std.sys.IoError { .. } => ()
+absent try … catch
+key ⌘Z
+absent std.sys.IoError { .. } => ()
+type  
+key ⌫
+wait 700
+expect ?try … catch
+# Shift+Tab goes round, and nothing is in the file until Tab.
+key ⇧⇥
+expect try { std.sys.Fs.open(path, .Read)? } catch {
+expect std.sys.IoError { .. } => ()
+key ⇧⇥
+absent std.sys.IoError { .. } => ()
+key ⇥
+# One thing leads to another: the file has to be closed,
+wait 700
+expect defer std.sys.Fs.close_quiet(move fd)
+expect defer close_quietdefer close
+key ⇥
+key ⏎
+type std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+# and then the signature lacks what the compiler says it does.
+wait 1500
+expect needs { std.sys.Fs }
+shot @OUT/tab_needs.png
+key ⇥
+wait 1500
+expect fn peek(path: str) -> str needs { std.sys.Fs }
+expect fails { std.sys.IoError }
+key ⇥
+wait 1500
+expect fn peek(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+absent Tab
+# A value in place of the failure is selected, to type over.
+key ⌘↓
+key ⏎
+type fn size(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+key ⏎
+type note(path, "x")
+wait 700
+expect ??? 0try … catch
+key ⇧⇥
+key ⇥
+type 7
+expect note(path, "x") ?? 7
+key ⌘S
+cmd Check Project
+wait 2500
+expect ok: check
+wait 10

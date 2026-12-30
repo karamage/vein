@@ -152,6 +152,17 @@
 ### 5. オフライン Tab 補完と Blood 言語サポート
 
 - **オフラインで即座に動く Tab 補完**: ネットワークを使わずにグレーの候補を提示し、**Tab** で確定できます。`match` の足りない分岐、構造体リテラルの足りないフィールド、直前の編集・リネームを次に適用すべき箇所をローカルで補完します。設定で *AI suggestions* を有効にすると、モデルによる補完候補も重ねられます。
+- **Blood-aware Tab**: Blood のコードとして次に必要になる記述も Tab で補えます。書き方が複数ある場合は行の横に候補が並びます。**⇧Tab** で次の候補に切り替え、クリックで選択、**Esc** で閉じます。
+
+  | 編集中の状況 | Tab で補えるコード |
+  | :--- | :--- |
+  | `fails` を持つ関数を呼んだ | `?`、`??` による既定値、呼び出しを囲む `try … catch` |
+  | `catch` を書いている | まだ処理していないエラーやバリアントの分岐 |
+  | 関数が宣言していないサービスを使った | 関数の `needs` への追加（`?` で伝播したエラーは `fails` に追加） |
+  | `linear` 型の値を取得した | 解放する関数を特定できる場合に、その `defer` |
+  | trait の `impl` を書き始めた | 未実装のメソッドの雛形 |
+  | 借用した値を所有するフィールドに入れた | 型に応じた `.to_owned()`、`.to_vec()`、`.clone()` |
+  | `@derive(` を書いた | その型で使える derive（補完リストに表示） |
 - **Derive Peek（`⌥⌘P`）**: `@derive` をクリックすると、コンパイラが生成したコードを型定義の直下で読めます。必要な実装だけを開いたりコピーしたりでき、閉じると元の位置に戻ります。未保存の編集があるときは、保存済みのファイルに対する結果であることを表示します。
 - **Clone Lens（`⌥⌘C`）**: 値を複製する箇所と借用で済んでいる箇所をコードの横に表示します。`◆ explicit copy` は明示的な複製、`◆ may copy` は `Vec.get` のように要素があれば複製する呼び出し、`○ borrows` は借用、`◇ plain copy` は数値などメモリを持たない値の複製です。*Copies* パネルにはループ内の複製が並び、複製をなくしてもコンパイラが受け入れる箇所は、ワンクリックで複製を外すか借用に置き換えられます。初期設定ではオフです。
 - **充実した Blood 言語サポート**:
@@ -241,6 +252,7 @@ build/vein tests/sample
 | Ownership Vision 切り替え | **⌥⌘O** | Effect Map を表示 | **⌥⌘E** |
 | Derive Peek 切り替え | **⌥⌘P** | Clone Lens 切り替え | **⌥⌘C** |
 | AI エージェント開閉 | **⌘L** | インライン AI 編集 | **⌘K** |
+| 候補を確定 | **Tab** | 次の候補 | **⇧Tab** |
 | AI 変更をすべて Keep | **⌘⏎** | AI 変更をすべて Undo | **⌘⌫** |
 | 問題を AI で修正 | **⇧⌘.** | 選択範囲をチャットへ追加 | **⇧⌘A** |
 | プログラムを実行 | **⌘R** | プロジェクトを検査 | **⇧⌘C** |
@@ -335,7 +347,7 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 │   ├── Semantic Diff（src/semantic.blood）— 編集前後のソースから副作用・エラー・公開 API・clone・FFI を比較
 │   ├── Derive Peek（src/peek.blood）— blood show --expanded から生成コードを取得
 │   ├── Clone Lens（src/copies.blood）— blood lsp が解決した署名を読み、関数の写しで借用への置き換えを検証
-│   └── オフライン補完（src/complete.blood, src/flow.blood）— 型認識ドット補完とゴーストテキスト提案
+│   └── オフライン補完（src/complete.blood, src/flow.blood, src/offers.blood）— 型認識ドット補完、ゴーストテキスト提案、Blood-aware Tab
 ├── AI バックエンド（src/ai.blood, src/agent.blood）
 │   ├── Claude Code の stream-json と Anthropic SSE を共通イベントへ統合
 │   └── コンパイラ検証ループ（blood check → blood test、最大 3 回再試行）
@@ -358,6 +370,7 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 - リネームと *プロジェクト内置換* は意味解析ではなく単語単位で動作します。同じ名前が複数の用途で使われている場合は変更内容を確認してください。
 - Ownership Vision はトップレベル関数とテストの `let` および引数を対象とし、パターン、ループ、クロージャ引数の名前は対象外です。開いているプロジェクトに属しエラーのないファイルで動作し、条件を満たさない場合はカーソル位置に理由を表示します。非常に長い関数では一部の文のみを解析します。
 - Clone Lens が示すのは複製が起こりうる箇所で、実際の回数やコストではありません。実測には `blood profile --alloc` を使ってください。対象は、前面のファイルにある `.clone()`、`.to_owned()`、標準ライブラリの呼び出し、添字で値を取り出す `let` です。借用への置き換えは、エラーのないファイルのトップレベル関数とテストについて、1 箇所ずつ検証します。
+- Blood-aware Tab は、関数の署名と、編集中の内容に対するコンパイラの診断をもとに候補を作ります。そのため `needs`・`fails` への追加と借用した値の変換は、入力を止めてから少し遅れて表示されます。補われる値（`0`、`""` など）は仮の値なので、書き換えて使ってください。宣言が見つからないエラー型など、判断できない場合は何も提案しません。
 - Effect Map は保存済みのファイルを読み込みます。呼び出し関係はコンパイラから取得し、呼び出し行はその関数内で名前が一致する最初の行を示します。ライブラリ内部の呼び出しは辿らず、`Result` から `?` で伝播されたエラーの発生元は追跡しません。
 - Semantic Diff は各ファイル内で Blood のソースを比較します。トップレベル関数とメソッドを名前で対応づけるため、リネームやファイル間移動は削除と追加として表示されることがあります。変更行内の明示的な clone 呼び出しと、`extern service` および `@export` の名前付き FFI インポート・エクスポートを集計します。エイリアスの解決や実行時コピーの推定は行いません。
 - Vim モードでは矩形選択、マクロ、マークに対応しておらず、`/` と `:s` は正規表現ではなくプレーンテキストで検索します。
@@ -388,6 +401,7 @@ vein/
 │   ├── semantic.blood         # Semantic Diff（副作用・エラー・公開 API・clone・FFI）
 │   ├── peek.blood             # Derive Peek（@derive の生成コード）
 │   ├── copies.blood           # Clone Lens（複製・借用の表示と置き換えの検証）
+│   ├── offers.blood           # Blood-aware Tab（エラー処理・needs・defer・impl・derive の候補）
 │   ├── ai.blood               # AI エージェント・⌘K インライン編集・Tab 補完・ストリーム処理
 │   ├── agent.blood            # Messages API ツールループ＆プロジェクトルート境界チェック
 │   ├── lsp.blood              # blood lsp クライアント
@@ -397,11 +411,11 @@ vein/
 │   ├── paint*.blood           # フレーム・エディタ・パネル・Semantic Diff 描画
 │   ├── settings.blood         # アプリ内設定画面
 │   ├── cmd.blood              # コマンド一覧と macOS ショートカット定義
-│   └── *_test.blood           # ユニットテスト（buffer / sight / effects / semantic / peek / copies / vim / settings / logic）
+│   └── *_test.blood           # ユニットテスト（buffer / sight / effects / semantic / peek / copies / offers / vim / settings / logic）
 ├── mac/menu.m                 # ネイティブ AppKit メニューバー統合
 ├── tests/
 │   ├── sample/                # Orbit サンプル Blood プロジェクト（voyage / logbook / vec2 / main）
-│   ├── e2e/*.vein             # ヘッドレス E2E セッションテスト（17 スイート）
+│   ├── e2e/*.vein             # ヘッドレス E2E セッションテスト（20 スイート）
 │   └── stub/                  # オフライン E2E 用の claude / curl スタブ
 ├── scripts/
 │   ├── app.sh                 # build/Vein.app をビルド（--dev またはサイズ最適化リリース）
@@ -415,7 +429,7 @@ vein/
 ### コマンド
 
 ```sh
-scripts/test.sh                                   # ユニットテストと 17 件の E2E セッション（AI アカウント不要）
+scripts/test.sh                                   # ユニットテストと 20 件の E2E セッション（AI アカウント不要）
 scripts/bench.sh                                  # ビルド済みアプリのサイズ、速度、メモリを計測
 scripts/app.sh --dev                              # build/Vein.app の高速デバッグビルド
 build/vein PROJECT --script FILE.vein             # 非表示ウィンドウでセッションを再生

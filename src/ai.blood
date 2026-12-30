@@ -785,7 +785,7 @@ priv fn App.on_tab(mut a: App, move e: AiEvent) {
             let .Some(ix) = a.here() else { return }
             let text = strip_fence(a.tab_text).trim_end()
             // Anything typed meanwhile makes it an answer to another question.
-            if text.is_empty() || a.docs[ix].buf.rev != a.tab_rev || a.docs[ix].buf.caret() != a.tab_at || a.suggest is .Some(_) { return }
+            if text.is_empty() || a.docs[ix].buf.rev != a.tab_rev || a.docs[ix].buf.caret() != a.tab_at || a.suggest is .Some(_) || a.docs[ix].ghost is .Some(_) { return }
             a.docs[ix].ghost = .Some(Ghost { at: a.tab_at, lines: split_lines(text), jump: .None })
             a.docs[ix].laid_rev = 0
             a.stale = true

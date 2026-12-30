@@ -120,6 +120,7 @@ pub fn App.lsp_sync(mut a: App) {
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{$doc},\"contentChanges\":[{\"text\":$text}]}}"
         }
         a.docs[i].lsp_rev = .Some(rev)
+        a.docs[i].lsp_version = version
         a.lsp.version = version
         a.lsp_send(body)
         // Another question came first, so the one about ownership has to be asked again.
@@ -221,7 +222,7 @@ priv fn App.on_lsp_message(mut a: App, m: std.json.Value) {
     if method == "textDocument/publishDiagnostics" {
         let p = sub(m, "params")
         let version = sub_num(p, "version")
-        if version % 2 == 1 && version == a.copies.version { a.on_copies_tried(list_of(sub(p, "diagnostics"))) } else if version % 2 == 1 { a.on_probe(version, list_of(sub(p, "diagnostics"))) } else { a.on_diagnostics(path_of(sub_str(p, "uri")), list_of(sub(p, "diagnostics"))) }
+        if version % 2 == 1 && version == a.copies.version { a.on_copies_tried(list_of(sub(p, "diagnostics"))) } else if version % 2 == 1 { a.on_probe(version, list_of(sub(p, "diagnostics"))) } else { a.on_diagnostics(path_of(sub_str(p, "uri")), version, list_of(sub(p, "diagnostics"))) }
         return
     }
     if !method.is_empty() {
@@ -284,7 +285,7 @@ priv fn push_symbol(s: std.json.Value, path: str, depth: u64, mut out: Vec<Symbo
     for c in list_of(sub(s, "children")) { push_symbol(c, path, depth + 1, mut out) }
 }
 
-priv fn App.on_diagnostics(mut a: App, path: str, items: Vec<std.json.Value>) {
+priv fn App.on_diagnostics(mut a: App, path: str, version: u64, items: Vec<std.json.Value>) {
     let ix = a.doc_at(path)
     let fresh: Vec<Diag> = []
     for d in items {
@@ -305,12 +306,16 @@ priv fn App.on_diagnostics(mut a: App, path: str, items: Vec<std.json.Value>) {
         fresh.push(Diag { path: path.clone(), from, to, severity, code, text: plain_refusal(text), related: notes_of(text) })
     }
     a.put_diags(path, fresh)
+    if ix is .Some(i) && version == a.docs[i].lsp_version && a.docs[i].lsp_rev == Option<u64>.Some(a.docs[i].buf.rev) {
+        a.docs[i].heard = .Some(a.docs[i].buf.rev)
+        a.reconsider(i)
+    }
 }
 
 /// Replaces what is known about one file.
 pub fn App.put_diags(mut a: App, path: str, fresh: Vec<Diag>) {
     a.diags.retain({ d => d.path != path })
     for d in fresh { a.diags.push(d.clone()) }
-    if a.doc_at(path) is .Some(i) { a.docs[i].diags = fresh.clone() }
+    if a.doc_at(path) is .Some(i) { a.docs[i].diags = fresh.clone(); a.docs[i].heard = .None }
     a.stale = true
 }

@@ -1,0 +1,56 @@
+# What Tab offers for a catch and for a trait.
+wait 900
+open src/voyage.blood 1 1
+key ⌘↓
+key ⏎
+type pub enum Snag { Storm { days: u64 }, Leak(str), Fog }
+key ⏎
+type fn sail(days: u64) -> u64 fails { Snag, std.sys.IoError } { if days > 9 { fail Snag.Storm { days } }; days }
+key ⏎
+type fn cross() -> u64 {
+key ⏎
+type try { sail(3)? } catch {
+key ⏎
+wait 700
+expect Snag.Storm { days } => 0
+expect std.sys.IoError { .. } => 0
+shot @OUT/tab_catch.png
+key ⇥
+# Only what is missing.
+key ⌘↓
+key ⏎
+type fn cross_again() -> u64 fails { Snag } {
+key ⏎
+type try { sail(3)? } catch {
+key ⏎
+type std.sys.IoError { .. } => 1
+key ⎋
+key ⏎
+wait 700
+expect 3 arms_ => ?
+key ⇧⇥
+key ⇥
+expect _ => ?
+# The methods a trait wants, of the project and of the library.
+key ⌘↓
+key ⏎
+type pub trait Named { fn name(x: Self) -> str; fn loud(x: Self) -> bool { x.name().len() > 3 } }
+key ⏎
+type impl Named for Snag {
+key ⏎
+wait 700
+expect fn name(x: Snag) -> str {
+absent fn loud(x: Snag)
+key ⇥
+key ⌘↓
+key ⏎
+type impl Eq for Snag {
+key ⏎
+wait 700
+expect fn eq(a: Snag, b: Snag) -> bool {
+key ⇥
+key ⌘S
+cmd Check Project
+wait 2500
+expect ok: check
+wait 10

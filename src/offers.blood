@@ -1,0 +1,1060 @@
+/// Blood-aware Tab: the code that has to come next, or the ways there are to go on.
+///
+/// Nothing here is a guess at what someone means to write. A call that can fail, a value that has to be
+/// given back, a method a trait still wants: the signatures say so, or the compiler has just refused the
+/// code and said why. Where several things would do, all of them are offered and the first is shown.
+namespace vein
+
+/// One thing Tab can put in.
+pub struct Choice {
+    pub label: str
+    /// What it replaces; a single point if it only puts something in.
+    pub over: Sel
+    pub lines: Vec<str>
+    /// The part to type over once it's in: which of `lines`, and its columns.
+    pub mark: Option<(u64, u64, u64)> = .None
+}
+
+/// How far from the caret a problem may be for Tab to solve it.
+const NEAR: u64 = 8
+
+pub fn ghost_of(at: Pos, choices: Vec<Choice>, nth: u64) -> Ghost {
+    let c = choices[nth]
+    let here = c.over.is_point() && c.over.caret == at
+    Ghost { at, lines: c.lines.clone(), jump: if here { .None } else { .Some(c.over) }, choices: choices.clone(), nth }
+}
+
+// --- traits and services ---------------------------------------------------------------------------------
+
+/// A function of a trait or a service, and whether it comes with a body.
+pub struct ContractFn {
+    pub name: str
+    pub sig: str
+    pub done: bool
+}
+
+pub struct Contract {
+    pub path: str = ""
+    pub kind: str
+    pub name: str
+    pub params: Vec<str>
+    pub fns: Vec<ContractFn>
+}
+
+/// The signature of a service's operation the way the compiler's map writes those of functions.
+pub fn Contract.op_sig(b: Contract, f: ContractFn) -> str {
+    let i = 3 + f.name.len()
+    let rest = f.sig[i..].clone()
+    let needs = " needs { ${b.name} }"
+    let cut = match try rest.find(" fails {") { .Ok(k) => k, .Err(_) => rest.len() }
+    "pub fn ${b.name}.${f.name}${rest[0..cut]}$needs${rest[cut..]}"
+}
+
+/// Reads the traits and services out of source text.
+pub fn scan_contracts(lines: Vec<str>) -> Vec<Contract> {
+    let ns = namespace_of(lines)
+    let out: Vec<Contract> = []
+    for i in 0..lines.len() {
+        // Nearly every line is ruled out by its first letters.
+        if !lines[i].contains("trait ") && !lines[i].contains("service ") { continue }
+        let words = lines[i].split_whitespace()
+        let k = match words.find_index({ w => w == "trait" || w == "service" }) { .Some(k) => k, .None => continue }
+        let plain = true
+        for w in words[0..k] { if w != "pub" && w != "priv" && w != "shareable" && w != "extern" { plain = false } }
+        if !plain || k + 1 >= words.len() { continue }
+        let text = std.text.join(code_of(lines, i), "\n")
+        let open = match try text.find("{") { .Ok(o) => o, .Err(_) => continue }
+        let head = text[0..open].clone()
+        let at = ((try head.find("${words[k]} ")).ok() ?? 0) + words[k].len() + 1
+        let end = head.skip_bytes(at, { c => is_word(c.to_u32()) || c == '.' })
+        let name = head[at..end].clone()
+        let params: Vec<str> = []
+        if end < head.len() && head.byte(end) == '<' {
+            for p in split_top(angled(head, end)) { params.push(p[0..p.skip_bytes(0, { c => is_word(c.to_u32()) || c == ' ' })].trim()) }
+        }
+        out.push(Contract { kind: words[k].clone(), name: if name.contains(".") || ns.is_empty() { name } else { "$ns.$name" }, params, fns: fns_in(text[open + 1..]) })
+    }
+    out
+}
+
+/// What stands between the `<` at `open` and its partner.
+priv fn angled(s: str, open: u64) -> str {
+    let bytes: [u8] = s
+    let depth: u64 = 0
+    for i in open..bytes.len() {
+        if bytes[i] == '<' { depth += 1 }
+        if bytes[i] == '>' && bytes[i - 1] != '-' { depth -= 1; if depth == 0 { return s[open + 1..i].clone() } }
+    }
+    ""
+}
+
+/// The functions declared in a block, given what follows its opening brace.
+pub fn fns_in(body: str) -> Vec<ContractFn> {
+    let out: Vec<ContractFn> = []
+    let bytes: [u8] = body
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '{' { depth += 1 }
+        if c == '}' { if depth == 0 { break }; depth -= 1 }
+        if depth > 0 || c != 'f' || !body[i..].starts_with("fn ") || (i > 0 && is_word(bytes[i - 1].to_u32())) { i += 1; continue }
+        let (end, done) = sig_end(body, i)
+        let sig = std.text.join(body[i..end].split_whitespace(), " ")
+        out.push(ContractFn { name: sig[3..sig.skip_bytes(3, { b => is_word(b.to_u32()) })].clone(), sig, done })
+        i = end
+    }
+    out
+}
+
+/// Where the signature that starts at `from` ends, and whether a body follows. The braces of
+/// `needs { .. }` are part of it.
+priv fn sig_end(text: str, from: u64) -> (u64, bool) {
+    let bytes: [u8] = text
+    let depth: u64 = 0
+    let i = from
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '(' || c == '[' { depth += 1 }
+        if (c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        if depth == 0 {
+            if c == ';' || c == '}' { return (i, false) }
+            if c == '{' {
+                let before = text[from..i].trim_end()
+                let word = before[before.rskip_bytes(before.len(), { b => is_word(b.to_u32()) })..].clone()
+                if word != "needs" && word != "fails" && word != "from" { return (i, true) }
+                i = (try text.find_from("}", i)).ok() ?? bytes.len()
+            }
+            if c == '\n' {
+                let next = text[i..].trim_start()
+                if !goes_on(next) { return (i, false) }
+            }
+        }
+        i += 1
+    }
+    (bytes.len(), false)
+}
+
+/// Whether a line that starts like this is still part of the signature above it.
+priv fn goes_on(line: str) -> bool {
+    for l in ["->", "{", "needs ", "fails ", "from ", "requires ", "ensures "] { if line.starts_with(l) { return true } }
+    false
+}
+
+/// Asks for what the symbol map leaves out: what services can do, what traits want, and the variants of
+/// the enums that functions fail with.
+pub fn App.want_shelf(mut a: App) {
+    if a.known.is_empty() || a.known_std.is_empty() { return }
+    let faults: Map<str, bool> = Map.new()
+    let own: Map<str, bool> = Map.new()
+    for b in a.contracts { if !b.path.is_empty() { own.insert(b.name.clone(), true) } }
+    for s in a.shapes { own.insert(s.name.clone(), true) }
+    for list in [a.known.view_of(), a.known_std.view_of()] { for k in list { if k.kind == "fn" { for e in row_of_sig(k.sig, "fails") { faults.insert(e.clone(), true) } } } }
+    let ask: Vec<str> = []
+    for list in [a.known.view_of(), a.known_std.view_of()] {
+        for k in list {
+            if k.sig.starts_with("priv ") || own.contains(k.name) { continue }
+            if k.kind == "trait" || k.kind == "service" || (k.kind == "enum" && faults.contains(k.name)) { ask.push(k.name.clone()) }
+        }
+    }
+    if ask == a.shelf_for { return }
+    a.shelf_for = ask.clone()
+    let argv: Vec<str> = ["--json", "show"]
+    for x in ask { argv.push(x.clone()) }
+    if argv.len() > 2 { a.run_blood(.Shelf, argv) }
+}
+
+pub fn App.on_shelf(mut a: App, out: str) {
+    if turned_away(out) { a.shelf_for = []; if a.map_again() { a.shelf_lost = true }; return }
+    a.contracts.retain({ b => !b.path.is_empty() })
+    a.lib_shapes = []
+    for e in list_of(sub(parse_json(out), "items")) {
+        let lines = split_lines(sub_str(e, "text"))
+        for b in scan_contracts(lines) { a.contracts.push(b.clone()) }
+        for s in scan_shapes(lines) { a.lib_shapes.push(s.clone()) }
+    }
+}
+
+// --- names ---------------------------------------------------------------------------------------------------
+
+/// A type or service by its whole name, given how code in namespace `ns` writes it.
+priv fn App.named(a: App, ns: str, word: str) -> str {
+    for whole in ["$ns.$word", word.clone(), "std.$word"] {
+        if a.shapes.any({ s => s.name == whole }) || a.lib_shapes.any({ s => s.name == whole }) || a.contracts.any({ b => b.name == whole }) { return whole.clone() }
+        if a.known.any({ k => k.name == whole && k.kind != "fn" }) || a.known_std.any({ k => k.name == whole && k.kind != "fn" }) { return whole.clone() }
+    }
+    if word.contains(".") || ns.is_empty() { word.clone() } else { "$ns.$word" }
+}
+
+/// The other way round: a whole name as it is written in `ns`.
+priv fn near(ns: str, whole: str) -> str {
+    if !ns.is_empty() && whole.starts_with("$ns.") { whole[ns.len() + 1..].clone() } else { whole.clone() }
+}
+
+priv fn App.shape_of(a: App, whole: str) -> Option<Shape> {
+    if a.shapes.find_index({ s => s.name == whole }) is .Some(i) { return .Some(a.shapes[i].clone()) }
+    if a.lib_shapes.find_index({ s => s.name == whole }) is .Some(i) { return .Some(a.lib_shapes[i].clone()) }
+    .None
+}
+
+priv fn owner_of(name: str) -> str { match try name.rfind(".") { .Ok(i) => name[0..i].clone(), .Err(_) => "" } }
+
+/// Everything declared as a function in the file, saved or not, by its signature.
+priv fn sigs_here(lines: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let ns = namespace_of(lines)
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if !l.starts_with("fn ") && !l.starts_with("pub fn ") && !l.starts_with("priv fn ") { continue }
+        if !name.is_empty() && !l.contains(last_part(name)) { continue }
+        let .Some((_, said)) = decl_of(l) else { continue }
+        if !name.is_empty() && said != name && "$ns.$said" != name { continue }
+        let text = std.text.join(code_of(lines, i), "\n")
+        let from = (try text.find("fn ")).ok() ?? 0
+        let (end, _) = sig_end(text, from)
+        let sig = std.text.join(text[from + 3..end].split_whitespace(), " ")
+        out.push("pub fn ${if ns.is_empty() { "" } else { "$ns." }}$sig")
+    }
+    out
+}
+
+// --- the function around the caret ---------------------------------------------------------------------------
+
+/// The function or test around a line. `code` is the file with its strings and comments blanked out, and
+/// with nothing in front of the function.
+priv struct Around {
+    ns: str
+    checks: bool
+    from: u64
+    to: u64
+    code: Buffer
+    /// The text from the first line on, and where in it the body opens.
+    text: str
+    body: u64
+}
+
+priv fn around(lines: Vec<str>, line: u64) -> Option<Around> {
+    let from = line
+    while decl_of(lines[from]) is .None {
+        // Something else begins at the margin, so this isn't in a function that Vein can read.
+        if from == 0 || lines[from].starts_with("impl") || (from != line && lines[from].starts_with("}")) { return .None }
+        from -= 1
+    }
+    let .Some((kind, _)) = decl_of(lines[from]) else { return .None }
+    if kind != "fn" && kind != "test" { return .None }
+    let own = code_of(lines, from)
+    let to = from + own.len() - 1
+    if line > to { return .None }
+    let text = std.text.join(own, "\n")
+    let start = (try text.find(if kind == "fn" { "fn " } else { "test " })).ok() ?? 0
+    let (body, opens) = sig_end(text, start)
+    if !opens { return .None }
+    let code = Buffer.new("${"\n".repeat(from)}$text")
+    .Some(Around { ns: namespace_of(lines), checks: kind == "test", from, to, code, text, body })
+}
+
+/// What the function's own `needs` or `fails` lists.
+priv fn Around.held(h: Around, word: str) -> Vec<str> { row_of_sig(std.text.join(h.text[0..h.body].split_whitespace(), " "), word) }
+
+/// Where `word { .. }` or `word ..` begins in the signature, outside of its parameters.
+priv fn Around.clause(h: Around, word: str) -> Option<u64> {
+    let bytes: [u8] = h.text
+    let depth: u64 = 0
+    for i in 0..h.body {
+        let c = bytes[i]
+        if c == '(' { depth += 1 }
+        if c == ')' && depth > 0 { depth -= 1 }
+        if depth == 0 && i > 0 && (bytes[i - 1] == ' ' || bytes[i - 1] == '\n') && h.text[i..].starts_with("$word ") { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts names into the function's `needs` or `fails`, or writes one.
+priv fn Around.adds(h: Around, word: str, names: Vec<str>) -> Vec<Choice> {
+    if h.checks || names.is_empty() { return [] }
+    let list = std.text.join(names, ", ")
+    let at: u64 = 0
+    let put = ""
+    if h.clause(word) is .Some(i) {
+        let close = match try h.text.find_from("}", i) { .Ok(k) => k, .Err(_) => return [] }
+        at = h.text[0..close].trim_end().len()
+        put = if h.text[0..at].ends_with("{") { " $list" } else { ", $list" }
+    } else {
+        at = h.body
+        for stop in ["fails", "requires", "ensures"] {
+            if stop == word { continue }
+            if h.clause(stop) is .Some(i) && i < at { at = i }
+        }
+        at = h.text[0..at].trim_end().len()
+        put = " $word { $list }"
+    }
+    [Choice { label: "$word { $list }", over: Sel.point(end_of(Pos.at(h.from, 0), h.text[0..at])), lines: [put] }]
+}
+
+/// Whether `p` is inside of a `try { .. }`, which catches what is raised there.
+priv fn Around.tries(h: Around, p: Pos) -> bool {
+    let at = p
+    while h.code.match_back(at) is .Some(o) {
+        if o.line < h.from { return false }
+        if h.code.lines[o.line].byte(o.col) == '{' && ends_in(h.code.lines[o.line][0..o.col], "try") { return true }
+        at = o
+    }
+    false
+}
+
+/// Whether the last word before a bracket is `word`.
+priv fn ends_in(head: str, word: str) -> bool {
+    let t = head.trim_end()
+    t.ends_with(word) && (t.len() == word.len() || !is_word(t.byte(t.len() - word.len() - 1).to_u32()))
+}
+
+// --- calls ---------------------------------------------------------------------------------------------------
+
+priv struct Call {
+    from: Pos
+    /// Right after its closing bracket.
+    to: Pos
+    sig: str
+}
+
+/// The call that ends right before `end`, if it's known what it calls.
+priv fn App.call_ending(a: App, ix: u64, h: Around, end: Pos) -> Option<Call> {
+    if end.col == 0 || end.line >= h.code.lines.len() || end.col > h.code.lines[end.line].len() || h.code.lines[end.line].byte(end.col - 1) != ')' { return .None }
+    let .Some(open) = h.code.match_back(Pos.at(end.line, end.col - 1)) else { return .None }
+    let l = h.code.lines[open.line]
+    if l.byte(open.col) != '(' { return .None }
+    let from = value_from(l, open.col)
+    let callee = l[from..open.col].clone()
+    if callee.is_empty() || callee.starts_with(".") || ends_in(l[0..from], "fn") { return .None }
+    let sig = a.sig_called(ix, end, callee)
+    if sig.is_empty() { return .None }
+    .Some(Call { from: Pos.at(open.line, from), to: end, sig })
+}
+
+/// The signature of what `callee` names at a place: a function by its path, or a method of a value.
+priv fn App.sig_called(a: App, ix: u64, at: Pos, callee: str) -> str {
+    // The file knows of functions that haven't been saved yet.
+    let here = sigs_here(a.docs[ix].buf.lines, callee)
+    if !here.is_empty() { return here[0].clone() }
+    if a.sig_of(callee) is .Some(sig) { return sig }
+    let owner = owner_of(callee)
+    if owner.is_empty() { return "" }
+    let ty = bare_type(a.type_of(ix, at, owner))
+    if ty.is_empty() { return "" }
+    let method = "$ty.${last_part(callee)}"
+    here = sigs_here(a.docs[ix].buf.lines, method)
+    if !here.is_empty() { return here[0].clone() }
+    a.sig_of(method) ?? ""
+}
+
+/// What a call results in. A type parameter is worked out from the value it is called on.
+priv fn App.type_called(a: App, ix: u64, c: Call) -> str {
+    let ty = result_of(c.sig)
+    let plain = ty.len() > 1 || ty.is_empty() || !std.text.is_ascii_upper(ty.byte(0))
+    if plain || c.from.line != c.to.line { return if plain { ty } else { "" } }
+    let was = a.type_of(ix, c.to, a.docs[ix].buf.slice(c.from, c.to))
+    if was.len() > 1 { was } else { "" }
+}
+
+priv fn App.faults(a: App, ns: str, sig: str) -> Vec<str> { [a.named(ns, e) for e in row_of_sig(sig, "fails")] }
+
+/// Everything raised between two places and not already caught in between.
+priv fn App.raised(a: App, ix: u64, h: Around, from: Pos, to: Pos) -> Vec<str> {
+    let out: Vec<str> = []
+    // An inner `try` with a `catch` looks after itself.
+    let shut: Vec<(Pos, Pos)> = []
+    for i in from.line..to.line + 1 {
+        let l = h.code.lines[i]
+        for t in word_hits(l, "try") {
+            let at = Pos.at(i, l.skip_bytes(t + 3, { c => c == ' ' }))
+            if at.before(from) || !at.before(to) || at.col >= l.len() || l.byte(at.col) != '{' { continue }
+            let .Some(end) = h.code.match_forward(Pos.at(i, at.col + 1)) else { continue }
+            if h.code.lines[end.line][end.col + 1..].trim_start().starts_with("catch") { shut.push((at, end)) }
+        }
+    }
+    for i in from.line..to.line + 1 {
+        let l = h.code.lines[i]
+        let bytes: [u8] = l
+        for k in 1..bytes.len() {
+            let p = Pos.at(i, k)
+            if p.before(from) || !p.before(to) || shut.any({ s => s.0.before(p) && p.before(s.1) }) { continue }
+            let asks = bytes[k] == '?' && bytes[k - 1] == ')' && (k + 1 >= bytes.len() || bytes[k + 1] != '?')
+            if asks && a.call_ending(ix, h, p) is .Some(c) { for e in a.faults(h.ns, c.sig) { if !out.contains(e) { out.push(e.clone()) } } }
+            if bytes[k] == 'f' && !is_word(bytes[k - 1].to_u32()) && l[k..].starts_with("fail ") {
+                let said = l[k + 5..l.skip_bytes(k + 5, { c => is_word(c.to_u32()) || c == '.' })].clone()
+                for name in [said.clone(), owner_of(said)] {
+                    let whole = a.named(h.ns, name)
+                    if !name.is_empty() && a.shape_of(whole) is .Some(_) { if !out.contains(whole) { out.push(whole) }; break }
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- catching ------------------------------------------------------------------------------------------------
+
+/// The patterns in front of the arrows of a `catch`. The one that takes everything comes as `_`.
+pub fn patterns_in(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = body
+    let depth: u64 = 0
+    let from: u64 = 0
+    let heading = true
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '(' || c == '{' || c == '[' { depth += 1 }
+        if (c == ')' || c == '}' || c == ']') && depth > 0 { depth -= 1 }
+        if depth == 0 && heading && c == '=' && i + 1 < bytes.len() && bytes[i + 1] == '>' {
+            let head = body[from..i].trim()
+            heading = false
+            i += 2
+            while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\n') { i += 1 }
+            // An arm with a condition doesn't settle anything.
+            if head.contains(" if ") { continue }
+            for p in head.split("|") {
+                let t = p.trim()
+                let name = t[0..t.skip_bytes(0, { b => is_word(b.to_u32()) || b == '.' })].clone()
+                let all = !name.contains(".") && !name.is_empty() && !std.text.is_ascii_upper(name.byte(0))
+                out.push(if all { "_" } else { name })
+            }
+            continue
+        }
+        if depth == 0 && !heading && (c == '\n' || c == ',') { heading = true; from = i + 1 }
+        i += 1
+    }
+    out
+}
+
+priv fn named_in(there: Vec<str>, whole: str) -> bool { there.any({ p => whole == p || whole.ends_with(".$p") }) }
+
+/// The arms that catch `errors`, but for those in `there`.
+priv fn App.arms(a: App, ns: str, errors: Vec<str>, there: Vec<str>, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if there.contains("_") { return out }
+    for e in errors {
+        let name = near(ns, e)
+        let shape = a.shape_of(e)
+        if shape is .Some(s) && s.is_enum {
+            for (variant, carries) in s.parts { if !named_in(there, "$e.$variant") { out.push("$name.$variant${binding_of(carries)} => $value") } }
+            continue
+        }
+        // The variants of an enum have to be named, so it takes more than not knowing better.
+        let is_struct = shape is .Some(_) || a.known.any({ k => k.name == e && k.kind == "struct" }) || a.known_std.any({ k => k.name == e && k.kind == "struct" })
+        if named_in(there, e) || !is_struct { continue }
+        let binding = " { .. }"
+        if shape is .Some(s) && !s.parts.is_empty() && s.parts.len() <= 4 && !e.starts_with("std.") { binding = " { ${std.text.join([p.0.clone() for p in s.parts], ", ")} }" }
+        out.push("$name$binding => $value")
+    }
+    out
+}
+
+/// The arms missing from the `catch` whose brace opens at `open`, put in at `at`.
+priv fn App.catch_choices(a: App, ix: u64, h: Around, open: Pos, at: Pos, move lead: Vec<str>) -> Vec<Choice> {
+    let head = h.code.lines[open.line][0..open.col].trim_end()
+    if !ends_in(head, "catch") { return [] }
+    head = head[0..head.len() - 5].trim_end()
+    if !head.ends_with("}") { return [] }
+    let end = Pos.at(open.line, head.len() - 1)
+    let .Some(start) = h.code.match_back(end) else { return [] }
+    let .Some(close) = h.code.match_forward(Pos.at(open.line, open.col + 1)) else { return [] }
+    if start.line < h.from || !ends_in(h.code.lines[start.line][0..start.col], "try") { return [] }
+    let from = Pos.at(start.line, start.col + 1)
+    let errors = a.raised(ix, h, from, end)
+    if a.is_heard(ix) {
+        for d in a.docs[ix].diags {
+            let e = quoted(d.text, "`catch` does not cover every case of `")
+            if !e.is_empty() && d.from.line <= start.line && d.to.line >= open.line && !errors.contains(e) { errors.push(e) }
+        }
+    }
+    let there = patterns_in(h.code.slice(Pos.at(open.line, open.col + 1), close))
+    let arms = a.arms(h.ns, errors, there, a.value_of(ix, h, from, end))
+    if arms.is_empty() { return [] }
+    let pad = " ".repeat(indent_of(h.code.lines[open.line]) + TAB)
+    let out: Vec<Choice> = []
+    out.push(Choice { label: if arms.len() == 1 { "1 arm" } else { "${arms.len()} arms" }, over: Sel.point(at), lines: laid(lead, pad, arms), mark: .Some(marked(lead, pad, arms[0])) })
+    // What the function may raise itself it can leave to its caller.
+    let held = [a.named(h.ns, e) for e in h.held("fails")]
+    let left = errors.filter({ e => !a.arms(h.ns, [e.clone()], there, "()").is_empty() })
+    if h.checks || left.all({ e => held.contains(e) }) { out.push(Choice { label: "_ => ?", over: Sel.point(at), lines: laid(lead, pad, ["_ => ?"]) }) }
+    out
+}
+
+/// `items` as lines at the indentation `pad`. The last of `lead` already has what the first one needs.
+priv fn laid(lead: Vec<str>, pad: str, items: Vec<str>) -> Vec<str> {
+    let out = lead.clone()
+    for i in 0..items.len() {
+        if i == 0 { let k = out.len() - 1; out[k] = "${out[k]}${items[0]}" } else { out.push("$pad${items[i]}") }
+    }
+    out
+}
+
+/// Where the value of the first arm ends up.
+priv fn marked(lead: Vec<str>, pad: str, arm: str) -> (u64, u64, u64) {
+    let _ = pad
+    let k = lead.len() - 1
+    let v = ((try arm.rfind("=> ")).ok() ?? 0) + 3
+    (k, lead[k].len() + v, lead[k].len() + arm.len())
+}
+
+/// The emptiest value of the type a `try` results in, as far as its last line tells.
+priv fn App.value_of(a: App, ix: u64, h: Around, from: Pos, to: Pos) -> str {
+    let i = to.line
+    while i > from.line && h.code.lines[i][0..if i == to.line { to.col } else { h.code.lines[i].len() }].trim().is_empty() { i -= 1 }
+    let l = h.code.lines[i][0..if i == to.line { to.col } else { h.code.lines[i].len() }].trim_end()
+    if !l.ends_with("?") { return "()" }
+    let .Some(c) = a.call_ending(ix, h, Pos.at(i, l.len() - 1)) else { return "()" }
+    let start = if i == from.line { from.col } else { 0 }
+    if c.from.line != i || c.from.col < start || !l[start..c.from.col].trim().is_empty() { return "()" }
+    let b = blank_for(a.type_called(ix, c))
+    if b.is_empty() { "()" } else { b }
+}
+
+/// What to do about a call that can fail: hand the failure on, put a value in its place, or catch it.
+priv fn App.failing(a: App, ix: u64, h: Around, c: Call) -> Vec<Choice> {
+    let errors = a.faults(h.ns, c.sig)
+    if errors.is_empty() { return [] }
+    let line = h.code.lines[c.from.line]
+    let before = line[0..c.from.col].trim_end()
+    let after = h.code.lines[c.to.line][c.to.col..].trim_start()
+    if ends_in(before, "try") || after.starts_with("?") { return [] }
+    let out: Vec<Choice> = [Choice { label: "?", over: Sel.point(c.to), lines: ["?"] }]
+    // A `defer` can hand a failure on and nothing else.
+    if ends_in(before, "defer") || c.from.line != c.to.line { return out }
+    let said = a.docs[ix].buf.slice(c.from, c.to)
+    let value = blank_for(a.type_called(ix, c))
+    if !value.is_empty() {
+        // `??` binds less than any other operator.
+        let mixed = operates(before) || (!after.is_empty() && !after.starts_with(")") && !after.starts_with("}") && !after.starts_with("]") && !after.starts_with(",") && !after.starts_with(";"))
+        if mixed {
+            out.push(Choice { label: "?? $value", over: Sel.span(c.from, c.to), lines: ["($said ?? $value)"], mark: .Some((0, said.len() + 5, said.len() + 5 + value.len())) })
+        } else {
+            out.push(Choice { label: "?? $value", over: Sel.point(c.to), lines: [" ?? $value"], mark: .Some((0, 4, 4 + value.len())) })
+        }
+    }
+    if h.tries(c.from) { return out }
+    if a.caught(ix, h, c, said) is .Some(t) { out.push(t) }
+    out
+}
+
+/// The call in a `try` of its own.
+priv fn App.caught(a: App, ix: u64, h: Around, c: Call, said: str) -> Option<Choice> {
+    let value = blank_for(a.type_called(ix, c))
+    let arms = a.arms(h.ns, a.faults(h.ns, c.sig), [], if value.is_empty() { "()" } else { value })
+    if arms.is_empty() { return .None }
+    let pad = " ".repeat(indent_of(h.code.lines[c.from.line]))
+    let lines: Vec<str> = ["try { $said? } catch {"]
+    for x in arms { lines.push("$pad    $x") }
+    lines.push("$pad}")
+    let v = ((try lines[1].rfind("=> ")).ok() ?? 0) + 3
+    .Some(Choice { label: "try … catch", over: Sel.span(c.from, c.to), lines, mark: .Some((1, v, lines[1].len())) })
+}
+
+/// Whether an operator that takes two values stands at the end of `before`.
+priv fn operates(before: str) -> bool {
+    if before.is_empty() || before.ends_with("=>") || before.ends_with("->") { return false }
+    let c = before.byte(before.len() - 1)
+    if c == '=' { return before.len() > 1 && (before.byte(before.len() - 2) == '=' || before.byte(before.len() - 2) == '!' || before.byte(before.len() - 2) == '<' || before.byte(before.len() - 2) == '>') }
+    c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '>' || c == '&' || c == '|' || c == '!' || c == '^'
+}
+
+// --- giving back ---------------------------------------------------------------------------------------------
+
+/// The line's own `let` of a call: the name, and the call.
+priv fn App.let_call(a: App, ix: u64, h: Around, line: u64) -> Option<(str, Call)> {
+    let l = h.code.lines[line].trim_end()
+    let t = l.trim_start()
+    if !t.starts_with("let ") { return .None }
+    let name = t[4..t.skip_bytes(4, { c => is_word(c.to_u32()) })].clone()
+    let eq = match try l.find(" = ") { .Ok(i) => i + 3, .Err(_) => return .None }
+    let end = if l.ends_with("?") { l.len() - 1 } else { l.len() }
+    let .Some(c) = a.call_ending(ix, h, Pos.at(line, end)) else { return .None }
+    // Not one that is only part of the value.
+    if name.is_empty() || c.from != Pos.at(line, eq) { return .None }
+    .Some((name, c))
+}
+
+/// A `defer` for the value a `let` takes, if it has to be given back and it's plain how.
+priv fn App.give_back(a: App, ix: u64, h: Around, line: u64) -> Vec<(str, str)> {
+    let .Some((name, c)) = a.let_call(ix, h, line) else { return [] }
+    let ty = a.named(h.ns, bare_type(result_of(c.sig)))
+    if !a.is_linear(ix, ty) { return [] }
+    let maker = owner_of(name_in(c.sig))
+    let near_by: Vec<str> = []
+    let others: Vec<str> = []
+    let all: Vec<str> = []
+    let last = last_part(ty)
+    for s in sigs_here(a.docs[ix].buf.lines, "") { all.push(s.clone()) }
+    for list in [a.known.view_of(), a.known_std.view_of()] { for k in list { if k.kind == "fn" && k.sig.contains("(move ") && k.sig.contains(last) { all.push(k.sig.clone()) } } }
+    for b in a.contracts { if b.kind == "service" { for f in b.fns { if f.sig.contains("(move ") { all.push(b.op_sig(f)) } } } }
+    for sig in all {
+        let ps = params_of(sig)
+        if ps.is_empty() || !ps[0].starts_with("move ") || ps[1..].any({ p => !p.contains(" = ") }) { continue }
+        let colon = match try ps[0].find(": ") { .Ok(i) => i + 2, .Err(_) => continue }
+        let gives = result_of(sig)
+        if a.named(h.ns, ps[0][colon..].clone()) != ty || !(gives.is_empty() || gives == "()") { continue }
+        let owner = owner_of(name_in(sig))
+        if near_by.any({ s => name_in(s) == name_in(sig) }) || others.any({ s => name_in(s) == name_in(sig) }) { continue }
+        if owner == ty || (owner == maker && owner != h.ns) { near_by.push(sig.clone()) } else { others.push(sig.clone()) }
+    }
+    // With nothing that clearly belongs to it, only the one function there is will do.
+    if near_by.is_empty() && others.len() == 1 { near_by = others.clone() }
+    // One that can't fail has nothing left to decide.
+    near_by.sort_by { x, y =>
+        let fx = row_of_sig(x, "fails").is_empty()
+        let fy = row_of_sig(y, "fails").is_empty()
+        if fx != fy { if fx { .Less } else { .Greater } } else { name_in(x).cmp(name_in(y)) }
+    }
+    near_by.truncate(3)
+    [("defer ${last_part(name_in(s))}", "defer ${near(h.ns, name_in(s))}(move $name)${if row_of_sig(s, "fails").is_empty() { "" } else { "?" }}") for s in near_by]
+}
+
+priv fn App.is_linear(a: App, ix: u64, ty: str) -> bool {
+    let last = last_part(ty)
+    if a.docs[ix].buf.lines.any({ l => l.contains("linear ") && (l.contains("linear struct $last ") || l.contains("linear enum $last ")) && "${namespace_of(a.docs[ix].buf.lines)}.$last" == ty }) { return true }
+    a.known.any({ k => k.name == ty && k.sig.contains("linear ") }) || a.known_std.any({ k => k.name == ty && k.sig.contains("linear ") })
+}
+
+/// After the `let`, or on the empty line below it.
+priv fn App.defer_choices(a: App, ix: u64, h: Around, p: Pos) -> Vec<Choice> {
+    let l = h.code.lines[p.line]
+    let below = l.trim().is_empty()
+    if (below && p.line == h.from) || (!below && p.col < l.trim_end().len()) { return [] }
+    let line = if below { p.line - 1 } else { p.line }
+    let .Some((name, _)) = a.let_call(ix, h, line) else { return [] }
+    // Used further down, it may well be given back there.
+    for i in line + 1..h.to + 1 { if !word_hits(h.code.lines[i], name).is_empty() { return [] } }
+    let pad = " ".repeat(indent_of(h.code.lines[line]))
+    let out: Vec<Choice> = []
+    for (label, text) in a.give_back(ix, h, line) {
+        out.push(Choice { label: label.clone(), over: Sel.point(p), lines: if below { ["${if p.col > 0 { "" } else { pad }}$text"] } else { ["", "$pad$text"] } })
+    }
+    out
+}
+
+// --- what the compiler refused --------------------------------------------------------------------------------
+
+/// The server's problems are about the text as it stands.
+priv fn App.is_heard(a: App, ix: u64) -> bool { a.docs[ix].heard == Option<u64>.Some(a.docs[ix].buf.rev) }
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Something that solves the nearest problem in the function.
+priv fn App.mended(a: App, ix: u64, h: Around, p: Pos) -> Vec<Choice> {
+    if !a.is_heard(ix) { return [] }
+    let near_by: Vec<Diag> = []
+    for d in a.docs[ix].diags { if d.severity is .Error && d.from.line >= h.from && d.from.line <= h.to && apart(d.from.line, p.line) <= NEAR { near_by.push(d.clone()) } }
+    near_by.sort_by { x, y => if apart(x.from.line, p.line) < apart(y.from.line, p.line) { .Less } else if apart(y.from.line, p.line) < apart(x.from.line, p.line) { .Greater } else { .Equal } }
+    for d in near_by {
+        let out = a.mend(ix, h, d)
+        if !out.is_empty() { return out }
+    }
+    []
+}
+
+priv fn App.mend(a: App, ix: u64, h: Around, d: Diag) -> Vec<Choice> {
+    // What is refused is mostly a call, with or without its `?`.
+    let end = d.to
+    if end.line < h.code.lines.len() && end.col > 0 && end.col <= h.code.lines[end.line].len() && h.code.lines[end.line].byte(end.col - 1) == '?' { end = Pos.at(end.line, end.col - 1) }
+    let call = a.call_ending(ix, h, end)
+    match d.code {
+        "service_wiring" => {
+            let first = quoted(d.text, "this call needs `")
+            if first.is_empty() || d.text.contains("a layer states its needs") { return [] }
+            h.adds("needs", a.lacking(h, "needs", [first], call))
+        }
+        "unhandled_failure" => {
+            if call is .Some(c) && d.text.contains(" raises `") { return a.failing(ix, h, c) }
+            let stop = match try d.text.find(" not handled here") { .Ok(i) => i, .Err(_) => return [] }
+            let said = d.text[0..stop].clone().split("`")
+            let first: Vec<str> = []
+            for i in 0..said.len() { if i % 2 == 1 { first.push(said[i].clone()) } }
+            let out = h.adds("fails", a.lacking(h, "fails", first, call))
+            if call is .Some(c) && c.from.line == c.to.line && end != d.to {
+                if a.caught(ix, h, c, a.docs[ix].buf.slice(c.from, c.to)) is .Some(t) {
+                    let all = t.clone()
+                    all.over = Sel.span(c.from, d.to)
+                    out.push(all)
+                }
+            }
+            out
+        }
+        "linear_not_consumed" => {
+            let name = quoted(d.text, "linear value `")
+            for i in h.from..h.to + 1 {
+                let .Some((said, _)) = a.let_call(ix, h, i) else { continue }
+                if said != name { continue }
+                let l = h.code.lines[i]
+                let pad = " ".repeat(indent_of(l))
+                return [Choice { label: x.0.clone(), over: Sel.point(Pos.at(i, a.docs[ix].buf.lines[i].len())), lines: ["", "$pad${x.1}"] } for x in a.give_back(ix, h, i)]
+            }
+            []
+        }
+        "non_exhaustive_match" => {
+            if !d.text.contains("`catch`") { return [] }
+            let l = h.code.lines[d.from.line]
+            let .Some(first) = l.find_byte_from(d.from.col, { c => c == '{' }) else { return [] }
+            let .Some(shut) = h.code.match_forward(Pos.at(d.from.line, first + 1)) else { return [] }
+            let .Some(open) = h.code.lines[shut.line].find_byte_from(shut.col, { c => c == '{' }) else { return [] }
+            let .Some(close) = h.code.match_forward(Pos.at(shut.line, open + 1)) else { return [] }
+            // Written on one line there is no place for another.
+            if close.line == shut.line || !h.code.lines[close.line][0..close.col].trim().is_empty() { return [] }
+            let last = close.line - 1
+            let pad = " ".repeat(indent_of(h.code.lines[shut.line]) + TAB)
+            a.catch_choices(ix, h, Pos.at(shut.line, open), Pos.at(last, a.docs[ix].buf.lines[last].len()), ["", pad])
+        }
+        _ => match own_of(h.code.lines, d) { .Some((at, how)) => [Choice { label: how.clone(), over: Sel.point(at), lines: [how] }], .None => [] }
+    }
+}
+
+/// Names missing from the function's row: those the compiler said, and the rest of what the call lists.
+priv fn App.lacking(a: App, h: Around, word: str, said: Vec<str>, call: Option<Call>) -> Vec<str> {
+    let held = [a.named(h.ns, x) for x in h.held(word)]
+    let out: Vec<str> = []
+    let all = said.clone()
+    if call is .Some(c) { for x in row_of_sig(c.sig, word) { all.push(a.named(h.ns, x)) } }
+    for x in all { if !held.contains(x) && !out.contains(near(h.ns, x)) { out.push(near(h.ns, x)) } }
+    out
+}
+
+/// Where a borrowed value has to become an owned one, and what does that for its type.
+pub fn own_of(code: Vec<str>, d: Diag) -> Option<(Pos, str)> {
+    if d.from.line != d.to.line || d.to.line >= code.len() || d.to.col > code[d.to.line].len() { return .None }
+    let l = code[d.from.line]
+    if d.code == "type_mismatch" {
+        let want = quoted(d.text, "expected `")
+        let got = quoted(d.text, "found `")
+        if got == "view $want" { return .Some((d.to, ".to_owned()")) }
+        if got.starts_with("[") && want == "std.Vec<${got[1..got.len() - 1]}>" { return .Some((d.to, ".to_vec()")) }
+        return .None
+    }
+    let kept = d.code == "moved_read_param" || d.code == "view_escapes" || d.code == "convention_mismatch" || d.code == "unsupported:ownership"
+    if !kept || !d.text.contains(".clone()`") { return .None }
+    let said = l[d.from.col..d.to.col].clone()
+    if value_end(l, d.from.col) == d.to.col { return .Some((d.to, ".clone()")) }
+    // All of a literal is refused for one of its fields. The compiler names what that borrows from.
+    let name = quoted(d.text, "hint: `")
+    if name.is_empty() || !d.text.contains("`$name` holds a view") { name = quoted(d.text, "the view borrows `") }
+    let hits = word_hits(said, name).filter({ i => i > 0 && said.byte(i - 1) != '.' && !said[i + name.len()..].starts_with(":") })
+    if hits.len() != 1 { return .None }
+    .Some((Pos.at(d.from.line, value_end(l, d.from.col + hits[0])), ".clone()"))
+}
+
+/// Where a value such as `a.b[0..2].c(x)` that begins at `from` ends.
+priv fn value_end(l: str, from: u64) -> u64 {
+    let bytes: [u8] = l
+    let depth: u64 = 0
+    for i in from..bytes.len() {
+        let c = bytes[i]
+        if c == '(' || c == '[' { depth += 1; continue }
+        if c == ')' || c == ']' { if depth == 0 { return i }; depth -= 1; continue }
+        if depth == 0 && !is_word(c.to_u32()) && c != '.' { return i }
+    }
+    bytes.len()
+}
+
+// --- implementing a trait -------------------------------------------------------------------------------------
+
+/// `impl<T> Conv<u64> for Dog {` as the trait, what it is given, and the type.
+pub fn impl_of(line: str) -> Option<(str, Vec<str>, str)> {
+    if !line.starts_with("impl") || !line.trim_end().ends_with("{") { return .None }
+    let rest = line[4..].trim()
+    if rest.starts_with("<") { rest = rest[std.num.min(angled(rest, 0).len() + 2, rest.len())..].trim() }
+    let cut = match try rest.find(" for ") { .Ok(i) => i, .Err(_) => return .None }
+    let head = rest[0..cut].trim()
+    let ty = rest[cut + 5..rest.len() - 1].trim()
+    let args: Vec<str> = []
+    if (try head.find("<")) is .Ok(i) {
+        for x in split_top(angled(head, i)) { args.push(x.trim()) }
+        head = head[0..i].trim()
+    }
+    .Some((head, args, ty))
+}
+
+/// The methods a trait wants and `have` doesn't name yet, with the least in them.
+pub fn stubs(t: Contract, args: Vec<str>, ty: str, have: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for f in t.fns {
+        if f.done || have.contains(f.name) { continue }
+        let (sig, _) = replace_word(f.sig, "Self", ty)
+        for i in 0..std.num.min(args.len(), t.params.len()) { sig = replace_word(sig, t.params[i], args[i]).0.clone() }
+        let ret = result_of(sig)
+        let made: Vec<str> = ["$sig {"]
+        if !ret.is_empty() && ret != "()" { let b = blank_for(ret); made.push(if b.is_empty() { "" } else { "    $b" }) }
+        made.push("}")
+        out.push(made)
+    }
+    out
+}
+
+priv fn App.impl_choices(a: App, ix: u64, p: Pos) -> Vec<Choice> {
+    let b = a.docs[ix].buf
+    let .Some(o) = b.match_back(p) else { return [] }
+    let .Some((name, args, ty)) = impl_of(b.lines[o.line]) else { return [] }
+    if o.col + 1 < b.lines[o.line].trim_end().len() { return [] }
+    let ns = namespace_of(b.lines)
+    let t: Option<Contract> = .None
+    for whole in ["$ns.$name", name.clone(), "std.$name"] {
+        for x in a.contracts { if t is .None && x.kind == "trait" && x.name == whole { t = .Some(x.clone()) } }
+    }
+    let .Some(found) = t else { return [] }
+    let text = std.text.join(code_of(b.lines, o.line), "\n")
+    let all = stubs(found, args, ty, [f.name.clone() for f in fns_in(text[o.col + 1..])])
+    if all.is_empty() { return [] }
+    let pad = " ".repeat(indent_of(b.lines[o.line]) + TAB)
+    let lines: Vec<str> = []
+    let mark: Option<(u64, u64, u64)> = .None
+    for i in 0..all.len() {
+        if i > 0 { lines.push("") }
+        for l in all[i] {
+            if mark is .None && l.starts_with("    ") { mark = .Some((lines.len(), pad.len() + 4, pad.len() + l.len())) }
+            lines.push(if l.is_empty() || (lines.is_empty() && p.col > 0) { l.clone() } else { "$pad$l" })
+        }
+    }
+    [Choice { label: if all.len() == 1 { "1 method" } else { "${all.len()} methods" }, over: Sel.point(p), lines, mark }]
+}
+
+// --- offering --------------------------------------------------------------------------------------------------
+
+/// What Tab would put in, or `.None`.
+pub fn App.offers(a: App, ix: u64) -> Option<Ghost> {
+    let b = a.docs[ix].buf
+    let p = b.caret()
+    if a.docs[ix].hl.lang != "blood" || !b.main().is_point() || a.docs[ix].hl.is_prose(p) { return .None }
+    let choices = a.choices_at(ix, p)
+    if choices.is_empty() { .None } else { .Some(ghost_of(p, choices, 0)) }
+}
+
+priv fn App.choices_at(a: App, ix: u64, p: Pos) -> Vec<Choice> {
+    let lines = a.docs[ix].buf.lines.view_of()
+    let empty = lines[p.line].trim().is_empty()
+    if empty { let made = a.impl_choices(ix, p); if !made.is_empty() { return made } }
+    let .Some(h) = around(a.docs[ix].buf.lines, p.line) else { return [] }
+    if empty && h.code.match_back(p) is .Some(o) && o.line >= h.from {
+        let pad = " ".repeat(if p.col > 0 { 0 } else { indent_of(lines[o.line]) + TAB })
+        let arms = a.catch_choices(ix, h, o, p, [pad])
+        if !arms.is_empty() { return arms }
+    }
+    // Right behind a call, with nothing after it but what closes around it.
+    if closes(lines[p.line][p.col..].trim_start()) && a.call_ending(ix, h, p) is .Some(c) {
+        let ways = a.failing(ix, h, c)
+        if !ways.is_empty() { return ways }
+    }
+    let back = a.defer_choices(ix, h, p)
+    if !back.is_empty() { return back }
+    a.mended(ix, h, p)
+}
+
+/// Nothing, or a bracket or comma that ends what stands in front of it.
+priv fn closes(rest: str) -> bool { rest.is_empty() || rest.starts_with(")") || rest.starts_with("}") || rest.starts_with("]") || rest.starts_with(",") }
+
+/// The server has checked the text Tab had nothing for.
+pub fn App.reconsider(mut a: App, ix: u64) {
+    let now = (a.docs[ix].id, a.docs[ix].buf.rev, a.docs[ix].buf.caret())
+    if a.awaiting != Option<(u64, u64, Pos)>.Some(now) || a.here() != Option<u64>.Some(ix) || !(a.focus is .Editor) { return }
+    if a.suggest is .Some(_) || a.docs[ix].ghost is .Some(_) || a.vim_commands() { return }
+    let g = a.offers(ix)
+    if g is .Some(_) { a.awaiting = .None; a.show_ghost(ix, g) }
+}
+
+/// Shows the next of several. False when there is no other.
+pub fn App.next_choice(mut a: App, ix: u64) -> bool {
+    let .Some(g) = a.docs[ix].ghost.clone() else { return false }
+    if g.choices.len() < 2 { return false }
+    a.show_ghost(ix, .Some(ghost_of(g.at, g.choices, (g.nth + 1) % g.choices.len())))
+    true
+}
+
+/// Takes the one that was clicked.
+pub fn App.pick_choice(mut a: App, i: u64) {
+    let .Some(ix) = a.here() else { return }
+    let .Some(g) = a.docs[ix].ghost.clone() else { return }
+    if i >= g.choices.len() { return }
+    a.focus = .Editor
+    a.docs[ix].ghost = .None
+    a.take_choice(ix, ghost_of(g.at, g.choices, i))
+}
+
+pub fn App.take_choice(mut a: App, ix: u64, g: Ghost) {
+    let c = g.choices[g.nth].clone()
+    let from = c.over.from()
+    let before = a.docs[ix].buf.sels.clone()
+    let end = a.docs[ix].buf.splice(from, c.over.to(), std.text.join(c.lines, "\n"))
+    if c.mark is .Some((k, lo, hi)) {
+        let shift = if k == 0 { from.col } else { 0 }
+        a.docs[ix].buf.sels = [Sel.span(Pos.at(from.line + k, lo + shift), Pos.at(from.line + k, hi + shift))]
+    } else if from == g.at { a.docs[ix].buf.sels = [Sel.point(end)] }
+    a.docs[ix].buf.commit(before, .Other)
+    a.word_was = .None
+    a.edited(ix)
+    a.reveal = true
+    // One thing leads to another: a `?` to the `fails` it takes.
+    a.timers.ghost = a.after(10)
+}
+
+// --- drawing ----------------------------------------------------------------------------------------------------
+
+/// Behind the line: the key, and what else it could put in. Returns where the next thing can go.
+pub fn App.paint_ways(a: App, mut c: Canvas, g: Ghost, x: f32, y: f32, lh: f32) -> f32 {
+    let t = a.theme
+    let at = x
+    let tab = rect(at, y + 2.0, 30.0, lh - 4.0)
+    c.outline(tab, t.raised, t.line, 4.0)
+    c.label_center(tab, "Tab", T_SMALL, t.dim)
+    at += 36.0
+    if g.choices.len() < 2 { return at }
+    let ty = Type { face: ui.FACE_MONO, pt: 10.5 }
+    for i in 0..g.choices.len() {
+        let w = c.width(g.choices[i].label, ty) + 12.0
+        let b = rect(at, y + 2.0, w, lh - 4.0)
+        let hot = c.hit(b, .Offer(i))
+        if i == g.nth { c.outline(b, t.active, t.line, 4.0) } else if hot { c.fill(b, t.hover, 4.0) }
+        c.label_center(b, g.choices[i].label, ty, if i == g.nth || hot { t.text } else { t.dim })
+        at += w + 3.0
+    }
+    let _ = c.label(rect(at + 3.0, y, 60.0, lh), "⇧Tab", T_SMALL, t.faint)
+    at + 40.0
+}
+
+// --- derives ------------------------------------------------------------------------------------------------------
+
+/// The entry of a `@derive(` list the caret is in: where it starts, and the other entries.
+pub fn derive_spot(line: str, col: u64) -> Option<(u64, Vec<str>)> {
+    let head = line[0..col].clone()
+    let open = match try head.rfind("@derive(") { .Ok(i) => i + 8, .Err(_) => return .None }
+    if head[open..].contains(")") { return .None }
+    let end = match try line.find_from(")", col) { .Ok(i) => i, .Err(_) => line.len() }
+    let from = head.rskip_bytes(col, { c => is_word(c.to_u32()) || c == '.' })
+    let have: Vec<str> = []
+    let at = open
+    let list = line[open..end].clone()
+    for p in list.split(",") {
+        if col < at || col > at + p.len() { have.push(p.trim().clone()) }
+        at += p.len() + 1
+    }
+    .Some((from, have))
+}
+
+pub fn App.deriving(a: App, ix: u64) -> bool {
+    let p = a.docs[ix].buf.caret()
+    let line = a.docs[ix].buf.lines[p.line]
+    a.docs[ix].hl.lang == "blood" && line.contains("@derive(") && derive_spot(line, p.col) is .Some(_)
+}
+
+/// What each one is good for.
+const DERIVES: [(str, str); 10] = [
+    ("Copy", "copied, never moved"), ("Eq", "== and !="), ("Ord", "< and >, and sorting"), ("Hash", "keys of a Map"), ("Show", "\"$$x\""), ("Default", "an empty one"),
+    ("std.Json", "to and from JSON"), ("std.Name", "the variant's name"), ("std.FromName", "a variant by its name"), ("std.Variants", "all variants"),
+]
+
+/// The type a `@derive` on line `at` belongs to, from what follows the attribute.
+priv struct Subject {
+    shape: Shape
+    linear: bool
+    params: Vec<str>
+    /// One variant is marked as the one to start from.
+    starts: bool
+}
+
+priv fn subject(lines: Vec<str>, at: u64) -> Option<Subject> {
+    let i = at
+    let nest: Vec<u64> = []
+    let l = bare_line(lines[at], mut nest)
+    let open = ((try l.find("@derive(")).ok() ?? 0) + 8
+    let rest = match try l.find_from(")", open) { .Ok(k) => l[k + 1..].trim(), .Err(_) => "" }
+    while rest.is_empty() || rest.starts_with("@") || rest.starts_with("//") {
+        i += 1
+        if i >= lines.len() || i > at + 20 { return .None }
+        rest = lines[i].trim()
+    }
+    let .Some((kind, _)) = decl_of(rest) else { return .None }
+    if kind != "struct" && kind != "enum" { return .None }
+    let own: Vec<str> = [rest.clone()]
+    for k in i + 1..lines.len() {
+        if lines[k].starts_with("@") || decl_of(lines[k]) is .Some(_) { break }
+        own.push(lines[k].clone())
+    }
+    let shapes = scan_shapes(own)
+    if shapes.is_empty() { return .None }
+    let head = rest[0..(try rest.find("{")).ok() ?? rest.len()].clone()
+    let params: Vec<str> = []
+    if (try head.find("<")) is .Ok(k) { for p in split_top(angled(head, k)) { params.push(p[0..p.skip_bytes(0, { c => is_word(c.to_u32()) || c == ' ' || c == '?' })].trim()) } }
+    .Some(Subject { shape: shapes[0].clone(), linear: rest.contains("linear "), params, starts: std.text.join(own, "\n").contains("Default(default)") })
+}
+
+/// The suggestions for a `@derive` list: what the type below can have and doesn't.
+pub fn App.derives_for(a: App, ix: u64) -> Option<Suggest> {
+    let p = a.docs[ix].buf.caret()
+    let lines = a.docs[ix].buf.lines.view_of()
+    let line = lines[p.line].clone()
+    let .Some((from, have)) = derive_spot(line, p.col) else { return .None }
+    let word = line[from..p.col].clone()
+    let of = subject(a.docs[ix].buf.lines, p.line)
+    if of is .Some(s) && s.linear { return .None }
+    let pool: Vec<Suggestion> = []
+    for i in 0..DERIVES.len() {
+        let (name, good) = DERIVES[i]
+        if have.any({ h => last_part(h) == last_part(name) }) { continue }
+        if of is .Some(s) && !a.derivable(ix, s, last_part(name)) { continue }
+        pool.push(Suggestion { label: name.clone(), detail: good.clone(), kind: "trait", insert: name.clone(), score: 100 - i.to_i64() })
+    }
+    let items = rank(move pool, word)
+    if items.is_empty() || (items.len() == 1 && items[0].insert == word) { return .None }
+    .Some(Suggest { from: Pos.at(p.line, from), items })
+}
+
+priv fn App.derivable(a: App, ix: u64, s: Subject, what: str) -> bool {
+    let fieldless = s.shape.parts.all({ p => p.1.is_empty() })
+    match what {
+        "Name" => return s.shape.is_enum
+        "FromName" | "Variants" => return s.shape.is_enum && fieldless
+        "Default" => if s.shape.is_enum { return s.starts }
+        _ => ()
+    }
+    let ns = namespace_of(a.docs[ix].buf.lines)
+    for (_, ty) in s.shape.parts {
+        if !s.shape.is_enum { if !a.can(ix, ns, s.params, ty, what) { return false }; continue }
+        // A variant carries `(A, B)` or `{ a: A, b: B }`.
+        for x in split_top(ty.trim_matches("(){} ")) {
+            let one = if ty.starts_with("{") { x[match try x.find(":") { .Ok(i) => i + 1, .Err(_) => 0 }..].trim() } else { x.trim() }
+            if !one.is_empty() && !a.can(ix, ns, s.params, one, what) { return false }
+        }
+    }
+    true
+}
+
+/// Whether a field of type `ty` lets its owner derive `what`. No for a type Vein can't tell about.
+priv fn App.can(a: App, ix: u64, ns: str, params: Vec<str>, ty: str, what: str) -> bool {
+    let t = ty.trim()
+    if has(["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"], t) || params.contains(t) { return true }
+    if t == "str" { return what != "Copy" }
+    if t.starts_with("(") { return what != "Json" && split_top(t[1..t.len() - 1]).all({ x => a.can(ix, ns, params, x, what) }) }
+    if t.starts_with("[") {
+        let end = (try t.rfind(";")).ok() ?? 0
+        return end > 0 && what != "Default" && what != "Json" && a.can(ix, ns, params, t[1..end], what)
+    }
+    if (try t.find("<")) is .Ok(i) {
+        let parts = split_top(angled(t, i))
+        let fits = match last_part(t[0..i].clone()) {
+            "Option" => true
+            "Result" => what != "Default" && what != "Json"
+            "Vec" => what != "Copy"
+            "Map" => what == "Eq" || what == "Show" || what == "Default" || (what == "Json" && parts[0].trim() == "str")
+            "Set" => what == "Eq" || what == "Show" || what == "Default"
+            _ => false
+        }
+        return fits && (what == "Default" || parts.all({ x => a.can(ix, ns, params, x, what) }))
+    }
+    let last = last_part(t)
+    let lead: Vec<str> = [" $what for $last {", " std.$what for $last {"]
+    if derives(a.docs[ix].buf.lines, ns, t, what, lead) { return true }
+    for s in a.sources { if s.path != a.docs[ix].path && s.text.contains(last) && derives(split_lines(s.text), ns, t, what, lead) { return true } }
+    false
+}
+
+/// Whether the file has the type `ty`, as `ns` writes it, with `what` derived or written out.
+priv fn derives(lines: Vec<str>, ns: str, ty: str, what: str, lead: Vec<str>) -> bool {
+    for d in derives_in(lines) { if (d.name == ty || d.name == "$ns.$ty") && d.traits.any({ x => last_part(x) == what }) { return true } }
+    lines.any({ l => l.starts_with("impl") && lead.any({ x => l.contains(x) }) })
+}

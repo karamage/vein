@@ -23,14 +23,32 @@ pub fn App.predict(mut a: App, ix: u64) {
     if a.docs[ix].kind is .Compare || a.docs[ix].buf.sels.len() > 1 || a.docs[ix].before is .Some(_) { return }
     // Between Vim commands nothing is being written, so only the next place to rename is of use.
     let idle = a.vim_commands()
+    a.read_types(ix)
     let g = a.next_rename(ix) ?? (if idle { .None } else { a.missing_parts(ix) })
-    if g is .Some(_) {
-        a.docs[ix].ghost = g
-        a.docs[ix].laid_rev = 0
-        a.stale = true
-        return
-    }
-    if !idle { a.ask_tab(ix) }
+    if g is .None && !idle { g = a.offers(ix) }
+    a.awaiting = .None
+    if g is .Some(_) { a.show_ghost(ix, g); return }
+    if idle { return }
+    a.awaiting = .Some((a.docs[ix].id, a.docs[ix].buf.rev, a.docs[ix].buf.caret()))
+    a.ask_tab(ix)
+}
+
+/// The types and traits of the file as it is typed, in place of those in the file as saved.
+pub fn App.read_types(mut a: App, ix: u64) {
+    let now = (a.docs[ix].id, a.docs[ix].buf.rev)
+    if a.shaped == Option<(u64, u64)>.Some(now) || a.docs[ix].hl.lang != "blood" || a.docs[ix].path.is_empty() { return }
+    a.shaped = .Some(now)
+    let path = a.docs[ix].path.clone()
+    a.shapes.retain({ s => s.path != path })
+    a.contracts.retain({ c => c.path != path })
+    for s in scan_shapes(a.docs[ix].buf.lines) { a.shapes.push(Shape { path: path.clone(), ..s.clone() }) }
+    for c in scan_contracts(a.docs[ix].buf.lines) { a.contracts.push(Contract { path: path.clone(), ..c.clone() }) }
+}
+
+pub fn App.show_ghost(mut a: App, ix: u64, move g: Option<Ghost>) {
+    a.docs[ix].ghost = g
+    a.docs[ix].laid_rev = 0
+    a.stale = true
 }
 
 /// A renamed word still has its old name elsewhere: offer the nearest one below, then from the top.
@@ -81,6 +99,8 @@ priv fn App.missing_parts(a: App, ix: u64) -> Option<Ghost> {
         let from = head.rskip_bytes(end, { c => is_word(c.to_u32()) || c == '.' })
         let name = head[from..end].clone()
         if name.is_empty() || head[0..from].contains("struct ") || head[0..from].contains("enum ") { return .None }
+        // The body of an `impl` or of a function that returns the type.
+        if head.starts_with("impl") || head[0..from].trim_end().ends_with("->") { return .None }
         let .Some(k) = a.shapes.find_index({ s => !s.is_enum && (s.name == name || s.name.ends_with(".$name")) }) else { return .None }
         for (field, ty) in a.shapes[k].parts { out.push("$field: ${blank_of(ty)},") }
     }
@@ -115,12 +135,18 @@ pub fn binding_of(carries: str) -> str {
     ""
 }
 
-priv fn blank_of(ty: str) -> str {
-    match ty.trim() {
-        "str" => "\"\""
+priv fn blank_of(ty: str) -> str { let b = blank_for(ty); if b.is_empty() { "0" } else { b } }
+
+/// The emptiest value of a type, or `""` for one that has none Vein knows.
+pub fn blank_for(ty: str) -> str {
+    let t = ty.trim()
+    match t {
+        "" | "()" => "()"
+        "str" | "view str" => "\"\""
         "bool" => "false"
         "f32" | "f64" => "0.0"
-        t => if t.starts_with("Vec<") || t.starts_with("std.Vec<") || t.starts_with("[") { "[]" } else if t.starts_with("Option<") || t.starts_with("std.Option<") { ".None" } else { "0" }
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => "0"
+        _ => if t.starts_with("Vec<") || t.starts_with("std.Vec<") || t.starts_with("[") { "[]" } else if t.starts_with("Option<") || t.starts_with("std.Option<") { ".None" } else { "" }
     }
 }
 
@@ -128,6 +154,7 @@ priv fn blank_of(ty: str) -> str {
 pub fn App.take_ghost(mut a: App, ix: u64) -> bool {
     let .Some(g) = a.docs[ix].ghost.clone() else { return false }
     a.docs[ix].ghost = .None
+    if !g.choices.is_empty() { a.take_choice(ix, g); return true }
     if g.jump is .Some(s) {
         let new = g.lines[0].clone()
         let was = a.word_was.clone()
