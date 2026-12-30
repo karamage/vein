@@ -612,20 +612,24 @@ priv fn App.next_model(mut a: App) {
     a.say("Model: ${if a.settings.model.is_empty() { "default" } else { a.settings.model }}")
 }
 
-priv fn App.git(mut a: App, args: Vec<str>) {
+pub fn App.git(mut a: App, args: Vec<str>) {
     let argv: Vec<str> = ["git"]
     for x in args { argv.push(x.clone()) }
     a.ask_for(.Start { job: .GitDo, argv, cwd: a.root.clone(), input: "", keep_open: false })
 }
 
 priv fn App.commit(mut a: App) {
+    if a.committing { return }
     let text = a.message.text().trim()
     if text.is_empty() { a.say("Write a commit message first"); a.show_side(.Git); a.focus = .Commit; return }
     if a.changes.is_empty() { a.say("There is nothing to commit"); return }
     a.committing = true
     // Nothing staged means everything, as the button says.
     let staged = a.changes.any({ f => f.staged != ' ' && f.staged != '?' })
-    if staged { a.git(["commit", "-m", text]) } else { a.ask_for(.Start { job: .GitDo, argv: ["/bin/sh", "-c", "git add -A -- . && git commit -m \"$$1\"", "sh", text], cwd: a.root.clone(), input: "", keep_open: false }) }
+    if staged { a.git(["commit", "-m", text]) } else {
+        a.commit_text = text.clone()
+        a.ask_for(.Start { job: .AddAll, argv: ["git", "add", "-A", "--", "."], cwd: a.root.clone(), input: "", keep_open: false })
+    }
 }
 
 // --- pointer --------------------------------------------------------------------------------------------------------------------

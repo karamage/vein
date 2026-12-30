@@ -223,6 +223,7 @@ scripts/app.sh          # build/Vein.app をビルド（--opt z --lto thin で�
 open build/Vein.app     # または直接起動: build/vein path/to/project
 ```
 
+- Vein のビルドに使うコンパイラは `package.blood` で `0.0.26` に固定しています。
 - 開発中に高速なデバッグビルドを行いたい場合は `scripts/app.sh --dev` を使えます。
 - ローカルでビルドした `.app` は、ビルド時に使ったコンパイラの場所（`VEIN_BLOOD`）を `Info.plist` に記憶するため、Dock や Finder から起動してもそのまま動作します。
 - パスを指定せずに起動すると、前回開いていたプロジェクトを自動で開きます。
@@ -375,6 +376,10 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 2. **プロジェクト内に閉じたツール境界**: `api` バックエンドのファイルツールはすべてパスを正規化して `inside_root` で検査し、開いているプロジェクト外のパスへのアクセスを遮断します。`blood` ツールも `check` / `test` / `lint` / `map` / `show` / `guide` に限定しています。`claude` バックエンドでも `--safe-mode` と明示的な `--tools` / `--allowedTools` で権限を絞ります。
 3. **API キーをコマンドライン引数へ露出しない**: `api` バックエンドは `curl` の `--variable %ANTHROPIC_API_KEY --expand-header` を使って環境変数から直接ヘッダを展開するため、`ps` 等から見えるプロセス引数に API キーは残りません。
 4. **アトミック書き込みと事前スナップショット**: ファイル保存は一時ファイル経由のアトミック書き込みで行い、クラッシュ時の破損を防ぎます。エージェント実行前にはプロジェクト内のファイルをスナップショット保持するため、ハンク単位の取り消しや実行前への一括復元を安全に行えます。
+5. **起動する外部プログラム**: `blood`、`git`、`grep`、`cp`（プロジェクトの一時的な写しの作成）、`open`（リンクを開く操作）、`osascript`（フォルダ選択ダイアログを出す固定のスクリプト）、AI 機能で使う `claude` または `curl` です。引数はすべてリストで渡し、文字列からシェルのコマンドを組み立てることはありません。シェルを起動するのは内蔵ターミナルだけで、ユーザー自身のログインシェルを使います。
+6. **ネイティブコード**: Vein 自身のものは、メニューバーに *Settings* を追加する [`mac/menu.m`](mac/menu.m) だけです。依存パッケージでは、`ui` と `ui.app` がウィンドウ、`pty` がターミナル、`diff` が C インターフェースのために使います。いずれも Blood 公式のパッケージで、`package.lock` で固定しています。
+
+脆弱性の報告方法は [SECURITY.md](SECURITY.md) を参照してください。
 
 ## 🚧 制限事項
 
@@ -427,7 +432,7 @@ vein/
 │   ├── paint*.blood           # フレーム・エディタ・パネル・Semantic Diff 描画
 │   ├── settings.blood         # アプリ内設定画面
 │   ├── cmd.blood              # コマンド一覧と macOS ショートカット定義
-│   └── *_test.blood           # ユニットテスト（buffer / sight / effects / semantic / peek / copies / offers / replay / play / vim / settings / logic）
+│   └── *_test.blood           # ユニットテスト（buffer / sight / effects / semantic / peek / copies / offers / replay / play / vim / settings / host / logic）
 ├── mac/menu.m                 # ネイティブ AppKit メニューバー統合
 ├── tests/
 │   ├── sample/                # Orbit サンプル Blood プロジェクト（voyage / logbook / vec2 / main）

@@ -229,3 +229,37 @@ test "an idle caret stops blinking and lets the window sleep" {
     assert !a.stale
     assert a.nap() >= 900
 }
+
+/// The git commands asked for since the last look.
+priv fn git_asked(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.reqs { if r is .Start { job, argv, .. } { if job is .GitDo | .AddAll { out.push(std.text.join(argv, " ")) } } }
+    a.reqs = []
+    out
+}
+
+test "a commit with nothing staged stages everything first" {
+    let a = app_with("fn x() {}")
+    a.changes = [FileState { path: "src/a.blood", staged: ' ', work: 'M' }]
+    a.message = Buffer.new("Say \"hi\"; $$(touch x)")
+    a.run(.Commit)
+    assert git_asked(mut a) == ["git add -A -- ."]
+    // A second press while that runs changes nothing.
+    a.run(.Commit)
+    assert git_asked(mut a).is_empty()
+    a.on_ev(.Done { job: .AddAll, code: 0, out: "", err: "" })
+    assert git_asked(mut a) == ["git commit -m Say \"hi\"; $$(touch x)"]
+    a.on_ev(.Done { job: .GitDo, code: 0, out: "", err: "" })
+    assert a.message.text().is_empty() && !a.committing
+}
+
+test "a commit stops when staging fails" {
+    let a = app_with("fn x() {}")
+    a.changes = [FileState { path: "src/a.blood", staged: ' ', work: 'M' }]
+    a.message = Buffer.new("Try")
+    a.run(.Commit)
+    let _ = git_asked(mut a)
+    a.on_ev(.Done { job: .AddAll, code: 128, out: "", err: "index.lock exists" })
+    assert git_asked(mut a).is_empty()
+    assert a.message.text() == "Try" && !a.committing
+}

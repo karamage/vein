@@ -6,7 +6,7 @@ namespace vein
 
 /// Which conversation with a child process something belongs to.
 @derive(Copy, Eq)
-pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf, Trace, Retrace, Play }
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, AddAll, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf, Trace, Retrace, Play }
 
 /// Why a file was read.
 @derive(Copy, Eq)
@@ -559,6 +559,8 @@ pub struct App {
     /// The next committed text that arrives for this path opens a comparison.
     pub compare_next: str = ""
     pub committing: bool = false
+    /// The message for the commit that follows once everything is staged.
+    pub commit_text: str = ""
     /// Whether the last check of the whole project passed.
     pub project_ok: Option<bool> = .None
     /// Font size changed, so text has to be measured again.

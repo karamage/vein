@@ -249,6 +249,12 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
             }
             a.next_head()
         }
+        .AddAll => {
+            let text = std.mem.take(mut a.commit_text)
+            // Another git command may have ended in between and cleared this.
+            a.committing = code == 0
+            if code == 0 { a.git(["commit", "-m", text]) } else { a.say(if err.is_empty() { out.trim() } else { err.trim() }); a.git_refresh() }
+        }
         .GitDo => {
             if code != 0 { a.say(if err.is_empty() { out.trim() } else { err.trim() }) } else if a.committing { a.message = Buffer.new(""); a.say("Committed") }
             a.committing = false

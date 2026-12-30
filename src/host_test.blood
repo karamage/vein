@@ -1,0 +1,23 @@
+namespace vein
+
+test "copies: a changed file never goes through a link out of the copy" {
+    provide { std.sys.MemFs() } {
+        for d in ["/p/src", "/t/copy/src"] { assert (try std.sys.Fs.make_dir_all(d)) is .Ok(_) }
+        assert (try std.sys.Fs.symlink("/p/src", "/t/copy/linked")) is .Ok(_)
+        assert stays_in("/t/copy", "/t/copy")
+        assert stays_in("/t/copy", "/t/copy/src")
+        assert !stays_in("/t/copy", "/t/copy/linked")
+    }
+}
+
+test "programs are looked for where a terminal would, without starting a shell" {
+    provide { std.sys.MemFs() } {
+        assert write_file("/etc/paths", "/usr/local/bin\n\n/usr/bin\n").is_empty()
+        assert write_file("/etc/paths.d/go", "/usr/local/go/bin\n").is_empty()
+        assert (try std.sys.Fs.make_dir_all("/h/.nvm/versions/node/v24.1.0/bin")) is .Ok(_)
+        let dirs: Vec<str> = []
+        for d in usual_path("/h").split(":") { dirs.push(d.clone()) }
+        for d in ["/usr/local/bin", "/usr/bin", "/usr/local/go/bin", "/h/.nvm/versions/node/v24.1.0/bin"] { assert has(dirs, d) }
+        assert !has(dirs, "")
+    }
+}

@@ -14,7 +14,14 @@ priv struct Proc {
     err: std.bytes.Bytes = std.bytes.Bytes.new()
     out_end: bool = false
     err_end: bool = false
+    /// The copy of the project it works on, to be removed after it; empty for most.
+    dir: str = ""
+    /// What to run in that copy once this process has made it.
+    next: Option<Rehearsal> = .None
 }
+
+/// A command for a copy of the project, and the files that differ there.
+priv struct Rehearsal { files: Vec<Saved>, argv: Vec<str> }
 
 priv struct Stamp { path: str, ns: u64, len: u64 }
 
@@ -30,6 +37,8 @@ pub struct Host {
     priv seen: Map<str, u64> = Map.new()
     priv snap: Map<str, u64> = Map.new()
     priv looked: u64 = 0
+    /// Copies of the project that are still to be removed.
+    priv trash: Vec<str> = []
     /// When the language server was last asked something, since its answers come unannounced.
     priv talked: u64 = 0
     /// Clipboard text for a headless run, where there is no pasteboard to talk to.
@@ -39,30 +48,36 @@ pub struct Host {
 }
 
 /// Finds the programs Vein drives and prepares the environment they get.
-pub fn find_tools(root: str) -> (Tools, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn find_tools(root: str) -> (Tools, str) needs { std.sys.Env, std.sys.Fs } {
     let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
     let blood = std.sys.Env.var_non_empty("VEIN_BLOOD") ?? seek("blood", path)
     let claude = std.sys.Env.var_non_empty("VEIN_CLAUDE") ?? seek("claude", path)
     if blood.is_empty() { blood = seek("blood", "$root/.toolchain:$home/.blood/bin:$home/.local/bin:/opt/homebrew/bin:/usr/local/bin") }
     if claude.is_empty() { claude = seek("claude", "$home/.local/bin:$home/.claude/local:/opt/homebrew/bin:/usr/local/bin") }
-    // Started from the Dock the environment is nearly empty; the login shell knows the real one.
+    // Started from the Dock the environment is nearly empty, so look where a terminal would.
     if blood.is_empty() || claude.is_empty() {
-        let c = std.sys.command(std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh")
-        c.args = ["-lic", "printf 'vein:%s' \"$$PATH\""]
-        c.timeout_ns = 4000 * MS
-        let ran: Option<std.sys.Output> = try std.sys.Process.run(c)
-        if ran is .Some(o) {
-            let text = std.text.from_utf8_lossy(o.stdout)
-            if (try text.rfind("vein:")) is .Ok(i) {
-                path = text[i + 5..].trim().clone()
-                if blood.is_empty() { blood = seek("blood", path) }
-                if claude.is_empty() { claude = seek("claude", path) }
-            }
-        }
+        path = "$path:${usual_path(home)}"
+        if blood.is_empty() { blood = seek("blood", path) }
+        if claude.is_empty() { claude = seek("claude", path) }
     }
     if !blood.is_empty() { path = "${parent_of(blood)}:$path" }
     (Tools { blood, claude, curl: std.sys.Env.var_non_empty("VEIN_CURL") ?? "/usr/bin/curl", has_key: std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") is .Some(_) }, path)
+}
+
+/// The folders macOS puts on every terminal's `PATH`, and those that package managers for Node add.
+/// Read from files: asking a login shell would run whatever its startup files say.
+priv fn usual_path(home: str) -> str needs { std.sys.Fs } {
+    let dirs: Vec<str> = ["/opt/homebrew/bin"]
+    let lists: Vec<str> = ["/etc/paths"]
+    if (try std.sys.Fs.list("/etc/paths.d")) is .Ok(found) { for e in found { lists.push("/etc/paths.d/${e.name}") } }
+    for l in lists { if read_file(l) is .Ok((text, _)) { for d in split_lines(text) { if !d.trim().is_empty() { dirs.push(d.trim().clone()) } } } }
+    if !home.is_empty() {
+        for d in [".bun/bin", ".volta/bin", ".npm-global/bin", ".local/share/mise/shims", ".asdf/shims"] { dirs.push("$home/$d") }
+        let nvm = "$home/.nvm/versions/node"
+        if (try std.sys.Fs.list(nvm)) is .Ok(found) { for e in found { dirs.push("$nvm/${e.name}/bin") } }
+    }
+    std.text.join(dirs, ":")
 }
 
 priv fn seek(name: str, path: str) -> str needs { std.sys.Fs } {
@@ -74,7 +89,8 @@ priv fn seek(name: str, path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-pub fn Host.new(root: str, home: str, path: str) -> Host needs { std.sys.Env } {
+pub fn Host.new(root: str, home: str, path: str) -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    sweep_old()
     let env: Vec<str> = ["PATH=$path", "TERM=dumb", "NO_COLOR=1"]
     for e in std.sys.Env.vars() { if e.0 != "PATH" && e.0 != "TERM" && e.0 != "NO_COLOR" { env.push("${e.0}=${e.1}") } }
     Host { root: root.clone(), home: home.clone(), path: path.clone(), env }
@@ -171,16 +187,7 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
             a.on_ev(.ToolDone { ok, output })
         }
         .Start { job, argv, cwd, input, keep_open } => h.start(mut a, job, argv, cwd, input, keep_open)
-        .Rehearse { job, files, argv } => {
-            let dir = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/vein-replay-${a.root_id()}-${a.now}"
-            for f in files {
-                let e = write_file("$dir/marks/${f.path}", f.text)
-                if !e.is_empty() { a.on_ev(.Done { job, code: 1, out: "", err: "Couldn't copy the project: $e" }); return }
-            }
-            let run: Vec<str> = ["/bin/sh", "-c", rehearsal(), "sh", dir, h.root.clone()]
-            for x in argv { run.push(x.clone()) }
-            h.start(mut a, job, run, h.root.clone(), "", false)
-        }
+        .Rehearse { job, files, argv } => h.rehearse(mut a, job, Rehearsal { files, argv })
         .Send { job, text } => { h.talked = a.now; for i in 0..h.procs.len() { if h.procs[i].job == job { h.procs[i].todo.push_str(text) } } }
         .Stop { job } => h.stop(job)
         .TermStart { rows, cols } => h.start_shell(mut a, rows, cols)
@@ -203,15 +210,74 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
     }
 }
 
-/// Copies the project in `$2` below `$1`, puts the files waiting there in it, and runs the rest of the
-/// command line in the copy. On APFS a copy shares its blocks with the original, so this is quick.
-/// The copy goes away in the end, also when Vein stops this halfway or quits.
-priv fn rehearsal() -> str {
-    let skip = std.text.join(Vec.from_fn<str>(SKIP_DIRS.len(), { i => SKIP_DIRS[i].clone() }), "|")
-    // Nothing runs in a shell that is killed, so another one watches it.
-    let watch = "(while kill -0 $$me; do sleep 1; done; [ -f \"$$d/run\" ] && kill $$(cat \"$$d/run\"); while [ -e \"$$d\" ]; do rm -rf \"$$d\"; sleep 1; done) >/dev/null 2>&1 &"
-    let copy = "for f in * .[!.]*; do case \"$$f\" in $skip) continue;; esac; [ -e \"$$f\" ] || continue; cp -Rc \"$$f\" \"$$d/copy/\" 2>/dev/null || cp -R \"$$f\" \"$$d/copy/\" || exit 1; done; cp -R \"$$d/marks/.\" \"$$d/copy/\""
-    "d=$$1; r=$$2; shift 2; me=$$$$; trap 'rm -rf \"$$d\"' EXIT; $watch mkdir -p \"$$d/copy\" && cd \"$$r\" || exit 1; $copy && cd \"$$d/copy\" || exit 1; \"$$@\" & echo $$! > \"$$d/run\"; wait $$!"
+/// Where copies of the project go; the name tells which Vein made it.
+priv const COPY_NAME: str = "vein-replay-"
+
+priv fn temp_dir() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp" }
+
+/// Copies the project and then runs `r` in the copy. On APFS a copy shares its blocks with the
+/// original, so this is quick. The copy goes away in the end, also when Vein stops this halfway.
+priv fn Host.rehearse(mut h: Host, mut a: App, job: Job, move r: Rehearsal) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    h.stop(job)
+    let dir = "${temp_dir()}/$COPY_NAME${std.sys.Process.pid()}-${a.root_id()}-${a.now}"
+    let argv: Vec<str> = ["/bin/cp", "-Rc"]
+    if (try std.sys.Fs.list(h.root)) is .Ok(found) { for e in found { if !has(SKIP_DIRS, e.name) { argv.push("${h.root}/${e.name}") } } }
+    if (try std.sys.Fs.make_dir_all("$dir/copy")) is .Err(e) { a.on_ev(.Done { job, code: 1, out: "", err: "Couldn't copy the project: ${why(e)}" }); return }
+    if argv.len() == 2 { h.perform(mut a, job, dir, r); return }
+    argv.push("$dir/copy/")
+    h.launch(mut a, job, argv, h.root.clone(), "", false, dir, .Some(move r))
+}
+
+/// The copy in `dir` is complete: puts the changed files in it and starts the command there.
+priv fn Host.perform(mut h: Host, mut a: App, job: Job, dir: str, r: Rehearsal) needs { std.sys.Fs, std.sys.Process } {
+    let copy = "$dir/copy"
+    for f in r.files {
+        let to = "$copy/${f.path}"
+        let e = if stays_in(copy, parent_of(to)) { write_file(to, f.text) } else { "${f.path} is behind a link" }
+        if !e.is_empty() {
+            h.discard(dir)
+            a.on_ev(.Done { job, code: 1, out: "", err: "Couldn't copy the project: $e" })
+            return
+        }
+    }
+    h.launch(mut a, job, r.argv, copy, "", false, dir, .None)
+}
+
+/// Whether `path` is still below `dir` once links are followed. A linked folder is copied as a link,
+/// and writing through it would change the original.
+priv fn stays_in(dir: str, path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(top) = try std.sys.Fs.resolve(dir) else { return false }
+    let .Ok(full) = try std.sys.Fs.resolve(path) else { return false }
+    full == top || full.starts_with("$top/")
+}
+
+/// Removes a copy of the project. What a killed process was still writing can get in the way, so
+/// `sweep` tries again.
+priv fn Host.discard(mut h: Host, dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    h.trash.push(dir.clone())
+    h.sweep()
+}
+
+priv fn Host.sweep(mut h: Host) needs { std.sys.Fs } {
+    if h.trash.is_empty() { return }
+    let left: Vec<str> = []
+    for d in h.trash { if (try std.sys.Fs.remove_tree(d)) is .Err(_) { left.push(d.clone()) } }
+    h.trash = left
+}
+
+/// Removes copies left behind by a Vein that was killed.
+priv fn sweep_old() needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp = temp_dir()
+    let .Ok(found) = try std.sys.Fs.list(tmp) else { return }
+    for e in found {
+        if !(e.kind is .Dir) || !e.name.starts_with(COPY_NAME) { continue }
+        let rest = e.name[COPY_NAME.len()..]
+        let end = (try rest.find("-")).ok() ?? 0
+        let owner = rest[0..end]
+        let .Some(pid) = (try std.text.parse_u64(owner)).ok() else { continue }
+        if (try std.sys.Process.kill(pid, 0)) is .Err(x) && x.code == std.os.ESRCH { let _ = try std.sys.Fs.remove_tree("$tmp/${e.name}") }
+    }
 }
 
 priv fn Host.read_clip(h: Host) -> str needs { ui.WindowHost } {
@@ -355,7 +421,11 @@ priv fn streams(job: Job) -> bool { job is .Lsp | .Task | .Agent | .Inline | .Ta
 
 priv fn Host.start(mut h: Host, mut a: App, job: Job, argv: Vec<str>, cwd: str, input: str, keep_open: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     // A newer question replaces the older one, except where every answer counts.
-    if !(job is .GitDo) { h.stop(job) }
+    if !(job is .GitDo | .AddAll) { h.stop(job) }
+    h.launch(mut a, job, argv, cwd, input, keep_open, "", .None)
+}
+
+priv fn Host.launch(mut h: Host, mut a: App, job: Job, argv: Vec<str>, cwd: str, input: str, keep_open: bool, dir: str, move next: Option<Rehearsal>) needs { std.sys.Fs, std.sys.Process } {
     let c = std.sys.command(argv[0])
     c.args = Vec.from_fn<str>(argv.len() - 1, { i => argv[i + 1].clone() })
     c.cwd = cwd.clone()
@@ -363,15 +433,18 @@ priv fn Host.start(mut h: Host, mut a: App, job: Job, argv: Vec<str>, cwd: str, 
     match try std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) {
         .Ok(child) => {
             let todo = bytes_of(input)
-            h.procs.push(Proc { job, child: move child, todo, keep_open })
+            h.procs.push(Proc { job, child: move child, todo, keep_open, dir: dir.clone(), next })
         }
-        .Err(e) => a.on_ev(.Done { job, code: 127, out: "", err: "Couldn't start ${base_name(argv[0])}: ${why(e)}" })
+        .Err(e) => {
+            h.discard(dir)
+            a.on_ev(.Done { job, code: 127, out: "", err: "Couldn't start ${base_name(argv[0])}: ${why(e)}" })
+        }
     }
 }
 
-priv fn Host.stop(mut h: Host, job: Job) needs { std.sys.Process } {
+priv fn Host.stop(mut h: Host, job: Job) needs { std.sys.Fs, std.sys.Process } {
     let i = h.procs.len()
-    while i > 0 { i -= 1; if h.procs[i].job == job { end_proc(take_proc(mut h.procs, i)) } }
+    while i > 0 { i -= 1; if h.procs[i].job == job { let dir = h.procs[i].dir.clone(); end_proc(take_proc(mut h.procs, i)); h.discard(dir) } }
 }
 
 priv fn take_proc(mut v: Vec<Proc>, i: u64) -> Option<Proc> { try { Option<Proc>.Some(v.remove(i)?) } catch { std.NotFound {} => .None } }
@@ -384,8 +457,9 @@ priv fn end_proc(move p: Option<Proc>) needs { std.sys.Process } {
 }
 
 /// Moves bytes both ways for every child, and reports the ones that have ended.
-priv fn Host.poll(mut h: Host, mut a: App) -> bool needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+priv fn Host.poll(mut h: Host, mut a: App) -> bool needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
     let any = h.poll_shell(mut a)
+    h.sweep()
     let i: u64 = 0
     while i < h.procs.len() {
         h.procs[i].feed()
@@ -413,7 +487,12 @@ priv fn Host.poll(mut h: Host, mut a: App) -> bool needs { std.sys.Process, pty.
         let .Some(n) = code else { i += 1; continue }
         let out = std.bytes.Bytes.into_vec(std.mem.take(mut h.procs[i].out)).into_str_lossy()
         let err = std.text.from_utf8_lossy(h.procs[i].err.view_of())
+        let dir = h.procs[i].dir.clone()
+        let next = std.mem.take(mut h.procs[i].next)
         end_proc(take_proc(mut h.procs, i))
+        any = true
+        if n == 0 && next is .Some(r) { h.perform(mut a, job, dir, r); continue }
+        h.discard(dir)
         a.on_ev(.Done { job, code: n, out, err })
         any = true
     }
@@ -489,7 +568,10 @@ priv fn Host.poll_shell(mut h: Host, mut a: App) -> bool needs { pty.PtySys, std
 pub fn Host.shell_fd(h: Host) -> Option<i32> { if h.shell.is_empty() { .None } else { h.shell[0].wait_handle().as_raw_fd() } }
 
 /// Ends everything that is still running.
-pub fn Host.close(move h: Host) needs { std.sys.Process, pty.PtySys, std.os.Libc } {
+pub fn Host.close(move h: Host) needs { std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    while h.procs.len() > 0 { let job = h.procs[0].job; h.stop(job) }
+    // What is still in the way after this goes when Vein starts again.
+    for _ in 0..20 { h.sweep() }
     let Host { procs, shell, .. } = move h
     procs.drain_with({ move p => end_proc(.Some(move p)) })
     shell.drain_with({ move p => { let _ = pty.Pty.kill_and_close(move p) } })
