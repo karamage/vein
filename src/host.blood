@@ -171,6 +171,16 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
             a.on_ev(.ToolDone { ok, output })
         }
         .Start { job, argv, cwd, input, keep_open } => h.start(mut a, job, argv, cwd, input, keep_open)
+        .Rehearse { job, files, argv } => {
+            let dir = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/vein-replay-${a.root_id()}-${a.now}"
+            for f in files {
+                let e = write_file("$dir/marks/${f.path}", f.text)
+                if !e.is_empty() { a.on_ev(.Done { job, code: 1, out: "", err: "Couldn't copy the project: $e" }); return }
+            }
+            let run: Vec<str> = ["/bin/sh", "-c", rehearsal(), "sh", dir, h.root.clone()]
+            for x in argv { run.push(x.clone()) }
+            h.start(mut a, job, run, h.root.clone(), "", false)
+        }
         .Send { job, text } => { h.talked = a.now; for i in 0..h.procs.len() { if h.procs[i].job == job { h.procs[i].todo.push_str(text) } } }
         .Stop { job } => h.stop(job)
         .TermStart { rows, cols } => h.start_shell(mut a, rows, cols)
@@ -191,6 +201,17 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
         }
         .Quit => h.quit = true
     }
+}
+
+/// Copies the project in `$2` below `$1`, puts the files waiting there in it, and runs the rest of the
+/// command line in the copy. On APFS a copy shares its blocks with the original, so this is quick.
+/// The copy goes away in the end, also when Vein stops this halfway or quits.
+priv fn rehearsal() -> str {
+    let skip = std.text.join(Vec.from_fn<str>(SKIP_DIRS.len(), { i => SKIP_DIRS[i].clone() }), "|")
+    // Nothing runs in a shell that is killed, so another one watches it.
+    let watch = "(while kill -0 $$me; do sleep 1; done; [ -f \"$$d/run\" ] && kill $$(cat \"$$d/run\"); while [ -e \"$$d\" ]; do rm -rf \"$$d\"; sleep 1; done) >/dev/null 2>&1 &"
+    let copy = "for f in * .[!.]*; do case \"$$f\" in $skip) continue;; esac; [ -e \"$$f\" ] || continue; cp -Rc \"$$f\" \"$$d/copy/\" 2>/dev/null || cp -R \"$$f\" \"$$d/copy/\" || exit 1; done; cp -R \"$$d/marks/.\" \"$$d/copy/\""
+    "d=$$1; r=$$2; shift 2; me=$$$$; trap 'rm -rf \"$$d\"' EXIT; $watch mkdir -p \"$$d/copy\" && cd \"$$r\" || exit 1; $copy && cd \"$$d/copy\" || exit 1; \"$$@\" & echo $$! > \"$$d/run\"; wait $$!"
 }
 
 priv fn Host.read_clip(h: Host) -> str needs { ui.WindowHost } {

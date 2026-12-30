@@ -133,6 +133,7 @@ pub fn lens_lines(lines: Vec<str>, lang: str) -> Vec<u64> {
 pub fn App.edited(mut a: App, ix: u64) {
     // An earlier "again to discard" was about the text as it was then.
     a.close_twice = 0
+    a.trace_outdated(a.docs[ix].path.clone())
     if a.docs[ix].buf.take_dirty() is .Some(line) { a.docs[ix].hl.cut(line) }
     if a.docs[ix].before is .Some(old) { a.docs[ix].hunks = hunks_between(old, a.docs[ix].buf.lines) } else { a.docs[ix].hunks = [] }
     a.docs[ix].semantic_due = a.docs[ix].before is .Some(_) && a.docs[ix].kind is .File && a.docs[ix].hl.lang == "blood"

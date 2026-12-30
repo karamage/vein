@@ -21,6 +21,7 @@ pub fn App.start(mut a: App) {
     a.ask_for(.Write { path: recent_path(a.home), text: "[${std.text.join(Vec.from_fn<str>(a.recent.len(), { i => q(a.recent[i]) }), ",")}]" })
     a.ask_for(.Tree)
     a.ask_for(.Read { path: a.session_path(), why: .Session })
+    a.ask_for(.Read { path: a.failures_path(), why: .Failures })
     a.git_refresh()
     a.lsp_start()
     if !a.tools.blood.is_empty() {
@@ -37,11 +38,14 @@ pub fn App.settings_path(a: App) -> str { "${a.home}/.config/vein/settings.json"
 
 pub fn recent_path(home: str) -> str { "$home/.config/vein/recent.json" }
 
-pub fn App.session_path(a: App) -> str {
+pub fn App.session_path(a: App) -> str { "${a.home}/.config/vein/session-${a.root_id()}.json" }
+
+/// Sets what is kept about this project apart from what is kept about others.
+pub fn App.root_id(a: App) -> str {
     let h: u64 = 1469598103934665603
     let bytes: [u8] = a.root
     for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
-    "${a.home}/.config/vein/session-${std.text.fmt_hex_u64(h, 16)}.json"
+    std.text.fmt_hex_u64(h, 16)
 }
 
 pub fn App.run_blood(mut a: App, job: Job, args: Vec<str>) {
@@ -137,6 +141,7 @@ priv fn App.on_file(mut a: App, path: str, text: str, stamp: u64, why: ReadFor) 
     match why {
         .Settings => a.load_settings(text)
         .Session => a.load_session(text)
+        .Failures => a.load_failures(text)
         .Reload => if a.doc_at(path) is .Some(ix) {
             a.docs[ix].stamp = stamp
             if a.docs[ix].buf.text() != text {
@@ -156,6 +161,7 @@ priv fn App.on_file(mut a: App, path: str, text: str, stamp: u64, why: ReadFor) 
                 a.land(ix, at, removed)
             }
             a.timers.lsp = a.after(1)
+            if a.keep_next is .Some(f) && f.path == path { let g = f.clone(); a.keep_next = .None; a.keep_in(ix, g) }
         }
     }
     a.stale = true
@@ -263,6 +269,8 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
         .Calls | .Texts => a.on_effects(job, out)
         .Peek => a.on_peek(out)
         .Shelf => a.on_shelf(out)
+        .Trace => a.on_trace(out, err)
+        .Retrace => a.on_retrace(out, err)
         .Verify => a.on_verify(out, err)
         .Tool => a.tool_done(code == 0, if err.is_empty() { out.clone() } else { "$out\n$err" })
         .Agent | .Inline | .Tab | .Message => a.on_ai_exit(job, code, err)
@@ -284,9 +292,10 @@ pub fn App.start_task(mut a: App, kind: TaskKind, title: str, args: Vec<str>) {
     if a.tools.blood.is_empty() { a.say("The blood compiler wasn't found. See blood-lang.org to install it"); return }
     a.save_all()
     if a.task is .Some(t) && t.code is .None { a.ask_for(.Stop { job: .Task }) }
-    a.task = .Some(Task { kind, title: title.clone(), started: a.now })
+    a.replay_stopped()
+    a.task = .Some(Task { kind, title: title.clone(), started: a.now, args: args.clone() })
     a.panel_open = true
-    a.panel = if kind is .Test { .Tests } else { .Output }
+    a.panel = if tests_with(kind) { .Tests } else { .Output }
     a.scroll[Region.Panel.index()] = 0.0
     a.run_blood(.Task, args)
     a.stale = true
@@ -299,13 +308,15 @@ priv fn App.on_task_bytes(mut a: App, bytes: std.bytes.Bytes, err: bool) {
             t.err_tail.push_bytes(bytes.view_of())
             for l in take_lines(mut t.err_tail) { t.lines.push(plain_line(l)) }
         } else { t.tail.push_bytes(bytes.view_of()) }
-        if !(t.kind is .Test) || !starts_json(t.tail) { for l in take_lines(mut t.tail) { t.lines.push(plain_line(l)) } }
+        if !tests_with(t.kind) || !starts_json(t.tail) { for l in take_lines(mut t.tail) { t.lines.push(plain_line(l)) } }
         if t.lines.len() > 5000 { t.lines.drop_front(t.lines.len() - 5000) }
         a.task = .Some(t)
         if a.panel is .Output { a.scroll[Region.Panel.index()] = 1000000.0 }
         a.stale = true
     }
 }
+
+priv fn tests_with(kind: TaskKind) -> bool { kind is .Test | .Fuzz | .Replay }
 
 priv fn starts_json(b: std.bytes.Bytes) -> bool { b.len() > 0 && b.byte(0) == '{' }
 
@@ -334,13 +345,20 @@ priv fn App.on_task_done(mut a: App, code: i64, out: str, err: str) {
     let rest = std.text.from_utf8_lossy(t.tail.view_of())
     t.tail = std.bytes.Bytes.new()
     if t.err_tail.len() > 0 { t.lines.push(plain_line(std.text.from_utf8_lossy(t.err_tail.view_of()))); t.err_tail = std.bytes.Bytes.new() }
+    if tests_with(t.kind) && turned_away(rest) && t.turned < 5 {
+        t.turned += 1
+        a.task = .Some(t)
+        a.timers.retry = a.after(600)
+        return
+    }
     t.code = .Some(code)
     t.took = a.now - t.started
     match t.kind {
-        .Test => {
+        .Test | .Fuzz | .Replay => {
             let v = parse_json(rest)
+            if t.kind is .Fuzz && a.fuzz_instead(t.args, rest) { return }
             if v.is_object() {
-                a.put_tests(parse_tests(rest))
+                if t.kind is .Replay { a.on_replayed(t.args, v) } else { a.put_tests(parse_tests(rest)); a.file_failures(v, t.kind is .Fuzz) }
                 for r in list_of(sub(v, "refusals")) { for l in sub_str(r, "why").lines() { t.lines.push(l.clone()) } }
                 if a.tests.any({ x => x.state == "run" }) { for i in 0..a.tests.len() { if a.tests[i].state == "run" { a.tests[i].state = "" } } }
                 if !list_of(sub(v, "refusals")).is_empty() { a.panel = .Output }
@@ -362,7 +380,7 @@ priv fn App.on_task_done(mut a: App, code: i64, out: str, err: str) {
 pub fn App.put_tests(mut a: App, rows: Vec<TestRow>) {
     for r in rows {
         match a.tests.find_index({ t => t.name == r.name }) {
-            .Some(i) => { a.tests[i].state = r.state.clone(); a.tests[i].note = r.note.clone() }
+            .Some(i) => { a.tests[i].state = r.state.clone(); a.tests[i].note = r.note.clone(); a.tests[i].rerun = r.rerun.clone() }
             .None => a.tests.push(TestRow { path: "${a.root}/${r.path}", ..r.clone() })
         }
     }
@@ -836,6 +854,7 @@ pub fn App.tick(mut a: App, now: u64) {
     if t.sight != 0 && t.sight <= now { a.timers.sight = 0; a.look() }
     if a.timers.copies != 0 && a.timers.copies <= now { a.timers.copies = 0; a.copies_due() }
     if t.maps != 0 && t.maps <= now { a.timers.maps = 0; a.read_maps() }
+    if t.retry != 0 && t.retry <= now { a.timers.retry = 0; a.try_again() }
     if t.hover != 0 && t.hover <= now { a.timers.hover = 0; a.hover_now() }
     if !a.toast.is_empty() && a.toast_until <= now { a.toast = ""; a.stale = true }
     // While the agent works its dots and seconds move on, and nothing else has to be drawn for them.

@@ -1,0 +1,248 @@
+namespace vein
+
+const CARGO: str = "namespace app\n\nstruct Odd { n: u64 }\nenum Way { Up, Down }\n\nfn load(crates: Vec<u64>, way: Way) -> u64 {\n    let sum: u64 = 0\n    for c in crates { sum += c }\n    let odd = Odd { n: 1 }\n    match way {\n        .Up => sum\n        .Down => {\n            sum -= odd.n\n            sum\n        }\n    }\n}\n\nfn idle() -> u64 { 3 }\n\ntest \"counts\" (seed: u64, mut t: std.Tape) {\n    let n = t.pick(100)\n    assert load([n, 1], .Up) == n + 1\n}\n\ntest \"seeded\" (seed: u64) { assert seed < 5 }\n\ntest \"plain\" { assert idle() == 4 }\n"
+
+priv fn cargo_app() -> App {
+    let a = app_with(CARGO)
+    a.sources = [Saved { path: "/p/src/a.blood", text: CARGO }]
+    a.tests = scan_tests("/p/src/a.blood", split_lines(CARGO))
+    a.docs[0].buf.mark_saved()
+    a.reqs = []
+    a
+}
+
+/// One test's outcome as `blood --json test` tells it.
+priv fn told(name: str, stop: str, detail: str, token: str, seed: str, extra: str) -> str {
+    "{\"ok\":false,\"source\":\"x\",\"choices\":[{\"name\":\"app.$name\",\"path\":\"src/a.blood\",\"refusal\":\"\",\"cached\":false,\"observation\":{\"stop\":\"$stop\",\"ran\":12,\"detail\":${q(detail)},\"seed\":$seed,\"rerun\":\"blood test again\",\"original\":\"$token\",\"reduced\":\"\"$extra}}],\"refusals\":[]}"
+}
+
+const TOKEN: str = "bt1_10_app.counts_0_90"
+
+/// The `counts` test has failed on 90.
+priv fn failed_app() -> App {
+    let a = cargo_app()
+    a.fuzz("app.counts")
+    finish(mut a, .Task, told("counts", "Failed", "assertion_failed: 90 != 91", TOKEN, "0", ""))
+    a.reqs = []
+    a
+}
+
+priv fn finish(mut a: App, job: Job, out: str) {
+    if job is .Task { a.on_ev(.Out { job, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str(out)) }); a.on_ev(.Done { job, code: 1, out: "", err: "" }) } else { a.on_ev(.Done { job, code: 1, out: out.clone(), err: "" }) }
+}
+
+/// What `blood` was last told to do for `job`.
+priv fn told_to(a: App, job: Job) -> str {
+    let out = ""
+    for r in a.reqs { match r { .Start { job: j, argv, .. } => if j == job { out = std.text.join(argv[1..].to_vec(), " ") }, .Rehearse { job: j, argv, .. } => if j == job { out = std.text.join(argv[1..].to_vec(), " ") }, _ => () } }
+    out
+}
+
+/// The marked copy of the only file.
+priv fn rehearsed(a: App) -> Vec<str> {
+    for r in a.reqs { if r is .Rehearse { files, .. } { return split_lines(files[0].text) } }
+    []
+}
+
+test "replay: an input in words" {
+    assert Failure { name: "app.x", path: "", token: "bt1_5_app.x_0_7_z4_20_0_40" }.input() == "draws 7 0×4 20 0 40"
+    assert Failure { name: "app.x", path: "", token: "bt1_5_app.x_5" }.input() == "seed 5"
+    assert Failure { name: "app.x", path: "", seed: .Some(3) }.input() == "seed 3"
+    assert Failure { name: "app.x", path: "" }.input().is_empty()
+}
+
+test "replay: why a test failed, however it ran" {
+    assert why_of("assertion_failed: 60 >= 60") == "assert failed: 60 >= 60"
+    assert why_of("blood failure: assert failed in app:app.x (src/a.blood:13)\n5 >= 5\n") == "assert failed: 5 >= 5"
+    assert why_of("blood trap: bounds_check in app:app.x at src/a.blood:30: index 1 out of bounds for len 1\nbacktrace:\n  #0 app (0x1)\n") == "bounds_check: index 1 out of bounds for len 1"
+    assert why_of("src/a.blood:3: vein:3:n = 1\nbounds_check") == "bounds_check"
+    assert why_of("case timed out after 3000 ms") == "case timed out after 3000 ms"
+}
+
+test "replay: fuzzing keeps the smallest input" {
+    let a = cargo_app()
+    a.fuzz("app.counts")
+    assert told_to(a, .Task) == "--json test --fuzz 5s app.counts"
+    finish(mut a, .Task, told("counts", "Failed", "assertion_failed: 90 != 98", "bt1_10_app.counts_0_97_3", "0", "").replace("\"reduced\":\"\"", "\"reduced\":\"$TOKEN\""))
+    assert a.failures.len() == 1
+    assert a.failures[0].token == TOKEN && a.failures[0].was == 2
+    assert a.failures[0].path == "/p/src/a.blood"
+    assert a.tests[0].state == "fail"
+    // It is written down, and read back by the next window.
+    let kept = ""
+    for r in a.reqs { if r is .Write { path, text } { if path == a.failures_path() { kept = text.clone() } } }
+    let b = cargo_app()
+    b.on_ev(.File { path: b.failures_path(), text: kept, stamp: 1, why: .Failures })
+    assert b.failures == a.failures
+}
+
+test "replay: only tests with an input can be fuzzed, and some only by seed" {
+    let a = cargo_app()
+    a.fuzz("app.plain")
+    assert told_to(a, .Task).is_empty() && a.toast.contains("no input")
+    a.fuzz("app.seeded")
+    assert told_to(a, .Task) == "--json test app.seeded --seeds 0:500"
+    a.fuzz("app.counts")
+    finish(mut a, .Task, "{\"choices\":[{\"name\":\"app.counts\",\"path\":\"src/a.blood\",\"refusal\":\"host effects require native execution\"}],\"refusals\":[]}")
+    assert told_to(a, .Task) == "--json test app.counts --seeds 0:500"
+    assert a.failures.is_empty()
+    finish(mut a, .Task, told("counts", "Failed", "blood failure: assert failed in app:app.counts (src/a.blood:23)\n7 != 8", "", "4", ""))
+    assert a.failures[0].input() == "seed 4"
+    a.replay(0)
+    assert told_to(a, .Task) == "--json test app.counts --seeds 4:1 --engine native"
+}
+
+test "replay: one input passing isn't the test passing" {
+    let a = failed_app()
+    a.replay(0)
+    assert told_to(a, .Task) == "--json test --replay $TOKEN"
+    assert a.failures[0].state == "run"
+    finish(mut a, .Task, told("counts", "Complete", "", "", "null", ""))
+    assert a.failures[0].state == "pass"
+    assert a.tests[0].state == ""
+    // The next edit puts that in doubt.
+    a.docs[0].buf.select(Sel.point(Pos.at(6, 0)))
+    a.type_text("x")
+    assert a.failures[0].state == "old"
+    a.replay(0)
+    finish(mut a, .Task, told("counts", "Failed", "assertion_failed: 90 != 91", TOKEN, "0", ""))
+    assert a.failures[0].state == "fail" && a.tests[0].state == "fail"
+}
+
+test "replay: a passing run leaves other inputs open" {
+    let a = failed_app()
+    a.run_test("app.counts")
+    finish(mut a, .Task, told("counts", "Complete", "", "", "null", ""))
+    assert a.failures.len() == 1 && a.failures[0].state == "old"
+    // Without an input there is nothing to come back to.
+    a.run_test("app.plain")
+    finish(mut a, .Task, told("plain", "Failed", "blood failure: assert failed in app:app.plain (src/a.blood:27)\n3 != 4", "", "null", ""))
+    assert a.failures.len() == 2 && !a.failures[1].has_input()
+    a.run_test("app.plain")
+    finish(mut a, .Task, told("plain", "Complete", "", "", "null", ""))
+    assert a.failures.len() == 1
+}
+
+test "replay: a busy compiler is asked again" {
+    let a = cargo_app()
+    a.fuzz("app.counts")
+    finish(mut a, .Task, "{\"ok\":false,\"error\":\"query\"}")
+    assert a.task is .Some(t) && t.code is .None
+    a.reqs = []
+    a.tick(a.now + 700 * MS)
+    assert told_to(a, .Task) == "--json test --fuzz 5s app.counts"
+}
+
+const HISTORY: str = ",\"events\":9,\"history\":[{\"step\":1,\"kind\":\"Step\",\"symbol\":\"entry.report\"},{\"step\":2,\"kind\":\"Call\",\"symbol\":\"app:app.counts\"},{\"step\":3,\"kind\":\"Step\",\"symbol\":\"app:app.counts\"},{\"step\":4,\"kind\":\"Call\",\"symbol\":\"app:app.load\"}]"
+
+/// The compiler's trace has arrived, and the copy is on its way.
+priv fn tracing_app() -> App {
+    let a = failed_app()
+    a.trace_failure(0)
+    assert told_to(a, .Trace) == "--json test --trace --replay $TOKEN"
+    finish(mut a, .Trace, told("counts", "Failed", "assertion_failed: 90 != 91", TOKEN, "0", HISTORY))
+    a
+}
+
+test "replay: a trace marks a copy and never the file" {
+    let a = tracing_app()
+    assert a.traced is .Some(t) && t.calls == [("app.counts", 2u64), ("app.load", 1u64)]
+    assert told_to(a, .Retrace).ends_with("--engine native app.counts")
+    let l = rehearsed(a)
+    assert l.len() == split_lines(CARGO).len()
+    assert l[5] == "fn load(crates: Vec<u64>, way: Way) -> u64 { let _ = dbg(\"vein:5:crates = $$crates\")"
+    assert l[6].contains("let _ = dbg(\"vein:6:\"); let sum: u64 = 0; let _ = dbg(\"vein:6:sum = $$sum\")")
+    assert l[7].contains("c = $$c") && l[7].contains("sum = $$sum")
+    assert l[10] == "        .Up => { let _ = dbg(\"vein:10:\"); sum }"
+    // `Odd` has no text to show, and neither has a `Way`.
+    assert !l[8].contains("$$odd") && !l[5].contains("$$way")
+    assert l[11].ends_with(".Down => { let _ = dbg(\"vein:11:\")")
+    // The input is part of the code, on the line the parameters were on.
+    assert l[20].contains("let seed: u64 = 0; let t = std.Tape.replaying([90])") && !l[20].contains("(seed")
+    // What the test doesn't call stays as it is.
+    assert l[18] == "fn idle() -> u64 { 3 }"
+    assert a.docs[0].buf.text() == CARGO
+}
+
+test "replay: values that can't be shown are left out" {
+    let a = tracing_app()
+    let line = rehearsed(a)[6]
+    let col = ((try line.find("sum = $$sum")).ok() ?? 0) + 1
+    a.reqs = []
+    finish(mut a, .Retrace, "{\"choices\":[{\"name\":\"app.counts\",\"refusal\":\"no\"}],\"refusals\":[{\"name\":\"app.counts\",\"why\":${q("[check] rejected trait_impl: no impl of `std.Show` for `app.Odd` (app.load) at src/a.blood:7:$col (expr 5)\n --> src/a.blood:7:$col\n")}}]}")
+    let l = rehearsed(a)
+    assert !l[6].contains("$$sum") && l[6].contains("vein:6:")
+    assert !l[7].contains("$$sum") && l[7].contains("$$c")
+    assert l[5].contains("$$crates")
+}
+
+const RUN: str = "src/a.blood:22: vein:21:\nsrc/a.blood:22: vein:21:n = 90\nsrc/a.blood:23: vein:22:\nsrc/a.blood:6: vein:5:\nsrc/a.blood:6: vein:5:crates = [90, 1]\nsrc/a.blood:8: vein:7:\nsrc/a.blood:8: vein:7:c = 90\nsrc/a.blood:8: vein:7:sum = 90\nsrc/a.blood:8: vein:7:\nsrc/a.blood:8: vein:7:sum = 91\nblood failure: assert failed in app:app.counts (src/a.blood:23)\n90 != 91\n"
+
+test "replay: the lines that ran, with their values and the end" {
+    let a = tracing_app()
+    finish(mut a, .Retrace, told("counts", "Failed", RUN, "", "null", ""))
+    let .Some(t) = a.traced.clone() else { assert false; return }
+    assert t.state == "done"
+    assert t.ran.len() == 5
+    assert t.ran[0] == Ran { path: "/p/src/a.blood", line: 21, said: ["n = 90"] }
+    assert t.end is .Some(e) && e.line == 22 && e.said[0] == "assert failed: 90 != 91"
+    let i = t.seen.find_index({ s => s.line == 7 }) ?? 0
+    assert t.seen[i].times == 2 && t.seen[i].said == "sum = 91"
+    // The panel has a row for each, and the last one is the failure.
+    let rows = a.test_lines()
+    assert rows.contains(TestLine.Ran(5)) && !rows.contains(TestLine.Ran(6))
+    // What the agent gets has all of it.
+    let said = a.report_of(a.failures[0])
+    assert said.contains("Input: draws 90\n") && said.contains("blood test again")
+    assert said.contains("src/a.blood:22  let n = t.pick(100)    // n = 90\n")
+    assert said.contains("src/a.blood:23  assert load([n, 1], .Up) == n + 1    // assert failed: 90 != 91\n")
+    // After an edit the lines in the file are other lines.
+    a.type_text("x")
+    assert a.traced is .Some(u) && u.seen.is_empty() && !u.ran.is_empty()
+}
+
+test "replay: a long run keeps its end" {
+    let out = "src/a.blood:1: vein:1:\n".repeat(9000)
+    let (ran, more) = read_ran("${out}src/a.blood:2: vein:2:n = 1\n", "/p")
+    assert ran.len() == 400 && ran[399].line == 2 && more > 8000
+}
+
+test "replay: an input becomes a test" {
+    let a = failed_app()
+    a.keep_failure(0)
+    let text = a.docs[0].buf.text()
+    assert text.contains("}\n\n/// Failure Replay found this input. It once failed with `assert failed: 90 != 91`.\ntest \"counts, draws 90\" {\n    let t = std.Tape.replaying([90])\n    let n = t.pick(100)\n    assert load([n, 1], .Up) == n + 1\n}\n\ntest \"seeded\"")
+    // Once is enough.
+    a.keep_failure(0)
+    assert a.docs[0].buf.text() == text
+    assert a.docs[0].buf.undo()
+    assert a.docs[0].buf.text() == CARGO
+    let f = Failure { name: "app.seeded", path: "/p/src/a.blood", token: "bt1_10_app.seeded_5" }
+    assert kept_test(split_lines(CARGO), f) is .Some((_, said)) && said.contains("test \"seeded, seed 5\" {\n    let seed: u64 = 5\n    assert seed < 5\n}\n")
+    let g = Failure { name: "app.counts", path: "/p/src/a.blood", seed: .Some(4) }
+    assert kept_test(split_lines(CARGO), g) is .Some((_, said)) && said.contains("let t = std.tape.fresh(4)\n")
+    assert kept_test(split_lines(CARGO), Failure { name: "app.plain", path: "" }) is .None
+}
+
+test "replay: a file that isn't open is opened to keep a test in it" {
+    let a = failed_app()
+    a.docs.clear()
+    a.cur = .None
+    a.keep_failure(0)
+    a.on_ev(.File { path: "/p/src/a.blood", text: CARGO, stamp: 1, why: .Open })
+    assert a.docs[0].buf.text().contains("test \"counts, draws 90\"")
+}
+
+test "replay: a loop on one line shows its last rounds" {
+    let out = ""
+    for i in 0..50 { out.push("src/a.blood:8: vein:7:n = $i\n") }
+    let (ran, _) = read_ran("src/a.blood:8: vein:7:\n$out", "/p")
+    assert ran.len() == 1 && ran[0].cut
+    assert ran[0].values().starts_with("… n = 42, ") && ran[0].values().ends_with("n = 49")
+}
+
+test "replay: a value of many lines isn't the reason" {
+    let a = tracing_app()
+    finish(mut a, .Retrace, told("counts", "Failed", "src/a.blood:22: vein:21:\nsrc/a.blood:22: vein:21:n = one\n  two\nblood failure: assert failed in app:app.counts (src/a.blood:23)\n90 != 91\n", "", "null", ""))
+    assert a.traced is .Some(t) && t.ran[0].said == ["n = one two"] && t.end is .Some(e) && e.said == ["assert failed: 90 != 91"]
+}

@@ -117,38 +117,6 @@ priv fn App.paint_output(a: App, mut c: Canvas, at: ui.Rect) {
     c.scrollbar(t, at, .Panel, content, off)
 }
 
-priv fn App.paint_tests(a: App, mut c: Canvas, at: ui.Rect) {
-    let t = a.theme
-    if a.tests.is_empty() { a.empty_note(mut c, at, "This project has no tests yet"); return }
-    let h: f32 = 25.0
-    let rows: Vec<(u64, u64)> = []
-    // Kind 0 a file, 1 a test, 2 and up a line of why it failed.
-    let last = ""
-    for i in 0..a.tests.len() {
-        if a.tests[i].path != last { rows.push((0, i)); last = a.tests[i].path.clone() }
-        rows.push((1, i))
-        if a.tests[i].state == "fail" { let n = split_lines(a.tests[i].note).len(); for k in 0..if n < 8 { n } else { 8 } { rows.push((2 + k, i)) } }
-    }
-    let content = rows.len().to_f32() * h + 8.0
-    let off = a.offset(.Panel, content, at.h)
-    for k in 0..rows.len() {
-        let y = at.y + k.to_f32() * h - off
-        if y < at.y - h || y > at.y + at.h { continue }
-        let (kind, i) = rows[k]
-        let r = a.tests[i]
-        if kind == 0 { c.mark(t, rect(at.x + 12.0, y, 16.0, h), "drop.fill"); let _ = c.label(rect(at.x + 33.0, y, at.w, h), a.short(r.path), T_UI_M, t.dim); continue }
-        if kind > 1 { let _ = c.label(rect(at.x + 58.0, y, at.w - 80.0, h), split_lines(r.note)[kind - 2], Type { face: ui.FACE_MONO, pt: 11.0 }, t.bad); continue }
-        let box = rect(at.x + 28.0, y, at.w - 40.0, h)
-        let hot = c.hit(box, .At { path: r.path.clone(), line: r.line, col: 0 })
-        if hot { c.fill(box, t.hover, 5.0) }
-        let (icon, ink) = match r.state { "pass" => ("checkmark.circle.fill", t.good), "fail" => ("xmark.circle.fill", t.bad), "run" => ("circle.dotted", t.warn), _ => ("circle", t.faint) }
-        c.icon(rect(at.x + 33.0, y, 16.0, h), icon, 11.0, ink)
-        let _ = c.label(rect(at.x + 56.0, y, at.w - 110.0, h), r.name, T_UI, t.text)
-        c.tool(t, rect(at.x + at.w - 44.0, y + 2.0, 22.0, 21.0), "play", .RunTest(r.name.clone()), false)
-    }
-    c.scrollbar(t, at, .Panel, content, off)
-}
-
 priv fn App.paint_terminal(a: App, mut c: Canvas, at: ui.Rect) {
     let t = a.theme
     let _ = c.hit(at, .Grab(.Term), .Beam)

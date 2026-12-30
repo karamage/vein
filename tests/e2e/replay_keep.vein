@@ -1,0 +1,41 @@
+# A failing input made into a test, and the fix it was for.
+wait 900
+open src/voyage.blood 1 1
+key ⌘↓
+key ⏎
+type fn load(crates: Vec<u64>) -> u64 {
+key ⏎
+type let sum: u64 = 0
+key ⏎
+type for c in crates { sum += c }
+key ⏎
+type if sum > 90 { 90 } else { sum }
+key ⌘↓
+key ⏎
+type test "every crate counts" (seed: u64, mut t: std.Tape) {
+key ⏎
+type let n = t.pick(100)
+key ⏎
+type assert load([n, 1]) == n + 1
+key ⌘S
+wait 900
+cmd Fuzz Test at Caret
+wait 500
+expect draws 90
+cmd Keep Failing Input as Test
+expect test "every crate counts, draws 90" {
+expect let t = std.Tape.replaying([90])
+expect The input is a test now
+open src/voyage.blood 39 1
+key ⇧⌘→
+type sum
+key ⌘S
+wait 500
+key ⌥⌘R
+wait 500
+expect This input passes now
+expect passes now
+key ⌘U
+wait 500
+expect Passed
+shot @OUT/replay_fixed.png

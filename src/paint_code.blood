@@ -247,7 +247,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
             let room = e.x + e.w - at - 24.0
             if room > 80.0 { right = at + c.label(rect(at, y, room, lh), first_line(x.text), Type { face: FACE_MONO_ITALIC, pt: pt - 1.0 }, ink.with_alpha(0.85)) }
         }
-        if row.to == line.len() { let at = right + a.cell * 3.0; at = a.paint_marks(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh); a.paint_copies(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh) }
+        if row.to == line.len() { let at = right + a.cell * 3.0; at = a.paint_ran(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh); at = a.paint_marks(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh); a.paint_copies(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh) }
         for k in 0..sels.len() {
             let s = sels[k]
             let p = if !block { s.caret } else if k + 1 == sels.len() { caret } else { caret_cell(d.buf, s) }
@@ -350,14 +350,29 @@ priv fn App.paint_lens(a: App, mut c: Canvas, ix: u64, line: u64, x: f32, y: f32
         label = "Run test"
         if decl_of(text) is .Some((_, name)) && a.tests.find_index({ r => r.path == a.docs[ix].path && r.line == line }) is .Some(k) {
             act = .RunTest(a.tests[k].name.clone())
-            match a.tests[k].state { "pass" => { note = "Passed"; ink = t.good }, "fail" => { note = "Failed: ${first_line(a.tests[k].note)}"; ink = t.bad }, "run" => { note = "Running…"; ink = t.warn }, _ => () }
+            match a.tests[k].state { "pass" => { note = "Passed"; ink = t.good }, "fail" => { note = "Failed: ${first_line(why_of(a.tests[k].note))}"; ink = t.bad }, "run" => { note = "Running…"; ink = t.warn }, _ => () }
         }
     }
     let w = c.width(label, T_SMALL) + 16.0
-    let hot = c.hit(rect(x, y, w, lh), act)
+    let hot = c.hit(rect(x, y, w, lh), act.clone())
     c.icon(rect(x - 1.0, y + 1.0, 12.0, lh), "play.fill", 7.0, if hot { t.text } else { t.dim })
     let _ = c.label(rect(x + 14.0, y + 1.0, w, lh), label, T_SMALL, if hot { t.text } else { t.dim })
-    if !note.is_empty() { let _ = c.label(rect(x + w + 10.0, y + 1.0, 500.0, lh), note, T_SMALL, ink) }
+    let at = x + w + 10.0
+    if act is .RunTest(name) {
+        let more: Vec<(str, Act)> = []
+        if !test_params(text).is_empty() { more.push(("Fuzz", Act.Fuzz(name.clone()))) }
+        if a.failure_of(name) is .Some(i) {
+            if a.failures[i].has_input() { more.push(("Replay", Act.Replay(i))) }
+            more.push(("Trace", Act.TraceFailure(i)))
+        }
+        for (what, does) in more {
+            let ww = c.width(what, T_SMALL)
+            let over = c.hit(rect(at, y, ww, lh), does.clone())
+            let _ = c.label(rect(at, y + 1.0, ww + 2.0, lh), what, T_SMALL, if over { t.text } else { t.dim })
+            at += ww + 14.0
+        }
+    }
+    if !note.is_empty() { let _ = c.label(rect(at, y + 1.0, 500.0, lh), note, T_SMALL, ink) }
 }
 
 /// The declaration the top of the view is inside of stays visible above it.

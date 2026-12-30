@@ -1,0 +1,40 @@
+# A failing input found by fuzzing: run again, and followed line by line.
+wait 900
+open src/voyage.blood 1 1
+key ⌘↓
+key ⏎
+type fn load(crates: Vec<u64>) -> u64 {
+key ⏎
+type let sum: u64 = 0
+key ⏎
+type for c in crates { sum += c }
+key ⏎
+type if sum > 90 { 90 } else { sum }
+key ⌘↓
+key ⏎
+type test "every crate counts" (seed: u64, mut t: std.Tape) {
+key ⏎
+type let n = t.pick(100)
+key ⏎
+type assert load([n, 1]) == n + 1
+key ⌘S
+wait 900
+expect Run test
+expect Fuzz
+cmd Fuzz Test at Caret
+wait 500
+expect draws 90
+expect assert failed: 90 != 91
+expect Keep as Test
+shot @OUT/replay_found.png
+key ⌥⌘T
+wait 900
+expect lines ran
+expect events in the compiler's trace
+expect ▸ n = 90
+expect sum = 90, c = 1, sum = 91
+expect ▸ assert failed: 90 != 91
+shot @OUT/replay_trace.png
+key ⌥⌘R
+wait 500
+expect It still fails: assert failed: 90 != 91

@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Unit tests, then whole sessions in a hidden window: each script in tests/e2e plays on its own copy
-# of tests/sample, with a stand-in for the AI. Everything runs side by side. Usage: scripts/test.sh
+# of tests/sample, with a stand-in for the AI. As many run side by side as there are cores: with more,
+# the compiler gets too slow for the minute each script has. Usage: scripts/test.sh
 cd "${0:A:h}/.."
 root=$PWD
 [ -x .toolchain/blood ] && export PATH=$PWD/.toolchain:$PATH
@@ -9,7 +10,9 @@ blood test > $tmp/unit.log 2>&1 &
 unit=$!
 blood build --dev -o build/vein-test || { wait $unit; echo "logs in $tmp"; exit 1; }
 typeset -A jobs_of
+cores=$(sysctl -n hw.ncpu)
 for s in tests/e2e/*.vein; do
+  while running=(${(M)jobstates:#running*}); (( $#running >= cores )); do sleep 0.1; done
   name=${s:t:r}
   mkdir -p $tmp/$name/home
   cp -R tests/sample $tmp/$name/orbit

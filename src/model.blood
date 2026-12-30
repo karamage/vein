@@ -6,11 +6,11 @@ namespace vein
 
 /// Which conversation with a child process something belongs to.
 @derive(Copy, Eq)
-pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf }
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf, Trace, Retrace }
 
 /// Why a file was read.
 @derive(Copy, Eq)
-pub enum ReadFor { Open, Reload, Settings, Session, Tool }
+pub enum ReadFor { Open, Reload, Settings, Session, Failures, Tool }
 
 pub enum Req {
     Read { path: str, why: ReadFor }
@@ -24,6 +24,9 @@ pub enum Req {
     /// A file tool of Vein's own agent.
     Tool { name: str, input: std.json.Value }
     Start { job: Job, argv: Vec<str>, cwd: str, input: str, keep_open: bool }
+    /// Runs a command in a copy of the project, with `files` in place of the ones they are named after.
+    /// The project itself stays as it is.
+    Rehearse { job: Job, files: Vec<Saved>, argv: Vec<str> }
     Send { job: Job, text: str }
     Stop { job: Job }
     TermStart { rows: u64, cols: u64 }
@@ -214,6 +217,15 @@ pub enum Act {
     ExpandDelta { zone: Region, i: u64 }
     Review(Site)
     RunTest(str)
+    /// Looks for an input a test fails on.
+    Fuzz(str)
+    /// What can be done with a failure that was found, by its place in the list.
+    Replay(u64)
+    TraceFailure(u64)
+    KeepFailure(u64)
+    FixFailure(u64)
+    DropFailure(u64)
+    CloseTrace
     Stage(str)
     Unstage(str)
     Discard(str)
@@ -325,10 +337,14 @@ pub struct TestRow {
     /// `""` not run yet, else `pass`, `fail`, `run`.
     pub state: str
     pub note: str
+    /// The command line that runs a failed case again.
+    pub rerun: str = ""
+    /// Whether it has an input to vary.
+    pub takes: bool = false
 }
 
 @derive(Copy, Eq)
-pub enum TaskKind { Run, Build, Check, Test, Lint }
+pub enum TaskKind { Run, Build, Check, Test, Lint, Fuzz, Replay }
 
 pub struct Task {
     pub kind: TaskKind
@@ -339,6 +355,9 @@ pub struct Task {
     pub lines: Vec<str> = []
     pub tail: std.bytes.Bytes = std.bytes.Bytes.new()
     pub err_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub args: Vec<str> = []
+    /// How often the compiler was too busy to answer.
+    pub turned: u64 = 0
 }
 
 // --- the agent -------------------------------------------------------------------------------------------
@@ -580,6 +599,11 @@ pub struct App {
     pub diags: Vec<Diag> = []
     pub task: Option<Task> = .None
     pub tests: Vec<TestRow> = []
+    /// Inputs that tests failed on, the latest last, and the run of one of them line by line.
+    pub failures: Vec<Failure> = []
+    pub traced: Option<Traced> = .None
+    /// Becomes a test as soon as its file is open.
+    pub keep_next: Option<Failure> = .None
     pub compiler: str = ""
 
     pub branch: str = ""
@@ -627,6 +651,7 @@ pub struct Timers {
     pub sight: u64 = 0
     pub copies: u64 = 0
     pub maps: u64 = 0
+    pub retry: u64 = 0
     pub search: u64 = 0
     pub complete: u64 = 0
     pub ghost: u64 = 0

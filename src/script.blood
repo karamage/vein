@@ -96,7 +96,7 @@ pub fn Script.play(mut s: Script, mut a: App, busy: bool) -> bool needs { std.sy
 
 /// Something is still to come, though nothing runs at this moment: between two questions to the
 /// compiler, or two steps of the agent.
-pub fn App.unsettled(a: App) -> bool { a.chat.busy || !a.reqs.is_empty() || a.timers.maps != 0 || a.effects.waiting > 0 || a.timers.copies != 0 }
+pub fn App.unsettled(a: App) -> bool { a.chat.busy || !a.reqs.is_empty() || a.timers.maps != 0 || a.timers.retry != 0 || a.effects.waiting > 0 || a.timers.copies != 0 }
 
 pub fn Script.failures(s: Script) -> u64 { s.failed }
 

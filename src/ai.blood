@@ -497,7 +497,7 @@ priv fn App.on_verify_tests(mut a: App, out: str) {
         return
     }
     let said = ""
-    for f in failed { said.push("${f.name} (${f.path}):\n${f.note}\n\n") }
+    for f in failed { said.push("${f.name} (${f.path}):\n${f.note}\n${if f.rerun.is_empty() { "" } else { "Run it again: ${f.rerun}\n" }}\n") }
     a.send_back("${failed.len()} of ${rows.len()} tests fail", "It compiles, but these tests fail after your change:\n\n${said}Fix the code, or the test if the test is what's wrong.")
 }
 

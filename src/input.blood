@@ -432,8 +432,12 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .Build => a.start_task(.Build, "blood build", ["build"])
         .Check => a.start_task(.Check, "blood check", ["check"])
         .Test => { for i in 0..a.tests.len() { a.tests[i].state = "run" }; a.start_task(.Test, "blood test", ["--json", "test"]) }
+        .Replay | .Trace | .KeepInput => match a.failure_here() {
+            .Some(i) => match cmd { .Replay => a.replay(i), .Trace => a.trace_failure(i), _ => a.keep_failure(i) }
+            .None => a.say("No test has failed yet")
+        }
         .Lint => a.start_task(.Lint, "blood lint", ["--json", "lint"])
-        .Stop => if a.task is .Some(t) && t.code is .None { a.ask_for(.Stop { job: .Task }); let u = t.clone(); u.code = .Some(130); u.took = a.now - u.started; a.task = .Some(u) } else { a.stop_agent() }
+        .Stop => if a.task is .Some(t) && t.code is .None { a.ask_for(.Stop { job: .Task }); let u = t.clone(); u.code = .Some(130); u.took = a.now - u.started; a.task = .Some(u); a.tests_stopped() } else if a.tracing() { a.close_trace() } else { a.stop_agent() }
         .Ask => a.open_ask()
         .NewChat => { a.stop_agent(); a.chat = Chat { edits: a.chat.edits }; a.chat_open = true; a.focus = .Chat }
         .AddToChat => { let _ = a.mention_selection(); a.chat_open = true; a.focus = .Chat }
@@ -493,6 +497,7 @@ priv fn App.run_on(mut a: App, ix: u64, cmd: Cmd) {
             while l > 0 { l -= 1; if a.docs[ix].buf.lines[l].starts_with("test \"") { a.run_test_at(ix, l); return } }
             a.say("There is no test above the caret")
         }
+        .FuzzHere => match a.test_above(ix, p.line) { .Some(name) => a.fuzz(name), .None => a.say("There is no test above the caret") }
         .FixProblem => {
             let near = a.docs[ix].diags.find_index({ d => d.from.line == p.line })
             if near is .None { near = a.docs[ix].diags.find_index({ d => d.severity is .Error }) }
@@ -679,6 +684,13 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         }
         .DropFile(p) => a.restore(p)
         .RunTest(name) => a.run_test(name)
+        .Fuzz(name) => a.fuzz(name)
+        .Replay(i) => a.replay(i)
+        .TraceFailure(i) => a.trace_failure(i)
+        .KeepFailure(i) => a.keep_failure(i)
+        .FixFailure(i) => a.fix_failure(i)
+        .DropFailure(i) => a.drop_failure(i)
+        .CloseTrace => a.close_trace()
         .Stage(p) => a.git(["add", "--", p])
         .Unstage(p) => a.git(["restore", "--staged", "--", p])
         .Discard(p) => {

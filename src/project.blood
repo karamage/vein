@@ -113,7 +113,7 @@ pub fn parse_tests(out: str) -> Vec<TestRow> {
         let stop = sub_str(o, "stop")
         let refusal = sub_str(c, "refusal")
         let good = refusal.is_empty() && (stop == "Complete" || sub_bool(c, "cached"))
-        rows.push(TestRow { name: sub_str(c, "name"), path: sub_str(c, "path"), line: 0, state: if good { "pass" } else { "fail" }, note: if refusal.is_empty() { sub_str(o, "detail") } else { refusal } })
+        rows.push(TestRow { name: sub_str(c, "name"), path: sub_str(c, "path"), line: 0, state: if good { "pass" } else { "fail" }, note: if refusal.is_empty() { sub_str(o, "detail") } else { refusal }, rerun: sub_str(o, "rerun") })
     }
     rows
 }
@@ -178,7 +178,7 @@ pub fn scan_tests(path: str, lines: Vec<str>) -> Vec<TestRow> {
         if !l.starts_with("test \"") { continue }
         let end = (try l.find_from("\"", 6)).ok() ?? l.len()
         let name = l[6..end].clone()
-        out.push(TestRow { name: if ns.is_empty() { name } else { "$ns.$name" }, path: path.clone(), line: i, state: "", note: "" })
+        out.push(TestRow { name: if ns.is_empty() { name } else { "$ns.$name" }, path: path.clone(), line: i, state: "", note: "", takes: !test_params(l).is_empty() })
     }
     out
 }

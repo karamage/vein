@@ -1,0 +1,1161 @@
+/// Failure Replay: the inputs tests fail on. They can be looked for, kept, run again, followed line by
+/// line, and made into tests.
+///
+/// The compiler hands out a token for a failing input, and runs the test on it again. Its trace names the
+/// functions that ran but no lines, so for those a copy of the project gets a `dbg` in front of the
+/// statements, and the same input runs there.
+namespace vein
+
+@derive(Eq)
+pub struct Failure {
+    pub name: str
+    pub path: str
+    /// `bt1_…`, for the smallest input that was found.
+    pub token: str = ""
+    /// What a test that only runs natively has instead.
+    pub seed: Option<u64> = .None
+    pub why: str = ""
+    /// `fail` and `pass` are what the last run on this input said, `run` that one is under way, and `old`
+    /// that the test has changed or passed since.
+    pub state: str = "fail"
+    pub rerun: str = ""
+    /// How many choices the input had before the compiler made it smaller.
+    pub was: u64 = 0
+}
+
+/// Whether two are about the same input.
+priv fn Failure.same(x: Failure, y: Failure) -> bool { x.name == y.name && x.token == y.token && (!x.token.is_empty() || x.seed == y.seed) }
+
+/// Whether there is an input at all: a test without parameters just fails.
+pub fn Failure.has_input(f: Failure) -> bool { !f.token.is_empty() || f.seed is .Some(_) }
+
+/// The choices the test drew, if the token has them.
+pub fn Failure.draws(f: Failure) -> Vec<u64> { match tape_of(f.token) { .Some(r) => r.draws.clone(), .None => [] } }
+
+priv fn tape_of(token: str) -> Option<std.tape.Replay> { try std.tape.decode_token(token) }
+
+priv fn Failure.seeded(f: Failure) -> u64 { match tape_of(f.token) { .Some(r) => r.seed, .None => f.seed ?? 0 } }
+
+/// The input in words: `draws 7 0×4 20`, or `seed 5`.
+pub fn Failure.input(f: Failure) -> str {
+    if !f.has_input() { return "" }
+    let draws = f.draws()
+    if draws.is_empty() { return "seed ${f.seeded()}" }
+    let out = "draws"
+    let i: u64 = 0
+    while i < draws.len() {
+        let n: u64 = 1
+        while i + n < draws.len() && draws[i + n] == draws[i] { n += 1 }
+        out.push(if n > 2 { " ${draws[i]}×$n" } else { " ${draws[i]}" })
+        i += if n > 2 { n } else { 1 }
+    }
+    out
+}
+
+/// The command line below `blood` that runs the test on the input again.
+priv fn Failure.args(f: Failure) -> Vec<str> {
+    if !f.token.is_empty() { return ["--json", "test", "--replay", f.token.clone()] }
+    if f.seed is .Some(s) { return ["--json", "test", f.name.clone(), "--seeds", "$s:1", "--engine", "native"] }
+    ["--json", "test", f.name.clone()]
+}
+
+/// What went wrong, without the parts Vein shows elsewhere.
+pub fn why_of(detail: str) -> str {
+    let kept: Vec<str> = []
+    for l in detail.lines() {
+        if l.starts_with("backtrace:") { break }
+        if marked_line(l) is .None { kept.push(l.clone()) }
+    }
+    let said = std.text.join(kept, "\n").trim()
+    if said.starts_with("assertion_failed: ") { return "assert failed: ${said[18..]}" }
+    if said.starts_with("blood failure: ") { said = said[15..].clone() }
+    if said.starts_with("blood trap: ") { said = said[12..].clone() }
+    if (try said.find(" in ")) is .Ok(i) {
+        // `assert failed in app:app.name (src/a.blood:9)` and the two values below it.
+        let head = first_line(said)
+        let rest = said[head.len()..].trim()
+        if place_in(head) is .Some(_) {
+            if !rest.is_empty() { return "${said[0..i]}: $rest" }
+            // `bounds_check in app:app.name at src/a.blood:9: index 1 out of bounds for len 1`
+            if (try head.rfind(": ")) is .Ok(k) { return "${head[0..i]}: ${head[k + 2..]}" }
+        }
+    }
+    said
+}
+
+/// The failures in what `blood --json test` says.
+pub fn read_failures(v: std.json.Value, root: str) -> Vec<Failure> {
+    let out: Vec<Failure> = []
+    for c in list_of(sub(v, "choices")) {
+        let o = sub(c, "observation")
+        if !sub_str(c, "refusal").is_empty() || !o.is_object() || sub_str(o, "stop") == "Complete" || sub_bool(c, "cached") { continue }
+        let first = sub_str(o, "original")
+        let small = sub_str(o, "reduced")
+        let was = match tape_of(first) { .Some(r) => r.draws.len(), .None => 0 }
+        let token = if small.is_empty() { first } else { small }
+        let seed: Option<u64> = match o.get_view("seed") { .Some(x) => x.as_u64(), .None => .None }
+        out.push(Failure { name: sub_str(c, "name"), path: "$root/${sub_str(c, "path")}", token, seed, why: why_of(sub_str(o, "detail")), rerun: sub_str(o, "rerun"), was })
+    }
+    out
+}
+
+// --- the list ------------------------------------------------------------------------------------------------
+
+/// How many inputs are kept for one test.
+const INPUTS: u64 = 4
+
+pub fn App.failures_path(a: App) -> str { "${a.home}/.config/vein/failures-${a.root_id()}.json" }
+
+/// Takes in what a run of tests found.
+pub fn App.file_failures(mut a: App, v: std.json.Value, hunted: bool) {
+    let found = read_failures(v, a.root)
+    for c in list_of(sub(v, "choices")) {
+        let name = sub_str(c, "name")
+        if !sub_str(c, "refusal").is_empty() || found.any({ f => f.name == name }) { continue }
+        // It passes now, on the inputs of this run. Others may still fail.
+        a.failures.retain({ f => f.name != name || f.has_input() })
+        for i in 0..a.failures.len() { if a.failures[i].name == name && a.failures[i].state == "fail" { a.failures[i].state = "old" } }
+        if hunted { a.say("Nothing found in ${sub_num(sub(c, "observation"), "ran")} inputs") }
+    }
+    for f in found { a.add_failure(f.clone()) }
+    a.keep_failures()
+    if hunted && !found.is_empty() { a.scroll_to_failure(a.failures.len() - 1) }
+}
+
+priv fn App.add_failure(mut a: App, move f: Failure) {
+    let g = f.clone()
+    a.failures.retain({ x => !x.same(g) && (x.name != g.name || x.has_input()) })
+    let n: u64 = 0
+    for x in a.failures { if x.name == g.name { n += 1 } }
+    if n >= INPUTS {
+        let k = a.failures.find_index({ x => x.name == g.name && x.state == "pass" }) ?? a.failures.find_index({ x => x.name == g.name }) ?? 0
+        let _ = try a.failures.remove(k)
+    }
+    a.failures.push(f)
+}
+
+pub fn App.drop_failure(mut a: App, i: u64) {
+    if i >= a.failures.len() { return }
+    let f = a.failures[i].clone()
+    if a.traced is .Some(t) && t.of.same(f) { a.close_trace() }
+    let _ = try a.failures.remove(i)
+    a.keep_failures()
+}
+
+/// Inputs outlast the window: finding one again can take a while.
+priv fn App.keep_failures(mut a: App) {
+    if a.root.is_empty() { return }
+    let all: Vec<str> = []
+    for f in a.failures {
+        if !f.has_input() { continue }
+        let seed = match f.seed { .Some(s) => "$s", .None => "null" }
+        all.push("{\"test\":${q(f.name)},\"path\":${q(a.short(f.path))},\"token\":${q(f.token)},\"seed\":$seed,\"why\":${q(f.why)},\"state\":${q(if f.state == "run" { "old" } else { f.state })},\"rerun\":${q(f.rerun)},\"was\":${f.was}}")
+    }
+    a.ask_for(.Write { path: a.failures_path(), text: "[${std.text.join(all, ",")}]" })
+    a.stale = true
+}
+
+pub fn App.load_failures(mut a: App, text: str) {
+    for v in list_of(parse_json(text)) {
+        let seed: Option<u64> = match v.get_view("seed") { .Some(x) => x.as_u64(), .None => .None }
+        let f = Failure { name: sub_str(v, "test"), path: a.full(sub_str(v, "path")), token: sub_str(v, "token"), seed, why: sub_str(v, "why"), state: sub_str(v, "state"), rerun: sub_str(v, "rerun"), was: sub_num(v, "was") }
+        if !f.name.is_empty() && f.has_input() && !a.failures.any({ x => x.same(f) }) { a.failures.push(f) }
+    }
+}
+
+/// The failure a command is about: of the test around the caret, or else the latest.
+pub fn App.failure_here(a: App) -> Option<u64> {
+    if a.here() is .Some(ix) && a.docs[ix].path.ends_with(".blood") {
+        if a.test_above(ix, a.docs[ix].buf.caret().line) is .Some(name) { if a.failure_of(name) is .Some(i) { return .Some(i) } }
+    }
+    if a.failures.is_empty() { .None } else { .Some(a.failures.len() - 1) }
+}
+
+/// The latest of a test.
+pub fn App.failure_of(a: App, name: str) -> Option<u64> {
+    let i = a.failures.len()
+    while i > 0 { i -= 1; if a.failures[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The whole name of the test a line is in.
+pub fn App.test_above(a: App, ix: u64, line: u64) -> Option<str> {
+    let best: Option<str> = .None
+    for t in scan_tests(a.docs[ix].path, a.docs[ix].buf.lines) { if t.line <= line { best = .Some(t.name.clone()) } }
+    best
+}
+
+// --- looking for one, and running it again ---------------------------------------------------------------------
+
+/// How long Vein looks, and how many seeds it tries where only those can be varied.
+const HUNT: str = "5s"
+const SEEDS: str = "0:500"
+
+/// The parameters of a test as name and type.
+pub fn test_params(head: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Ok(quote) = try head.find("\"") else { return out }
+    let .Ok(end) = try head.find_from("\"", quote + 1) else { return out }
+    let rest = head[end + 1..].trim_start().clone()
+    if !rest.starts_with("(") { return out }
+    let close = (try rest.find(")")).ok() ?? rest.len()
+    for p in split_top(rest[1..close].clone()) {
+        let .Ok(k) = try p.find(":") else { continue }
+        let name = p[0..k].trim().clone()
+        if name.starts_with("mut ") { name = name[4..].trim() }
+        out.push((name, p[k + 1..].trim()))
+    }
+    out
+}
+
+priv fn is_tape(ty: str) -> bool { ty == "Tape" || ty == "std.Tape" }
+
+/// The first line of a test, from its open file or as saved.
+priv fn App.test_head(a: App, name: str) -> str {
+    let .Some(i) = a.tests.find_index({ t => t.name == name }) else { return "" }
+    let lines = a.text_of(a.tests[i].path)
+    for t in scan_tests(a.tests[i].path, lines) { if t.name == name { return lines[t.line].clone() } }
+    ""
+}
+
+priv fn App.text_of(a: App, path: str) -> Vec<str> {
+    if a.doc_at(path) is .Some(ix) { return a.docs[ix].buf.lines.clone() }
+    if a.sources.find_index({ s => s.path == path }) is .Some(i) { return split_lines(a.sources[i].text) }
+    []
+}
+
+pub fn App.fuzz(mut a: App, name: str) {
+    let params = test_params(a.test_head(name))
+    if params.is_empty() { a.say("This test has no input to vary. Give it `(seed: u64, mut t: std.Tape)`"); return }
+    if a.tests.find_index({ t => t.name == name }) is .Some(i) { a.tests[i].state = "run" }
+    if params.any({ p => is_tape(p.1) }) { a.start_task(.Fuzz, "fuzz $name", ["--json", "test", "--fuzz", HUNT.clone(), name.clone()]) } else { a.try_seeds(name) }
+}
+
+priv fn App.try_seeds(mut a: App, name: str) { a.start_task(.Fuzz, "seeds of $name", ["--json", "test", name.clone(), "--seeds", SEEDS.clone()]) }
+
+/// The compiler searches in its own machine, which can't reach files or the clock. Such a test still runs
+/// natively with one seed after another. True when that has begun.
+pub fn App.fuzz_instead(mut a: App, args: Vec<str>, out: str) -> bool {
+    if !args.contains("--fuzz") || !out.contains("host effects require native execution") { return false }
+    a.try_seeds(args[args.len() - 1].clone())
+    true
+}
+
+pub fn App.replay(mut a: App, i: u64) {
+    if i >= a.failures.len() { return }
+    let f = a.failures[i].clone()
+    if !f.has_input() { a.run_test(f.name); return }
+    a.start_task(.Replay, "replay ${f.name}, ${f.input()}", f.args())
+    a.failures[i].state = "run"
+    a.scroll_to_failure(i)
+}
+
+/// Whatever was running on an input won't tell any more.
+pub fn App.replay_stopped(mut a: App) { for i in 0..a.failures.len() { if a.failures[i].state == "run" { a.failures[i].state = "old" } } }
+
+pub fn App.tests_stopped(mut a: App) {
+    a.replay_stopped()
+    for i in 0..a.tests.len() { if a.tests[i].state == "run" { a.tests[i].state = "" } }
+}
+
+/// What came of one input says nothing about the test as a whole unless it failed.
+pub fn App.on_replayed(mut a: App, args: Vec<str>, v: std.json.Value) {
+    let .Some(i) = a.failures.find_index({ f => f.args() == args }) else { return }
+    let all = list_of(sub(v, "choices"))
+    let found = read_failures(v, a.root)
+    let row = a.tests.find_index({ t => t.name == a.failures[i].name })
+    if !found.is_empty() {
+        a.failures[i].state = "fail"
+        a.failures[i].why = found[0].why.clone()
+        if row is .Some(k) { a.tests[k].state = "fail"; a.tests[k].note = found[0].why.clone(); a.tests[k].rerun = a.failures[i].rerun.clone() }
+        a.say("It still fails: ${first_line(found[0].why)}")
+    } else if !all.is_empty() && sub_str(all[0], "refusal").is_empty() {
+        a.failures[i].state = "pass"
+        if row is .Some(k) && a.tests[k].state == "fail" { a.tests[k].state = ""; a.tests[k].note = "" }
+        a.say("This input passes now")
+    } else {
+        a.failures[i].state = "old"
+        // A token names its test, so it doesn't outlive a new name.
+        if sub_str(v, "error") == "bad_operand" { a.say("There is no test for this input any more") } else if !all.is_empty() { a.say(first_line(sub_str(all[0], "refusal"))) }
+    }
+    a.keep_failures()
+}
+
+/// The compiler was busy with something else. Asks once more.
+pub fn App.try_again(mut a: App) {
+    if a.task is .Some(t) && t.code is .None && t.turned > 0 { let args = t.args.clone(); a.run_blood(.Task, args) }
+    if a.traced is .Some(t) && t.state == "again" { let f = t.of.clone(); let n = t.tries; a.start_trace(f, n) }
+}
+
+// --- a run, line by line -----------------------------------------------------------------------------------------
+
+/// One statement that ran, and the values it left behind.
+@derive(Eq)
+pub struct Ran {
+    pub path: str
+    pub line: u64
+    pub said: Vec<str>
+    /// Whether there were more, before these.
+    pub cut: bool = false
+}
+
+/// The values of a line. A loop on one line has some for every round.
+pub fn Ran.values(r: Ran) -> str { "${if r.cut { "… " } else { "" }}${std.text.join(r.said, ", ")}" }
+
+/// A line of an open file: how often it ran, and its values the last time.
+pub struct Seen {
+    pub path: str
+    pub line: u64
+    pub times: u64
+    pub said: str
+}
+
+pub struct Traced {
+    pub of: Failure
+    /// `run`, `again` while the compiler is busy, `done`, or `lost` when there is nothing to show.
+    pub state: str = "run"
+    pub note: str = ""
+    /// What the compiler's own trace has: how many events, and the functions they were in, one after another.
+    pub events: u64 = 0
+    pub calls: Vec<(str, u64)> = []
+    pub ran: Vec<Ran> = []
+    /// Where it failed, if the compiler says so.
+    pub end: Option<Ran> = .None
+    /// Lines that ran before the ones in `ran`.
+    pub more: u64 = 0
+    pub seen: Vec<Seen> = []
+    pub tries: u64 = 0
+    priv plan: Plan = Plan {}
+}
+
+/// Most values that are kept of one line, also the last ones.
+const ROUNDS: u64 = 8
+
+/// Most lines that are kept, the last ones.
+const KEPT: u64 = 400
+
+pub fn App.trace_failure(mut a: App, i: u64) {
+    if i >= a.failures.len() { return }
+    if a.tools.blood.is_empty() { a.say("The blood compiler wasn't found. See blood-lang.org to install it"); return }
+    a.save_all()
+    let f = a.failures[i].clone()
+    a.start_trace(f, 0)
+    a.panel_open = true
+    a.panel = .Tests
+    a.scroll_to_failure(i)
+}
+
+pub fn App.tracing(a: App) -> bool { a.traced is .Some(t) && (t.state == "run" || t.state == "again") }
+
+pub fn App.close_trace(mut a: App) {
+    if a.tracing() { a.ask_for(.Stop { job: .Trace }); a.ask_for(.Stop { job: .Retrace }) }
+    a.traced = .None
+    a.stale = true
+}
+
+priv fn App.start_trace(mut a: App, f: Failure, tries: u64) {
+    a.traced = .Some(Traced { of: f.clone(), tries })
+    let argv: Vec<str> = ["--json", "test", "--trace"]
+    if !f.token.is_empty() { argv.push("--replay"); argv.push(f.token.clone()) } else {
+        if f.seed is .Some(s) { argv.push("--seed"); argv.push("$s") }
+        argv.push(f.name.clone())
+    }
+    a.run_blood(.Trace, argv)
+    a.stale = true
+}
+
+priv fn App.trace_lost(mut a: App, note: str) {
+    if a.traced is .Some(old) { let t = old.clone(); t.state = "lost"; t.note = note.clone(); a.traced = .Some(t) }
+    a.stale = true
+}
+
+/// The compiler's own trace. Which functions ran is in it, and how it ended.
+pub fn App.on_trace(mut a: App, out: str, err: str) {
+    let .Some(old) = a.traced else { return }
+    let t = old.clone()
+    if turned_away(out) && t.tries < 5 { t.tries += 1; t.state = "again"; a.traced = .Some(t); a.timers.retry = a.after(600); return }
+    let v = parse_json(out)
+    let all = list_of(sub(v, "choices"))
+    if all.is_empty() {
+        a.trace_lost(if sub_str(v, "error") == "bad_operand" { "There is no test for this input any more" } else { first_line(refusal_of(v, err)) })
+        return
+    }
+    let o = sub(all[0], "observation")
+    if sub_str(o, "stop") == "Complete" { a.trace_lost("This input passes now, so there is nothing to follow"); return }
+    t.events = sub_num(o, "events")
+    t.calls = calls_of(list_of(sub(o, "history")))
+    let first: Vec<str> = []
+    for (name, _) in t.calls { if !first.contains(name) { first.push(name.clone()) } }
+    t.plan = a.plan_for(t.of, first)
+    if t.plan.spots.is_empty() { a.traced = .Some(t); a.trace_lost("The test isn't written in a way Vein can follow"); return }
+    t.tries = 0
+    a.traced = .Some(t)
+    a.rehearse()
+}
+
+priv fn refusal_of(v: std.json.Value, err: str) -> str {
+    for r in list_of(sub(v, "refusals")) { return sub_str(r, "why") }
+    if err.trim().is_empty() { "The compiler gave no answer" } else { err.trim() }
+}
+
+/// Runs of events in the same function, without the frame around the test.
+pub fn calls_of(history: Vec<std.json.Value>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for e in history {
+        let whole = sub_str(e, "symbol")
+        let .Ok(k) = try whole.find(":") else { continue }
+        let name = whole[k + 1..].clone()
+        let n = out.len()
+        if n > 0 && out[n - 1].0 == name { out[n - 1].1 += 1 } else { out.push((name, 1)) }
+    }
+    out
+}
+
+/// Sends the marked files off to run in a copy of the project.
+priv fn App.rehearse(mut a: App) {
+    let .Some(t) = a.traced else { return }
+    let files: Vec<Saved> = []
+    for s in t.plan.write() { files.push(Saved { path: a.short(s.path), text: s.text.clone() }) }
+    let argv: Vec<str> = [a.tools.blood.clone(), "--json", "test", "--timeout", "20", "--engine", "native", t.of.name.clone()]
+    a.ask_for(.Rehearse { job: .Retrace, files, argv })
+}
+
+pub fn App.on_retrace(mut a: App, out: str, err: str) {
+    let .Some(old) = a.traced else { return }
+    if old.state != "run" { return }
+    let t = old.clone()
+    if turned_away(out) && t.tries < 5 { t.tries += 1; a.traced = .Some(t); a.rehearse(); return }
+    let v = parse_json(out)
+    let all = list_of(sub(v, "choices"))
+    let o = if all.is_empty() { std.json.Value.Null } else { sub(all[0], "observation") }
+    if !o.is_object() {
+        let why = refusal_of(v, err)
+        // Not every value can be shown, and the odd statement can't have another in front of it.
+        t.tries += 1
+        if t.tries < 9 && t.plan.give_way(refusals_in(why), t.tries > 4) { a.traced = .Some(t); a.rehearse(); return }
+        a.trace_lost("The lines can't be followed here: ${first_line(why)}")
+        return
+    }
+    if sub_str(o, "stop") == "Complete" { a.trace_lost("It didn't fail when Vein followed it, so what it does may depend on more than its input"); return }
+    let (ran, more) = read_ran(sub_str(o, "detail"), a.root)
+    t.ran = ran
+    t.more = more
+    t.seen = seen_in(t.ran)
+    t.end = end_of_run(sub_str(o, "detail"), a.root)
+    if t.end is .Some(e) {
+        match t.seen.find_index({ s => s.line == e.line && s.path == e.path }) {
+            .Some(i) => if t.seen[i].said.is_empty() { t.seen[i].said = e.said[0].replace("\n", "  ") }
+            .None => ()
+        }
+    }
+    t.state = "done"
+    if t.ran.is_empty() { t.state = "lost"; t.note = "It failed before the first statement Vein can follow" }
+    a.traced = .Some(t)
+    a.stale = true
+}
+
+/// `src/a.blood:9: vein:9:n = 3`, as `dbg` prints a mark: the file, the line, and what was said.
+priv fn marked_line(l: str) -> Option<(str, u64, str)> {
+    let .Ok(i) = try l.find(": vein:") else { return .None }
+    let rest = l[i + 7..].clone()
+    let .Ok(k) = try rest.find(":") else { return .None }
+    let n: Option<u64> = try std.text.parse_u64(rest[0..k])
+    let .Some(at) = n else { return .None }
+    let .Ok(colon) = try l[0..i].rfind(":") else { return .None }
+    .Some((l[0..colon].clone(), at, rest[k + 1..].clone()))
+}
+
+/// What ran, out of everything the test printed, and how many lines came before that.
+pub fn read_ran(detail: str, root: str) -> (Vec<Ran>, u64) {
+    let lines = split_lines(detail)
+    let out: Vec<Ran> = []
+    let more: u64 = 0
+    // The end is what matters, and a loop can print a lot in front of it.
+    let from = if lines.len() > KEPT * 8 { lines.len() - KEPT * 8 } else { 0 }
+    let last = lines.len()
+    while last > from && !lines[last - 1].starts_with("blood failure: ") && !lines[last - 1].starts_with("blood trap: ") { last -= 1 }
+    for i in from..lines.len() {
+        let .Some((path, line, said)) = marked_line(lines[i]) else {
+            // A value of more than one line goes on, up to what is said about the failure.
+            if out.len() > 0 && i + 1 < last {
+                let k = out.len() - 1
+                let n = out[k].said.len()
+                if n > 0 && out[k].said[n - 1].len() < 200 { out[k].said[n - 1].push(" ${lines[i].trim()}") }
+            }
+            continue
+        }
+        let whole = "$root/$path"
+        let n = out.len()
+        if said.is_empty() || n == 0 || out[n - 1].line != line || out[n - 1].path != whole { out.push(Ran { path: whole, line, said: [] }) }
+        if !said.is_empty() { let k = out.len() - 1; out[k].said.push(said); if out[k].said.len() > ROUNDS { out[k].said.drop_front(1); out[k].cut = true } }
+    }
+    if from > 0 { more = from }
+    if out.len() > KEPT { more += out.len() - KEPT; out.drop_front(out.len() - KEPT) }
+    (out, more)
+}
+
+/// The place in `assert failed in app:app.name (src/a.blood:9)`, and what is said about it.
+priv fn end_of_run(detail: str, root: str) -> Option<Ran> {
+    let lines = split_lines(detail)
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if !(lines[i].starts_with("blood failure: ") || lines[i].starts_with("blood trap: ")) || marked_line(lines[i]) is .Some(_) { continue }
+        if place_in(lines[i]) is .Some((path, line, _, _, _)) { return .Some(Ran { path: "$root/$path", line, said: [why_of(std.text.join(lines[i..].to_vec(), "\n"))] }) }
+    }
+    .None
+}
+
+priv fn seen_in(ran: Vec<Ran>) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for r in ran {
+        let said = r.values()
+        match out.find_index({ s => s.line == r.line && s.path == r.path }) {
+            .Some(i) => { out[i].times += 1; if !said.is_empty() { out[i].said = said } }
+            .None => out.push(Seen { path: r.path.clone(), line: r.line, times: 1, said })
+        }
+    }
+    out
+}
+
+/// The file has changed, so its lines aren't the ones that ran.
+pub fn App.trace_outdated(mut a: App, path: str) {
+    for i in 0..a.failures.len() { if a.failures[i].path == path && a.failures[i].state == "pass" { a.failures[i].state = "old" } }
+    if a.traced is .Some(t) && t.seen.any({ s => s.path == path }) { let u = t.clone(); u.seen.retain({ s => s.path != path }); a.traced = .Some(u) }
+}
+
+// --- where the marks go ----------------------------------------------------------------------------------------
+
+/// One thing that is put into a line. Marks show a value, or that a line was reached when `name` is empty.
+priv struct Put {
+    file: u64
+    line: u64
+    col: u64
+    text: str
+    name: str
+    /// Which function it is in.
+    owner: u64
+    mark: bool = true
+    /// Whether the type is written down, and one that can be shown.
+    sure: bool = false
+}
+
+priv struct Plan {
+    files: Vec<Saved> = []
+    spots: Vec<Put> = []
+    /// The project's types that can't be shown.
+    hidden: Vec<str> = []
+    /// What functions return, by the last part of their name.
+    gives: Map<str, str> = Map.new()
+}
+
+const SHOWN: [str; 20] = ["str", "bool", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64", "Vec", "Option", "std", "usize", "isize", "char"]
+
+priv fn names_of_type(ty: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = ty
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = ty.skip_bytes(i, { c => is_word(c.to_u32()) })
+        if end > i { out.push(ty[i..end].clone()); i = end } else { i += 1 }
+    }
+    out
+}
+
+/// Notes the types in a file that have no `Show`.
+priv fn Plan.note_types(mut p: Plan, lines: Vec<str>) {
+    for i in 0..lines.len() {
+        let .Some((kind, name)) = decl_of(lines[i]) else { continue }
+        if kind != "struct" && kind != "enum" { continue }
+        let shown = false
+        let k = i
+        while k > 0 && (lines[k - 1].starts_with("@") || lines[k - 1].starts_with("///")) { k -= 1; if lines[k].starts_with("@derive") && names_of_type(lines[k]).contains("Show") { shown = true } }
+        if !shown { p.hidden.push(last_part(name)) }
+    }
+}
+
+priv fn Plan.hides(p: Plan, ty: str) -> bool { ty.contains("->") || names_of_type(ty).any({ w => p.hidden.contains(w) }) }
+
+/// The type of what a `let` binds, as far as its line tells.
+priv fn Plan.type_of(p: Plan, l: str) -> str {
+    let t = l.trim()
+    let .Ok(eq) = try t.find(" = ") else { return "" }
+    if (try t[0..eq].find(": ")) is .Ok(k) { return t[k + 2..eq].clone() }
+    let made = t[eq + 3..].clone()
+    if made.starts_with("move ") { made = made[5..].clone() }
+    let end = made.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })
+    let path = made[0..end].clone()
+    if p.hides(path) { return path }
+    // Only when nothing else happens to what the call returns.
+    if end < made.len() && made.byte(end) == '(' && made.ends_with(")") && balanced(made) { p.gives.get_cloned(last_part(path)) ?? "" } else { "" }
+}
+
+/// The return type in the first line of a function.
+priv fn returned(head: str) -> str {
+    let .Ok(k) = try head.rfind(") -> ") else { return "" }
+    let rest = head[k + 5..].clone()
+    for stop in [" needs ", " fails ", " from ", " {"] { if (try rest.find(stop)) is .Ok(i) { rest = rest[0..i].clone() } }
+    rest
+}
+
+/// The most functions that get marks.
+const FOLLOWED: u64 = 40
+
+priv struct Named { file: u64, line: u64, name: str }
+
+/// Marks the test and what it calls, as far as the names tell. `first` are known to have run.
+priv fn App.plan_for(a: App, f: Failure, first: Vec<str>) -> Plan {
+    let plan = Plan {}
+    let texts: Vec<Vec<str>> = []
+    let paths: Vec<str> = []
+    let known: Vec<Named> = []
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    let found: Option<(u64, u64)> = .None
+    for s in a.sources {
+        let lines = a.text_of(s.path)
+        let ns = namespace_of(lines)
+        let n = texts.len()
+        for i in 0..lines.len() {
+            if lines[i].starts_with("test \"") || !lines[i].contains("fn ") { continue }
+            let .Some((kind, name)) = decl_of(lines[i]) else { continue }
+            if kind != "fn" { continue }
+            let last = last_part(name)
+            let list = by_name.get_cloned(last) ?? []
+            list.push(known.len())
+            by_name.insert(last.clone(), list)
+            let back = returned(lines[i])
+            if plan.gives.get_cloned(last) is .Some(other) && other != back { back = "" }
+            plan.gives.insert(last, back)
+            known.push(Named { file: n, line: i, name: "$ns.$name" })
+        }
+        if s.path == f.path { for t in scan_tests(s.path, lines) { if t.name == f.name { found = .Some((n, t.line)) } } }
+        plan.note_types(lines)
+        texts.push(lines)
+        paths.push(s.path.clone())
+    }
+    let .Some((tf, tl)) = found else { return plan }
+    for i in 0..paths.len() { plan.files.push(Saved { path: paths[i].clone(), text: std.text.join(texts[i], "\n") }) }
+    if !plan.mark_function(texts[tf], tf, tl, 0) { return Plan {} }
+    plan.fix_input(texts[tf][tl], tf, tl, f)
+    let done: Vec<u64> = []
+    let queue: Vec<u64> = []
+    for name in first { if known.find_index({ k => k.name == name }) is .Some(k) { queue.push(k) } }
+    let next: Vec<u64> = called_in(code_of(texts[tf], tl), known, by_name)
+    let at: u64 = 0
+    while done.len() < FOLLOWED {
+        if at >= queue.len() { if next.is_empty() { break }; for k in next { queue.push(k) }; next = []; if at >= queue.len() { break } }
+        let k = queue[at]
+        at += 1
+        if done.contains(k) { continue }
+        done.push(k)
+        let _ = plan.mark_function(texts[known[k].file], known[k].file, known[k].line, done.len())
+        for c in called_in(code_of(texts[known[k].file], known[k].line), known, by_name) { if !done.contains(c) && !next.contains(c) { next.push(c) } }
+    }
+    plan
+}
+
+/// The project's functions that `code` may call. A name that many have says nothing.
+priv fn called_in(code: Vec<str>, known: Vec<Named>, by_name: Map<str, Vec<u64>>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in code {
+        let bytes: [u8] = l
+        for i in 0..bytes.len() {
+            if bytes[i] != '(' && bytes[i] != '<' { continue }
+            let from = l.rskip_bytes(i, { c => is_word(c.to_u32()) || c == '.' })
+            let said = l[from..i].clone()
+            if said.is_empty() { continue }
+            let list = by_name.get_cloned(last_part(said)) ?? []
+            let exact: Vec<u64> = []
+            for k in list { if known[k].name.ends_with(".$said") { exact.push(k) } }
+            let pick = if !exact.is_empty() { exact } else if said.contains(".") && list.len() <= 3 { list } else { continue }
+            for k in pick { if !out.contains(k) { out.push(k) } }
+        }
+    }
+    out
+}
+
+priv fn Plan.put(mut p: Plan, file: u64, line: u64, col: u64, name: str, at: u64, owner: u64, ty: str) {
+    if !name.is_empty() && p.hides(ty) { return }
+    let sure = !ty.is_empty() && !names_of_type(ty).any({ w => !has(SHOWN, w) })
+    let shown = if name.is_empty() { "" } else { "$name = $$$name" }
+    p.spots.push(Put { file, line, col, text: "let _ = dbg(\"vein:$at:$shown\")", name: name.clone(), owner, sure })
+}
+
+/// Puts marks into one function or test. False if its text can't be followed.
+priv fn Plan.mark_function(mut p: Plan, lines: Vec<str>, file: u64, from: u64, owner: u64) -> bool {
+    let code = code_of(lines, from)
+    let head = code[0].trim_end().clone()
+    if head.contains("extern ") { return false }
+    // All on one line.
+    if code.len() == 1 {
+        let start = (try head.find(if head.starts_with("test ") { "test " } else { "fn " })).ok() ?? 0
+        let (open, opens) = sig_end(head, start)
+        if !opens || head[open + 1..].trim() == "}" { return false }
+        let col = open + 1
+        p.put(file, from, col, "", from, owner, "")
+        for (n, ty) in shown_params(head) { p.put(file, from, col, n, from, owner, ty) }
+        return true
+    }
+    let .Some(b) = body_at(lines, from) else { return false }
+    if b.from != from { return false }
+    let known: Vec<str> = []
+    for (n, ty) in shown_params(head) { if !p.hides(ty) { known.push(n.clone()); p.put(file, from, code_end(b.code[0]), n, from, owner, ty) } }
+    for i in 1..b.code.len() - 1 {
+        let l = b.code[i]
+        let line = from + i
+        if !b.starts[i] {
+            // `pattern => value` in a match gets a block around the value.
+            if b.home[i].is_empty() { continue }
+            let opener = b.home[i][b.home[i].len() - 1] / WIDE
+            if !(brace_of(b.code[opener]) is .Match) { continue }
+            let .Ok(k) = try l.find(" => ") else { continue }
+            let end = code_end(l)
+            if l[0..end].ends_with(",") { end -= 1 }
+            let value = l[k + 4..end].clone()
+            // Inside of `match x {` there is no room for a statement.
+            if value.ends_with("{") { if value == "{" || value.starts_with("if ") { p.put(file, line, end, "", line, owner, "") }; continue }
+            if !balanced(l[k + 4..end]) || end <= k + 4 { continue }
+            p.spots.push(Put { file, line, col: k + 4, text: "{ let _ = dbg(\"vein:$line:\"); ", name: "", owner })
+            p.spots.push(Put { file, line, col: end, text: " }", name: "", owner, mark: false })
+            continue
+        }
+        p.put(file, line, indent_of(l), "", line, owner, "")
+        let t = l.trim().clone()
+        if t.starts_with("for ") && t.ends_with("{") {
+            let stop = (try t.find(" in ")).ok() ?? 4
+            for n in names_in(t[4..stop].clone()) { known.push(n.clone()); p.put(file, line, code_end(l), n, line, owner, "") }
+            continue
+        }
+        let names: Vec<str> = []
+        let ty = ""
+        if t.starts_with("for ") && t.ends_with("}") {
+            // The whole loop on one line: what goes round, and what its only statement changes.
+            let open = (try l.find(" {")).ok() ?? 0
+            let stop = (try t.find(" in ")).ok() ?? 4
+            if open == 0 || !balanced(l[open..code_end(l)]) { continue }
+            for n in names_in(t[4..stop].clone()) { p.put(file, line, open + 2, n, line, owner, "") }
+            let inner = l[open + 2..code_end(l) - 1].trim().clone()
+            let name = set_by(inner)
+            if known.contains(name) && !inner.contains(";") { p.put(file, line, code_end(l) - 1, name, line, owner, "") }
+            continue
+        }
+        if t.starts_with("let ") {
+            let one = let_name(l)
+            ty = p.type_of(l)
+            if p.hides(ty) || one == "_" { continue }
+            if !one.is_empty() { names.push(one) } else if t.starts_with("let (") { names = names_in(t[4..(try t.find(")")).ok() ?? 4].clone()) }
+            for n in names { known.push(n.clone()) }
+        } else {
+            let name = set_by(t)
+            if known.contains(name) { names.push(name) }
+        }
+        if names.is_empty() { continue }
+        let last = b.statement_end(i)
+        for n in names { p.put(file, from + last, code_end(b.code[last]), n, line, owner, ty) }
+    }
+    true
+}
+
+/// What a statement changes: `n` in `n += 1`, and `list` in `list.push(n)`.
+priv fn set_by(t: str) -> str {
+    let end = t.skip_bytes(0, { c => is_word(c.to_u32()) })
+    let rest = t[end..].clone()
+    let sets = rest.starts_with(" = ") || (rest.len() > 4 && rest.starts_with(" ") && rest[2..].starts_with("= ") && !rest.starts_with(" ==") && !rest.starts_with(" !=") && !rest.starts_with(" <=") && !rest.starts_with(" >="))
+    if sets || (rest.starts_with(".") && t.ends_with(")")) { t[0..end].clone() } else { "" }
+}
+
+priv fn code_end(l: str) -> u64 { l.trim_end().len() }
+
+priv fn balanced(s: str) -> bool {
+    let depth: i64 = 0
+    let bytes: [u8] = s
+    for c in bytes {
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' { depth -= 1; if depth < 0 { return false } }
+    }
+    depth == 0
+}
+
+/// The last line of the statement that begins on line `i`.
+priv fn Body.statement_end(b: Body, i: u64) -> u64 {
+    let last = i
+    for j in i + 1..b.code.len() {
+        if b.code[j].trim().is_empty() { continue }
+        if b.home[j].len() < b.home[i].len() || (b.starts[j] && b.home[j].len() == b.home[i].len()) { break }
+        last = j
+    }
+    last
+}
+
+/// The names a pattern of names binds.
+priv fn names_in(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("(", " ").replace(")", " ").replace(",", " ").split_whitespace() {
+        if w != "_" && w != "mut" && w != "move" && std.text.is_ascii_lower(w.byte(0)) && w.skip_bytes(0, { c => is_word(c.to_u32()) }) == w.len() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// The parameters of a function whose value is worth showing.
+priv fn shown_params(head: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if head.starts_with("test ") { return out }
+    let .Ok(open) = try head.find("(") else { return out }
+    let bytes: [u8] = head
+    let depth: u64 = 0
+    let close = open
+    for i in open..bytes.len() {
+        if bytes[i] == '(' { depth += 1 }
+        if bytes[i] == ')' { depth -= 1; if depth == 0 { close = i; break } }
+    }
+    for p in split_top(head[open + 1..close].clone()) {
+        let .Ok(k) = try p.find(":") else { continue }
+        for n in names_in(p[0..k].clone()) { out.push((n.clone(), p[k + 1..].trim())) }
+    }
+    out
+}
+
+/// Gives the test its input as the first thing it does. `dbg` keeps it out of the compiler's machine, and
+/// natively a token's choices can only come from the code.
+priv fn Plan.fix_input(mut p: Plan, head: str, file: u64, line: u64, f: Failure) {
+    let given = inputs(head, f)
+    if given.is_empty() { return }
+    let open = (try head.find("(")).ok() ?? 0
+    let quote = (try head.find_from("\"", 6)).ok() ?? 0
+    if open < quote { open = (try head.find_from("(", quote)).ok() ?? 0 }
+    let close = (try head.find_from(")", open)).ok() ?? open
+    let brace = (try head.find_from("{", close)).ok() ?? head.len()
+    // In front of the marks that are already there for the same column.
+    let all: Vec<Put> = [Put { file, line, col: brace + 1, text: std.text.join(given, "; "), name: "", owner: 0, mark: false }]
+    for s in p.spots { all.push(s.clone()) }
+    p.spots = all
+    let lines = split_lines(p.files[file].text)
+    lines[line] = "${head[0..open]}${" ".repeat(close + 1 - open)}${head[close + 1..]}"
+    p.files[file].text = std.text.join(lines, "\n")
+}
+
+/// The statements that stand in for a test's parameters.
+priv fn inputs(head: str, f: Failure) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, ty) in test_params(head) {
+        if is_tape(ty) {
+            let list = Vec.from_fn<str>(f.draws().len(), { i => "${f.draws()[i]}" })
+            // Without a token the test drew from its seed.
+            out.push(if f.token.is_empty() { "let $name = std.tape.fresh(${f.seeded()})" } else { "let $name = std.Tape.replaying([${std.text.join(list, ", ")}])" })
+        } else { out.push("let $name: $ty = ${f.seeded()}") }
+    }
+    out
+}
+
+/// The files with their marks in place. Lines keep their numbers.
+priv fn Plan.write(p: Plan) -> Vec<Saved> {
+    let out: Vec<Saved> = []
+    for i in 0..p.files.len() {
+        if !p.spots.any({ s => s.file == i }) { continue }
+        let lines = split_lines(p.files[i].text)
+        for l in 0..lines.len() { if p.spots.any({ s => s.file == i && s.line == l }) { lines[l] = p.line_of(i, l, lines[l]).0 } }
+        out.push(Saved { path: p.files[i].path.clone(), text: std.text.join(lines, "\n") })
+    }
+    out
+}
+
+/// A line with its marks, and where each of them came to stand.
+priv fn Plan.line_of(p: Plan, file: u64, line: u64, text: str) -> (str, Vec<(u64, u64, u64)>) {
+    let out = ""
+    let placed: Vec<(u64, u64, u64)> = []
+    let here: Vec<u64> = []
+    for i in 0..p.spots.len() { if p.spots[i].file == file && p.spots[i].line == line { here.push(i) } }
+    here.sort_by { x, y => if p.spots[x].col < p.spots[y].col { .Less } else if p.spots[x].col > p.spots[y].col { .Greater } else { x.cmp(y) } }
+    let at: u64 = 0
+    let last = std.u64.MAX
+    for i in here {
+        let s = p.spots[i]
+        out.push(text[at..s.col])
+        at = s.col
+        let from = out.len()
+        let arm = s.text.starts_with("{") || s.text == " }"
+        // Behind code it needs something in between, in front of code something after.
+        let after = placed.len() > 0 && text[s.col..].trim().is_empty() && out.ends_with(")") && text[at..s.col].is_empty() && s.col == last
+        last = s.col
+        let before = if after { "; " } else if arm || text[0..s.col].trim().is_empty() || text[0..s.col].trim_end().ends_with("{") { " " } else { "; " }
+        out.push(if arm { s.text.clone() } else if text[s.col..].trim().is_empty() { "$before${s.text}" } else { "$before${s.text}; " })
+        placed.push((i, from, out.len()))
+    }
+    out.push(text[at..])
+    (out, placed)
+}
+
+/// The refusals in the text of one, by place.
+pub fn refusals_in(why: str) -> Vec<Diag> {
+    let out: Vec<Diag> = []
+    let part = ""
+    for l in split_lines(why) {
+        if l.starts_with("[") && !part.is_empty() { if parse_refusal(part, "") is .Some(d) { out.push(d) }; part = "" }
+        part.push("$l\n")
+    }
+    if parse_refusal(part, "") is .Some(d) { out.push(d) }
+    out
+}
+
+/// Takes out the marks the compiler refuses. False when that changes nothing. It tells about them a few
+/// calls deep at a time, so with `enough` every value goes that isn't sure to be shown.
+priv fn Plan.give_way(mut p: Plan, all: Vec<Diag>, enough: bool) -> bool {
+    let bad: Vec<u64> = []
+    if enough { for k in 0..p.spots.len() { if !p.spots[k].name.is_empty() && !p.spots[k].sure { bad.push(k) } } }
+    for d in all {
+        let .Some(file) = p.files.find_index({ s => s.path.ends_with(d.path) }) else { continue }
+        let lines = split_lines(p.files[file].text)
+        if d.from.line >= lines.len() { continue }
+        let (_, placed) = p.line_of(file, d.from.line, lines[d.from.line])
+        let hit: Option<u64> = .None
+        for (i, from, to) in placed { if d.from.col >= from && d.from.col < to && p.spots[i].mark { hit = .Some(i) } }
+        if hit is .Some(i) {
+            let s = p.spots[i].clone()
+            // A value that can't be shown here can't be shown anywhere in the function.
+            for k in 0..p.spots.len() { if k == i || (!s.name.is_empty() && p.spots[k].owner == s.owner && p.spots[k].name == s.name && p.spots[k].file == s.file) { bad.push(k) } }
+            if s.text.starts_with("{") && i + 1 < p.spots.len() { bad.push(i + 1) }
+            continue
+        }
+        // The code around a mark is what suffers, so the function goes without.
+        let owner: Option<u64> = .None
+        for s in p.spots { if s.file == file && s.line <= d.from.line && s.owner > 0 { owner = .Some(s.owner) } }
+        if owner is .Some(o) { for k in 0..p.spots.len() { if p.spots[k].owner == o { bad.push(k) } } }
+    }
+    if bad.is_empty() { return false }
+    let kept: Vec<Put> = []
+    for k in 0..p.spots.len() { if !bad.contains(k) { kept.push(p.spots[k].clone()) } }
+    p.spots = kept
+    true
+}
+
+// --- what else can be done with one ------------------------------------------------------------------------------
+
+/// A test of its own for the input, and the line it goes in front of.
+pub fn kept_test(lines: Vec<str>, f: Failure) -> Option<(u64, str)> {
+    let .Some(k) = scan_tests("", lines).find_index({ t => t.name == f.name }) else { return .None }
+    let from = scan_tests("", lines)[k].line
+    let given = inputs(lines[from], f)
+    if given.is_empty() { return .None }
+    let code = code_of(lines, from)
+    let to = from + code.len() - 1
+    let quote = (try lines[from].find_from("\"", 6)).ok() ?? 6
+    let name = "${lines[from][6..quote]}, ${f.input()}"
+    if name.len() > quote - 6 + 50 { name = "${name[0..floor_at(name, quote - 6 + 48)]}…" }
+    if lines.any({ l => l.starts_with("test \"$name\"") }) { return .None }
+    let out = "\n/// Failure Replay found this input. It once failed with `${first_line(f.why).replace("`", "'")}`.\ntest \"$name\" {\n"
+    // Only what the test uses, so that nothing is left over.
+    let open = (try code[0].find_from("{", quote)).ok() ?? code[0].len()
+    let body = std.text.join(code, " ")[open..].clone()
+    let params = test_params(lines[from])
+    for i in 0..given.len() { if !word_hits(body, params[i].0).is_empty() { out.push("    ${given[i]}\n") } }
+    if code.len() == 1 {
+        let end = (try code[0].rfind("}")).ok() ?? code[0].len()
+        out.push("    ${lines[from][open + 1..end].trim()}\n")
+    } else {
+        for i in from + 1..to { out.push("${lines[i]}\n") }
+    }
+    .Some((to + 1, "$out}\n"))
+}
+
+pub fn App.keep_failure(mut a: App, i: u64) {
+    if i >= a.failures.len() { return }
+    let f = a.failures[i].clone()
+    if a.doc_at(f.path) is .Some(ix) { a.activate(ix); a.keep_in(ix, f); return }
+    a.keep_next = .Some(f.clone())
+    a.open_path(f.path, true)
+}
+
+/// Writes the test below the one that failed. It is an edit like any other, and can be undone.
+pub fn App.keep_in(mut a: App, ix: u64, f: Failure) {
+    let .Some((line, text)) = kept_test(a.docs[ix].buf.lines, f) else { a.say("There is already a test for this input, or no input to keep"); return }
+    let last = a.docs[ix].buf.lines.len()
+    a.docs[ix].buf.seal()
+    if line >= last { let e = a.docs[ix].buf.end(); a.docs[ix].buf.replace(e, e, "\n${text[0..text.len() - 1]}") } else { a.docs[ix].buf.replace(Pos.at(line, 0), Pos.at(line, 0), text) }
+    a.docs[ix].buf.select(Sel.point(Pos.at(line + 2, 0)))
+    a.edited(ix)
+    a.focus = .Editor
+    a.reveal = true
+    a.say("The input is a test now. It runs with the others once the file is saved")
+}
+
+/// Everything it takes to see the failure again, in words.
+pub fn App.report_of(a: App, f: Failure) -> str {
+    let out = "This test fails. Fix the code, or the test if the test is what's wrong.\n\n${f.name} in ${a.short(f.path)}\n${f.why}\n"
+    if f.has_input() { out.push("Input: ${f.input()}\n") }
+    if !f.rerun.is_empty() { out.push("Run it again on this input: ${f.rerun}\n") }
+    if a.traced is .Some(t) && t.of.same(f) && !t.ran.is_empty() {
+        out.push("\nThe lines it ran, up to the failure:\n")
+        let rows = t.ran.clone()
+        if t.end is .Some(e) { rows.push(e.clone()) }
+        let from = if rows.len() > 60 { rows.len() - 60 } else { 0 }
+        for i in from..rows.len() {
+            let r = rows[i]
+            out.push("${a.short(r.path)}:${r.line + 1}  ${a.line_text(r.path, r.line)}${if r.said.is_empty() { "" } else { "    // ${r.values().replace("\n", " ")}" }}\n")
+        }
+    }
+    out
+}
+
+/// A line of the project without its indentation.
+pub fn App.line_text(a: App, path: str, line: u64) -> str {
+    if a.doc_at(path) is .Some(ix) { return if line < a.docs[ix].buf.lines.len() { a.docs[ix].buf.lines[line].trim() } else { "" } }
+    if a.sources.find_index({ s => s.path == path }) is .Some(i) { let n: u64 = 0; for l in a.sources[i].text.lines() { if n == line { return l.trim() }; n += 1 } }
+    ""
+}
+
+pub fn App.fix_failure(mut a: App, i: u64) {
+    if i >= a.failures.len() { return }
+    let text = a.report_of(a.failures[i])
+    a.chat_open = true
+    a.chat.edits = true
+    a.chat.input = Buffer.new(text)
+    a.send_chat()
+}
+
+// --- drawing -------------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TestLine {
+    File(u64)
+    Test(u64)
+    /// A line of why the test failed.
+    Note(u64, u64)
+    Input(u64)
+    /// About the trace: what there is of it, a line that ran, a function the compiler names.
+    Trace
+    Ran(u64)
+    Call(u64)
+}
+
+const TEST_H: f32 = 25.0
+
+/// The rows of the Tests panel.
+pub fn App.test_lines(a: App) -> Vec<TestLine> {
+    let rows: Vec<TestLine> = []
+    let last = ""
+    for i in 0..a.tests.len() {
+        let r = a.tests[i]
+        if r.path != last { rows.push(.File(i)); last = r.path.clone() }
+        rows.push(.Test(i))
+        if r.state == "fail" { let n = split_lines(why_of(r.note)).len(); for k in 0..if n < 8 { n } else { 8 } { rows.push(.Note(i, k)) } }
+        for k in 0..a.failures.len() {
+            if a.failures[k].name != r.name || a.failures[k].path != r.path { continue }
+            rows.push(.Input(k))
+            if a.traced is .Some(t) && t.of.same(a.failures[k]) {
+                rows.push(.Trace)
+                for j in 0..t.ran.len() + (if t.end is .Some(_) { 1u64 } else { 0 }) { rows.push(.Ran(j)) }
+                if t.state == "lost" { for j in 0..t.calls.len() { rows.push(.Call(j)) } }
+            }
+        }
+    }
+    rows
+}
+
+priv fn App.scroll_to_failure(mut a: App, i: u64) {
+    let rows = a.test_lines()
+    if rows.find_index({ r => r == TestLine.Input(i) }) is .Some(k) { a.scroll[Region.Panel.index()] = k.to_f32() * TEST_H }
+}
+
+pub fn App.paint_tests(a: App, mut c: Canvas, at: ui.Rect) {
+    let t = a.theme
+    if a.tests.is_empty() { a.empty_note(mut c, at, "This project has no tests yet"); return }
+    let h = TEST_H
+    let mono = Type { face: ui.FACE_MONO, pt: 11.0 }
+    let rows = a.test_lines()
+    let content = rows.len().to_f32() * h + 8.0
+    let off = a.offset(.Panel, content, at.h)
+    for k in 0..rows.len() {
+        let y = at.y + k.to_f32() * h - off
+        if y < at.y - h || y > at.y + at.h { continue }
+        match rows[k] {
+            .File(i) => { c.mark(t, rect(at.x + 12.0, y, 16.0, h), "drop.fill"); let _ = c.label(rect(at.x + 33.0, y, at.w, h), a.short(a.tests[i].path), T_UI_M, t.dim) }
+            .Note(i, n) => { let _ = c.label(rect(at.x + 58.0, y, at.w - 80.0, h), split_lines(why_of(a.tests[i].note))[n], mono, t.bad) }
+            .Test(i) => {
+                let r = a.tests[i]
+                let box = rect(at.x + 28.0, y, at.w - 40.0, h)
+                let hot = c.hit(box, .At { path: r.path.clone(), line: r.line, col: 0 })
+                if hot { c.fill(box, t.hover, 5.0) }
+                let (icon, ink) = state_mark(t, r.state)
+                c.icon(rect(at.x + 33.0, y, 16.0, h), icon, 11.0, ink)
+                let _ = c.label(rect(at.x + 56.0, y, at.w - 170.0, h), r.name, T_UI, t.text)
+                c.tool(t, rect(at.x + at.w - 44.0, y + 2.0, 22.0, 21.0), "play", .RunTest(r.name.clone()), false)
+                if r.takes { let _ = c.button(t, at.x + at.w - 90.0, y + 3.0, 19.0, "", "Fuzz", .Fuzz(r.name.clone()), .Soft) }
+            }
+            .Input(i) => a.paint_input(mut c, i, rect(at.x + 56.0, y, at.w - 68.0, h))
+            .Trace => if a.traced is .Some(r) {
+                let _ = c.label(rect(at.x + 78.0, y, at.w - 130.0, h), r.summary(), T_SMALL, t.dim)
+                c.tool(t, rect(at.x + at.w - 44.0, y + 2.0, 22.0, 21.0), "xmark", .CloseTrace, false)
+            }
+            .Ran(i) => if a.traced is .Some(r) {
+                let last = i == r.ran.len()
+                let x = if last { r.end.clone() ?? Ran { path: "", line: 0, said: [] } } else { r.ran[i].clone() }
+                let box = rect(at.x + 74.0, y, at.w - 86.0, h)
+                let hot = c.hit(box, .At { path: x.path.clone(), line: x.line, col: 0 })
+                if hot { c.fill(box, t.hover, 5.0) }
+                let _ = c.label(rect(at.x + 78.0, y, 170.0, h), "${a.short(x.path)}:${x.line + 1}", T_SMALL, if last { t.bad } else { t.faint })
+                let w = c.label(rect(at.x + 254.0, y, (at.w - 270.0) * 0.6, h), a.line_text(x.path, x.line), mono, t.text)
+                let left = at.w - 270.0 - w - 24.0
+                if left > 40.0 && !x.said.is_empty() { let _ = c.label(rect(at.x + 254.0 + w + 24.0, y, left, h), first_line(x.values()), mono, if last { t.bad } else { t.info }) }
+            }
+            .Call(i) => if a.traced is .Some(r) {
+                let (name, n) = r.calls[i]
+                let _ = c.label(rect(at.x + 78.0, y, at.w - 100.0, h), "$name  ·  $n events", mono, t.dim)
+            }
+        }
+    }
+    c.scrollbar(t, at, .Panel, content, off)
+}
+
+priv fn state_mark(t: Theme, state: str) -> (str, ui.Color) {
+    match state { "pass" => ("checkmark.circle.fill", t.good), "fail" => ("xmark.circle.fill", t.bad), "run" => ("circle.dotted", t.warn), _ => ("circle", t.faint) }
+}
+
+priv fn App.paint_input(a: App, mut c: Canvas, i: u64, at: ui.Rect) {
+    let t = a.theme
+    let f = a.failures[i]
+    let (icon, ink) = state_mark(t, f.state)
+    c.icon(rect(at.x, at.y, 16.0, at.h), icon, 9.0, ink)
+    // The buttons first: the words take what is left.
+    let x = at.x + at.w - 32.0
+    c.tool(t, rect(x, at.y + 2.0, 22.0, 21.0), "xmark", .DropFailure(i), false)
+    let acts: Vec<(str, Act)> = []
+    if f.state != "pass" { acts.push(("Fix with AI", Act.FixFailure(i))) }
+    if f.has_input() { acts.push(("Keep as Test", Act.KeepFailure(i))) }
+    if f.state != "pass" { acts.push(("Trace", Act.TraceFailure(i))) }
+    acts.push((if f.has_input() { "Replay" } else { "Run Again" }, Act.Replay(i)))
+    for (name, act) in acts {
+        x -= c.width(name, T_SMALL) + 20.0
+        let _ = c.button(t, x, at.y + 3.0, 19.0, "", name, act.clone(), .Soft)
+    }
+    let room = x - at.x - 34.0
+    if room < 40.0 { return }
+    let said = if f.has_input() { f.input() } else { "Last failure" }
+    let w = c.label(rect(at.x + 22.0, at.y, room, at.h), said, Type { face: ui.FACE_MONO, pt: 11.0 }, t.text)
+    let note = match f.state { "pass" => "passes now", "run" => "running…", "old" => "not run since", _ => if f.was > f.draws().len() { "made smaller from ${f.was} draws" } else if f.has_input() { first_line(f.why) } else { "" } }
+    if room - w > 60.0 { let _ = c.label(rect(at.x + 22.0 + w + 14.0, at.y, room - w - 14.0, at.h), note, T_SMALL, if f.state == "pass" { t.good } else { t.dim }) }
+}
+
+pub fn Traced.summary(t: Traced) -> str {
+    let vm = if t.events > 0 { "${t.events} events in the compiler's trace" } else { "" }
+    match t.state {
+        "run" | "again" => "Following it line by line…"
+        "lost" => if vm.is_empty() { t.note.clone() } else { "${t.note}  ·  $vm" }
+        _ => {
+            let n = t.ran.len()
+            let head = if t.more > 0 { "The last $n lines that ran" } else if n == 1 { "1 line ran" } else { "$n lines ran" }
+            if vm.is_empty() { head } else { "$head  ·  $vm" }
+        }
+    }
+}
+
+/// Behind a line of code: how often it ran, and the values it left. Returns where the next note can go.
+pub fn App.paint_ran(a: App, mut c: Canvas, ix: u64, line: u64, x: f32, y: f32, room: f32, lh: f32) -> f32 {
+    let .Some(t) = a.traced else { return x }
+    if room < 60.0 { return x }
+    let path = a.docs[ix].path
+    let .Some(i) = t.seen.find_index({ s => s.line == line && s.path == path }) else { return x }
+    let s = t.seen[i]
+    let times = if s.times > 1 { "×${s.times} " } else { "" }
+    let ty = Type { face: FACE_MONO_ITALIC, pt: a.settings.code_pt - 1.0 }
+    x + c.label(rect(x, y, room, lh), "▸ $times${s.said}", ty, a.theme.info.with_alpha(0.9)) + a.cell * 2.0
+}

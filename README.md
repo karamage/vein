@@ -165,6 +165,10 @@
   | writing `@derive(` | the derives this type can have, in the completion list |
 - **Derive Peek (`⌥⌘P`)**: click `@derive` to read the code the compiler generates for a type right below it. Open only the implementations you want, copy one, and close it to return to where you were. After an unsaved edit it says that it shows the file as saved.
 - **Clone Lens (`⌥⌘C`)**: see where values are copied and where they are only borrowed — `◆ explicit copy`, `◆ may copy` for calls such as `Vec.get`, `○ borrows`, and `◇ plain copy` for numbers and other values that own no memory. The *Copies* panel lists the copies made in loops. Where the compiler accepts the code without the copy, one click takes it out or puts a borrow in its place. Off until you turn it on.
+- **Failure Replay (`⌥⌘R` / `⌥⌘T`)**: click *Fuzz* above a test that takes `(seed: u64, mut t: std.Tape)`, and Vein searches for an input it fails on. The *Tests* panel keeps that input, made smaller by the compiler, also after a restart.
+  - *Replay* runs the test on exactly that input again. After a fix it says whether this input passes, which isn't the same as the whole test passing.
+  - *Trace* follows the failing run line by line. The panel lists the lines that ran with their values, and the values also appear next to the code. This also works for failing tests without an input.
+  - *Keep as Test* writes a test with the input fixed below the original, and *Fix with AI* hands the agent the reason, the input, the command that runs it again, and the traced lines.
 - **Full Blood language support**:
   - Type-aware dot completion derived from the compiler’s symbol map (`blood map`)
   - Signature help while typing calls, plus types and docs on hover (**⌃K**)
@@ -257,6 +261,7 @@ build/vein tests/sample
 | Fix Problem with AI | **⇧⌘.** | Add Selection to Chat | **⇧⌘A** |
 | Run Program | **⌘R** | Check Project | **⇧⌘C** |
 | Run All Tests | **⌘U** | Run Test at Caret | **⌥⌘U** |
+| Replay Failure | **⌥⌘R** | Trace Failure | **⌥⌘T** |
 | Go to Definition / Callers | **F12** / **⇧F12** | Show Type and Docs | **⌃K** |
 | Rename Symbol | **F2** | Next / Prev Problem | **F8** / **⇧F8** |
 | Search in Project | **⇧⌘F** | Show Git Changes | **⌃⇧G** |
@@ -346,6 +351,7 @@ Vein.app (~3.0 MB native Blood binary + AppKit menu shim)
 │   ├── Semantic Diff (src/semantic.blood) — compares Blood source signatures, effects, clones & FFI
 │   ├── Derive Peek (src/peek.blood) — reads generated code from blood show --expanded
 │   ├── Clone Lens (src/copies.blood) — reads resolved signatures from blood lsp & tries borrows on copies of a function
+│   ├── Failure Replay (src/replay.blood) — keeps failing inputs from blood test --fuzz & traces them in a marked copy of the project
 │   └── Offline Completion (src/complete.blood, src/flow.blood, src/offers.blood) — type-aware dot completion, ghost text & Blood-aware Tab
 ├── AI Backends (src/ai.blood, src/agent.blood)
 │   ├── Streaming parser for Claude Code stream-json and Anthropic SSE
@@ -369,6 +375,7 @@ Vein.app (~3.0 MB native Blood binary + AppKit menu shim)
 - Rename and *replace in project* work on whole words, not on meaning. Check the changes when a name is used for two things.
 - Ownership Vision asks about names from `let` and parameters of top-level functions and tests, not about those from patterns, loops and closure parameters. The file has to be part of the open project and free of errors; if not, Vein says so at the caret. In very long functions it asks about some of the statements only.
 - Clone Lens shows where a copy can happen, not how often one does or what it costs; `blood profile --alloc` measures that. It covers `.clone()`, `.to_owned()`, calls into the standard library and `let` from an index, in the file in front. Borrows are tried in top-level functions and tests of a file without errors, one at a time.
+- Failure Replay only finds inputs for tests that take a seed. Tests that need files, the clock or other host services can't be fuzzed or shrunk, so Vein tries 500 seeds instead. The compiler's trace names functions but no lines. For those, Vein runs the test in a temporary copy of the project with `dbg` marks, which is deleted afterwards. The trace covers the test and up to 40 functions that Vein finds by name, shows the last 400 lines, and leaves out values of types without `Show`. If the copy doesn't compile, for example because of a relative `.Path` dependency, only the functions are listed.
 - Blood-aware Tab works from signatures and from what the compiler reports for the text as it stands, so additions to `needs` and `fails` and conversions of borrowed values appear a moment after you stop typing. The values it fills in (`0`, `""`, …) are placeholders to type over. It stays quiet where it can't tell, such as an error type it has no declaration for.
 - Effect Map reads the files as saved. Who calls whom comes from the compiler; the line of a call is the first in the function that fits its name. Calls inside the libraries aren't followed, and an error passed on with `?` from a `Result` is not traced to its source.
 - Semantic Diff compares Blood source within each file. It matches top-level functions and methods by name, so a rename or a move between files can appear as a removal and an addition. It counts explicit clone calls in changed lines and named FFI imports and exports in `extern service` and `@export`. It does not resolve aliases or infer runtime copies.
@@ -400,6 +407,7 @@ vein/
 │   ├── semantic.blood         # Semantic Diff (effects, errors, pub API, clones, FFI)
 │   ├── peek.blood             # Derive Peek (code generated for @derive)
 │   ├── copies.blood           # Clone Lens (copies, borrows & borrow trials)
+│   ├── replay.blood           # Failure Replay (fuzzing, replays, traces & kept tests)
 │   ├── offers.blood           # Blood-aware Tab (failures, services, defer, impls, derives)
 │   ├── ai.blood               # AI agent, ⌘K inline edit, Tab suggestions & streaming
 │   ├── agent.blood            # Messages API tool loop & project-root path sandbox
@@ -410,11 +418,11 @@ vein/
 │   ├── paint*.blood           # Frame, code, panels, and Semantic Diff painters
 │   ├── settings.blood         # In-app Settings screen
 │   ├── cmd.blood              # Command registry & macOS shortcut table
-│   └── *_test.blood           # Blood unit tests (buffer, sight, effects, semantic, peek, copies, offers, vim, settings, logic)
+│   └── *_test.blood           # Blood unit tests (buffer, sight, effects, semantic, peek, copies, offers, replay, vim, settings, logic)
 ├── mac/menu.m                 # Native AppKit menu bar integration
 ├── tests/
 │   ├── sample/                # Orbit sample Blood project (voyage, logbook, vec2, main)
-│   ├── e2e/*.vein             # End-to-end headless session scripts (20 suites)
+│   ├── e2e/*.vein             # End-to-end headless session scripts (22 suites)
 │   └── stub/                  # Deterministic claude / curl stubs for offline E2E tests
 ├── scripts/
 │   ├── app.sh                 # Build build/Vein.app (--dev or size-optimized release)
