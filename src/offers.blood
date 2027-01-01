@@ -39,6 +39,8 @@ pub struct Contract {
     pub name: str
     pub params: Vec<str>
     pub fns: Vec<ContractFn>
+    /// The namespace it is `@sealed` to.
+    pub home: Option<str> = .None
 }
 
 /// The signature of a service's operation the way the compiler's map writes those of functions.
@@ -60,7 +62,7 @@ pub fn scan_contracts(lines: Vec<str>) -> Vec<Contract> {
         let words = lines[i].split_whitespace()
         let k = match words.find_index({ w => w == "trait" || w == "service" }) { .Some(k) => k, .None => continue }
         let plain = true
-        for w in words[0..k] { if w != "pub" && w != "priv" && w != "shareable" && w != "extern" { plain = false } }
+        for w in words[0..k] { if w != "@sealed" && w != "pub" && w != "priv" && w != "shareable" && w != "extern" { plain = false } }
         if !plain || k + 1 >= words.len() { continue }
         let text = std.text.join(code_of(lines, i), "\n")
         let open = match try text.find("{") { .Ok(o) => o, .Err(_) => continue }
@@ -72,7 +74,7 @@ pub fn scan_contracts(lines: Vec<str>) -> Vec<Contract> {
         if end < head.len() && head.byte(end) == '<' {
             for p in split_top(angled(head, end)) { params.push(p[0..p.skip_bytes(0, { c => is_word(c.to_u32()) || c == ' ' })].trim()) }
         }
-        out.push(Contract { kind: words[k].clone(), name: if name.contains(".") || ns.is_empty() { name } else { "$ns.$name" }, params, fns: fns_in(text[open + 1..]) })
+        out.push(Contract { kind: words[k].clone(), name: if name.contains(".") || ns.is_empty() { name } else { "$ns.$name" }, params, fns: fns_in(text[open + 1..]), home: if sealed_at(lines, i) { .Some(ns.clone()) } else { .None } })
     }
     out
 }
@@ -179,11 +181,24 @@ pub fn App.on_shelf(mut a: App, out: str) {
 
 /// A type or service by its whole name, given how code in namespace `ns` writes it.
 pub fn App.named(a: App, ns: str, word: str) -> str {
-    for whole in ["$ns.$word", word.clone(), "std.$word"] {
-        if a.shapes.any({ s => s.name == whole }) || a.lib_shapes.any({ s => s.name == whole }) || a.contracts.any({ b => b.name == whole }) { return whole.clone() }
-        if a.known.any({ k => k.name == whole && k.kind != "fn" }) || a.known_std.any({ k => k.name == whole && k.kind != "fn" }) { return whole.clone() }
-    }
+    for whole in ["$ns.$word", word.clone(), "std.$word"] { if a.is_declared(whole) { return whole.clone() } }
     if word.contains(".") || ns.is_empty() { word.clone() } else { "$ns.$word" }
+}
+
+priv fn App.is_declared(a: App, whole: str) -> bool {
+    a.shapes.any({ s => s.name == whole }) || a.lib_shapes.any({ s => s.name == whole }) || a.contracts.any({ b => b.name == whole })
+        || a.known.any({ k => k.name == whole && k.kind != "fn" }) || a.known_std.any({ k => k.name == whole && k.kind != "fn" })
+}
+
+/// The same for a word out of the signature of a function, which has it the way that function's own
+/// namespace writes it. `ns` is where the function is called.
+priv fn App.named_by(a: App, sig: str, ns: str, word: str) -> str {
+    let home = owner_of(name_in(sig))
+    while !home.is_empty() {
+        if a.is_declared("$home.$word") { return "$home.$word" }
+        home = owner_of(home)
+    }
+    a.named(ns, word)
 }
 
 /// The other way round: a whole name as it is written in `ns`.
@@ -356,7 +371,7 @@ priv fn App.type_called(a: App, ix: u64, c: Call) -> str {
     if was.len() > 1 { was } else { "" }
 }
 
-priv fn App.faults(a: App, ns: str, sig: str) -> Vec<str> { [a.named(ns, e) for e in row_of_sig(sig, "fails")] }
+priv fn App.faults(a: App, ns: str, sig: str) -> Vec<str> { [a.named_by(sig, ns, e) for e in row_of_sig(sig, "fails")] }
 
 /// Everything raised between two places and not already caught in between.
 priv fn App.raised(a: App, ix: u64, h: Around, from: Pos, to: Pos) -> Vec<str> {
@@ -433,9 +448,12 @@ priv fn named_in(there: Vec<str>, whole: str) -> bool { there.any({ p => whole =
 priv fn App.arms(a: App, ns: str, errors: Vec<str>, there: Vec<str>, value: str) -> Vec<str> {
     let out: Vec<str> = []
     if there.contains("_") { return out }
+    let shut = false
     for e in errors {
         let name = near(ns, e)
         let shape = a.shape_of(e)
+        // No pattern may name it here.
+        if shape is .Some(s) && is_shut(s.home, ns) { shut = true; continue }
         if shape is .Some(s) && s.is_enum {
             for (variant, carries) in s.parts { if !named_in(there, "$e.$variant") { out.push("$name.$variant${binding_of(carries)} => $value") } }
             continue
@@ -447,6 +465,7 @@ priv fn App.arms(a: App, ns: str, errors: Vec<str>, there: Vec<str>, value: str)
         if shape is .Some(s) && !s.parts.is_empty() && s.parts.len() <= 4 && !e.starts_with("std.") { binding = " { ${std.text.join([p.0.clone() for p in s.parts], ", ")} }" }
         out.push("$name$binding => $value")
     }
+    if shut { out.push("_ => $value") }
     out
 }
 
@@ -578,7 +597,7 @@ priv fn App.let_call(a: App, ix: u64, h: Around, line: u64) -> Option<(str, Call
 /// A `defer` for the value a `let` takes, if it has to be given back and it's plain how.
 priv fn App.give_back(a: App, ix: u64, h: Around, line: u64) -> Vec<(str, str)> {
     let .Some((name, c)) = a.let_call(ix, h, line) else { return [] }
-    let ty = a.named(h.ns, bare_type(result_of(c.sig)))
+    let ty = a.named_by(c.sig, h.ns, bare_type(result_of(c.sig)))
     if !a.is_linear(ix, ty) { return [] }
     let maker = owner_of(name_in(c.sig))
     let near_by: Vec<str> = []
@@ -593,7 +612,7 @@ priv fn App.give_back(a: App, ix: u64, h: Around, line: u64) -> Vec<(str, str)> 
         if ps.is_empty() || !ps[0].starts_with("move ") || ps[1..].any({ p => !p.contains(" = ") }) { continue }
         let colon = match try ps[0].find(": ") { .Ok(i) => i + 2, .Err(_) => continue }
         let gives = result_of(sig)
-        if a.named(h.ns, ps[0][colon..].clone()) != ty || !(gives.is_empty() || gives == "()") { continue }
+        if a.named_by(sig, h.ns, ps[0][colon..].clone()) != ty || !(gives.is_empty() || gives == "()") { continue }
         let owner = owner_of(name_in(sig))
         if near_by.any({ s => name_in(s) == name_in(sig) }) || others.any({ s => name_in(s) == name_in(sig) }) { continue }
         if owner == ty || (owner == maker && owner != h.ns) { near_by.push(sig.clone()) } else { others.push(sig.clone()) }
@@ -713,7 +732,7 @@ priv fn App.lacking(a: App, h: Around, word: str, said: Vec<str>, call: Option<C
     let held = [a.named(h.ns, x) for x in h.held(word)]
     let out: Vec<str> = []
     let all = said.clone()
-    if call is .Some(c) { for x in row_of_sig(c.sig, word) { all.push(a.named(h.ns, x)) } }
+    if call is .Some(c) { for x in row_of_sig(c.sig, word) { all.push(a.named_by(c.sig, h.ns, x)) } }
     for x in all { if !held.contains(x) && !out.contains(near(h.ns, x)) { out.push(near(h.ns, x)) } }
     out
 }
@@ -799,6 +818,7 @@ priv fn App.impl_choices(a: App, ix: u64, p: Pos) -> Vec<Choice> {
         for x in a.contracts { if t is .None && x.kind == "trait" && x.name == whole { t = .Some(x.clone()) } }
     }
     let .Some(found) = t else { return [] }
+    if is_shut(found.home, ns) { return [] }
     let text = std.text.join(code_of(b.lines, o.line), "\n")
     let all = stubs(found, args, ty, [f.name.clone() for f in fns_in(text[o.col + 1..])])
     if all.is_empty() { return [] }
@@ -963,7 +983,7 @@ priv fn subject(lines: Vec<str>, at: u64) -> Option<Subject> {
     let l = bare_line(lines[at], mut nest)
     let open = ((try l.find("@derive(")).ok() ?? 0) + 8
     let rest = match try l.find_from(")", open) { .Ok(k) => l[k + 1..].trim(), .Err(_) => "" }
-    while rest.is_empty() || rest.starts_with("@") || rest.starts_with("//") {
+    while rest.is_empty() || (rest.starts_with("@") && decl_of(rest) is .None) || rest.starts_with("//") {
         i += 1
         if i >= lines.len() || i > at + 20 { return .None }
         rest = lines[i].trim()
@@ -999,6 +1019,35 @@ pub fn App.derives_for(a: App, ix: u64) -> Option<Suggest> {
         if of is .Some(s) && !a.derivable(ix, s, last_part(name)) { continue }
         pool.push(Suggestion { label: name.clone(), detail: good.clone(), kind: "trait", insert: name.clone(), score: 100 - i.to_i64() })
     }
+    let items = rank(move pool, word)
+    if items.is_empty() || (items.len() == 1 && items[0].insert == word) { return .None }
+    .Some(Suggest { from: Pos.at(p.line, from), items })
+}
+
+/// The attributes that fit what is declared below the `@` in front of `from`, or `.None`.
+pub fn App.attributes_for(a: App, ix: u64, from: u64) -> Option<Suggest> {
+    let p = a.docs[ix].buf.caret()
+    let lines = a.docs[ix].buf.lines.view_of()
+    let head = lines[p.line][0..from - 1].trim()
+    if !head.is_empty() && !head.starts_with("@") { return .None }
+    let word = lines[p.line][from..p.col].clone()
+    let rest = lines[p.line][p.col..].trim()
+    let derived = head.contains("@derive(")
+    let sealed = sealed_at(a.docs[ix].buf.lines, p.line) && word != "sealed"
+    let i = p.line
+    while rest.is_empty() || (rest.starts_with("@") && decl_of(rest) is .None) || rest.starts_with("//") {
+        if rest.starts_with("@derive(") { derived = true }
+        if rest.starts_with("@sealed") { sealed = true }
+        i += 1
+        if i >= lines.len() || i > p.line + 20 { break }
+        rest = lines[i].trim()
+    }
+    let kind = match decl_of(rest) { .Some((k, _)) => k, .None => "" }
+    // Nothing is there yet, or something that neither goes with.
+    if kind.is_empty() && !rest.is_empty() { return .None }
+    let pool: Vec<Suggestion> = []
+    if !derived && !rest.contains("linear ") && has(["", "struct", "enum"], kind) { pool.push(Suggestion { label: "derive", detail: "has the compiler write Eq, Show and others", kind: "keyword", insert: "derive($0)", score: 60 }) }
+    if !sealed && has(["", "struct", "trait", "service"], kind) { pool.push(Suggestion { label: "sealed", detail: if kind == "struct" { "only this namespace builds one" } else { "only this namespace implements it" }, kind: "keyword", insert: "sealed", score: 50 }) }
     let items = rank(move pool, word)
     if items.is_empty() || (items.len() == 1 && items[0].insert == word) { return .None }
     .Some(Suggest { from: Pos.at(p.line, from), items })

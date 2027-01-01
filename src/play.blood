@@ -56,6 +56,16 @@ pub struct PlayLeft {
     pub whole: bool = true
 }
 
+/// Something the function logged: an event, a span it opened, or how one ended.
+pub struct PlayLog {
+    /// `event`, `span` or `end`, and `broken` for a span that ended with an error.
+    pub kind: str
+    pub level: str
+    pub text: str
+    /// The fields, the way they are written.
+    pub with: Vec<str> = []
+}
+
 pub struct PlayOut {
     /// `returned`, `failed`, `stopped` when it trapped or took too long, `refused` by the compiler.
     pub kind: str
@@ -70,6 +80,9 @@ pub struct PlayOut {
     pub files: Vec<PlayLeft> = []
     pub out: str = ""
     pub err: str = ""
+    pub logs: Vec<PlayLog> = []
+    /// How many there were. Of a great many only the first are told.
+    pub logged: u64 = 0
     /// What `dbg` said.
     pub said: Vec<str> = []
 }
@@ -116,6 +129,8 @@ pub struct Said {
 const MEM_FS: str = "std.sys.MemFs"
 const ENV_TEST: str = "std.sys.Env.Test"
 const CAPTURE: str = "std.sys.Stdio.Capture"
+/// Keeps what is logged, and hands it out through `std.sim.Log`. The compiler has it since 0.0.29.
+const LOG_SIM: str = "std.Log.Sim"
 const IO_ERROR: str = "std.sys.IoError"
 
 // --- setting it up -----------------------------------------------------------------------------------------------
@@ -230,6 +245,7 @@ priv fn App.first_value(a: App, ns: str, ty: str, depth: u64) -> str {
     if depth > 3 || t.contains("<") { return "" }
     let whole = a.named(ns, t)
     let .Some(s) = a.shape_of(whole) else { return "" }
+    if is_shut(s.home, ns) { return "" }
     if s.is_enum { return match s.parts.find_index({ x => x.1.is_empty() }) { .Some(k) => ".${s.parts[k].0}", .None => "" } }
     let out: Vec<str> = []
     for (name, kind) in s.parts {
@@ -286,8 +302,9 @@ pub fn App.layers_for(a: App, ns: str, service: str, all: Vec<str>) -> Vec<str> 
             let wants = row_of_sig(k.sig, "needs")
             if wants.any({ w => is_said(service, w) || !all.any({ s => is_said(s, w) }) }) { continue }
             let last = last_part(k.name)
-            if !own && (is_said(k.name, real) || last == "Live" || last == "Snapshot" || last.starts_with("System") || last.starts_with("Sim")) { continue }
-            found.push((if has(["MemFs", "Capture", "Fixed"], last) { 0u64 } else if own || last == "Test" { 1 } else { 2 }, k.name.clone()))
+            // Made for tests, unlike the machines that go by the same name.
+            if !own && k.name != LOG_SIM && (is_said(k.name, real) || last == "Live" || last == "Snapshot" || last.starts_with("System") || last.starts_with("Sim")) { continue }
+            found.push((if k.name == LOG_SIM || has(["MemFs", "Capture", "Fixed"], last) { 0u64 } else if own || last == "Test" { 1 } else { 2 }, k.name.clone()))
         }
     }
     let out: Vec<str> = []
@@ -313,6 +330,8 @@ pub fn Play.uses(p: Play, layer: str) -> bool { p.layers().contains(layer) }
 priv struct Writers {
     made: Vec<(str, str)> = []
     code: Vec<str> = []
+    /// A part is sealed elsewhere: its text says what is in it, but can't be used as code.
+    shut: bool = false
 }
 
 const NUMBERS: [str; 13] = ["bool", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64"]
@@ -359,6 +378,7 @@ priv fn App.parts_written(a: App, ns: str, t: str, mut w: Writers) -> str {
     }
     let whole = a.named(ns, t)
     let .Some(s) = a.shape_of(whole) else { return "" }
+    if is_shut(s.home, ns) { w.shut = true }
     if !s.is_enum { return a.fields_written(ns, whole, "${near(ns, whole)} ", s.parts, "x.", mut w) }
     let arms: Vec<str> = []
     for (name, carries) in s.parts {
@@ -449,6 +469,22 @@ priv fn vein_walk(dir: str) needs { std.sys.Fs } {
         if e.kind is .Dir { vein_walk(p); continue }
         vein_say("file", p, std.sys.Fs.read_text(p) ?? "\0")
     }
+}"#
+
+/// Tells about what was logged, in order. Most spans end without anything to say about it.
+const LOGS: str = r#"
+priv fn vein_logs() needs { std.sim.Log } {
+    let n: u64 = 0
+    for r in std.sim.Log.records() {
+        let broken = r.status is .Error
+        let kind = match r.kind { .Event => "event", .SpanBegin => "span", .SpanEnd => if broken { "broken" } else { "end" } }
+        if kind == "end" && r.fields.is_empty() { continue }
+        n += 1
+        if n > 200 { continue }
+        vein_say("log", vein_cat([kind, " ", r.level.as_str()]), r.msg)
+        for x in r.fields { vein_say("with", x.key, match x.value { .Str(s) => vein_str(s), .Int(i) => "${i}", .Uint(u) => "${u}", .Float(f) => "${f}", .Bool(b) => "${b}" }) }
+    }
+    vein_say("logged", "${n}", "")
 }"#
 
 const KIND: str = r#"
@@ -556,6 +592,8 @@ priv fn App.telling_arms(a: App, p: Play, mut w: Writers) -> Vec<str> {
             continue
         }
         let .Some(s) = a.shape_of(e) else { strange.push(said); continue }
+        // No pattern may name it here.
+        if is_shut(s.home, p.ns) { strange.push(said); continue }
         if !s.is_enum {
             let value = a.fields_written(p.ns, e, "$said ", s.parts, "", mut w)
             let names = [f.0.clone() for f in s.parts]
@@ -577,7 +615,8 @@ priv fn App.telling_arms(a: App, p: Play, mut w: Writers) -> Vec<str> {
 priv fn App.shown(a: App, mut p: Play, ty: str, x: str, mut w: Writers) -> str {
     if p.level > 1 { return "\"\"" }
     let code = if p.level == 0 { a.written(p.ns, ty, x, mut w) } else { "" }
-    if code.is_empty() { p.exact = false; "\"$${$x}\"" } else { code }
+    if code.is_empty() || w.shut { p.exact = false }
+    if code.is_empty() { "\"$${$x}\"" } else { code }
 }
 
 /// Everything that goes behind the function's file: a test that tells what happens, and the one that
@@ -607,14 +646,17 @@ priv fn App.play_code(a: App, mut p: Play) -> Vec<Said> {
     }
     if p.uses(MEM_FS) { put(mut body, "${pad}vein_walk(\".\")"); put(mut body, "${pad}vein_walk(\"/\")") }
     if p.uses(CAPTURE) { for s in ["out", "err"] { put(mut body, "${pad}vein_say(\"$s\", std.text.from_utf8_lossy(std.sys.Stdio.Capture.std${s}_bytes()), \"\")") } }
-    // The compiler only hands on what a test printed when the test fails.
-    put(mut body, "${pad}assert false")
+    if p.uses(LOG_SIM) { put(mut body, "${pad}vein_logs()") }
     put(mut body, "    }")
+    // The compiler only hands on what a test printed when the test fails. Inside of `provide` this would
+    // keep a layer from cleaning up after itself, which is an error.
+    put(mut body, "    assert false")
     put(mut body, "}")
 
     let out: Vec<Said> = []
     for l in split_lines(HELPERS) { put(mut out, l) }
     if p.uses(MEM_FS) { for l in split_lines(WALK) { put(mut out, l) } }
+    if p.uses(LOG_SIM) { for l in split_lines(LOGS) { put(mut out, l) } }
     if p.fails.contains(IO_ERROR) { for l in split_lines(KIND) { put(mut out, l) } }
     for l in w.code { put(mut out, l) }
     for l in body { out.push(l.clone()) }
@@ -780,6 +822,9 @@ priv fn Play.outcome(p: Play, detail: str, root: str) -> PlayOut {
                     "file" => o.files.push(p.left(x, y))
                     "out" => o.out = x.clone()
                     "err" => o.err = x.clone()
+                    "log" => { let k = (try x.find(" ")).ok() ?? x.len(); o.logs.push(PlayLog { kind: x[0..k].clone(), level: x[k..].trim(), text: y.clone() }) }
+                    "with" => if !o.logs.is_empty() { o.logs[o.logs.len() - 1].with.push("$x=$y") }
+                    "logged" => o.logged = (try std.text.parse_u64(x)).ok() ?? 0
                     _ => ()
                 }
                 continue
@@ -857,10 +902,23 @@ priv fn App.propose(a: App, mut p: Play) {
         if !p.is_unit() && o.exact && o.text.len() <= READABLE {
             if p.gives == "bool" { out.push(if o.text == "true" { "result" } else { "!result" }) } else if a.can(p.path, p.ns, [], p.gives, "Eq") { out.push("result == ${o.text}") } else if o.text.starts_with(".") && !o.text.contains("(") && !o.text.contains("{") { out.push("result is ${o.text}") }
         }
-        for g in p.args { if g.way == "mut" && p.level == 0 && a.can(p.path, p.ns, [], g.ty, "Eq") { for (name, value) in o.after { if name == g.name && value.len() <= READABLE && a.written(p.ns, g.ty, "x", mut Writers {}) != "" { out.push("$name == $value") } } } }
-        if out.is_empty() && p.is_unit() { if o.files.find_index({ f => has(["new", "changed"], f.how) && f.whole && f.text.len() <= READABLE }) is .Some(k) { out.push(file_check(o.files[k])) } }
+        for g in p.args { if g.way == "mut" && p.level == 0 && a.can(p.path, p.ns, [], g.ty, "Eq") { for (name, value) in o.after { if name == g.name && value.len() <= READABLE && a.is_code(p.ns, g.ty) { out.push("$name == $value") } } } }
+        if out.is_empty() && p.is_unit() { if o.files.find_index({ f => has(["new", "changed"], f.how) && f.whole && f.text.len() <= READABLE }) is .Some(k) { out.push(file_check(o.files[k])) } else if o.logs.find_index({ l => l.kind == "event" && l.text.len() <= READABLE }) is .Some(k) { out.push(log_check(o.logs[k])) } }
     }
     for text in out { p.checks.push(PlayCheck { input: Buffer.new(text), held: .Some(true) }) }
+}
+
+/// Whether a value of type `ty` can be told as code that `ns` may write.
+priv fn App.is_code(a: App, ns: str, ty: str) -> bool { let w = Writers {}; let code = a.written(ns, ty, "x", mut w); !code.is_empty() && !w.shut }
+
+/// Holds when the same was logged, whatever came with it: a field can be different every time.
+pub fn log_check(l: PlayLog) -> str {
+    let text = code_str(l.text)
+    match l.kind {
+        "event" => "std.sim.Log.events().any({ r => r.level is .${l.level[0..1].upper()}${l.level[1..]} && r.msg == $text })"
+        "broken" => "std.sim.Log.spans().any({ r => r.status is .Error && r.msg == $text })"
+        _ => "std.sim.Log.spans().any({ r => r.msg == $text })"
+    }
 }
 
 priv fn file_check(f: PlayLeft) -> str { if f.how == "gone" { "!std.sys.Fs.exists(${code_str(f.path)})?" } else { "std.sys.Fs.read_text(${code_str(f.path)})? == ${code_str(f.text)}" } }
@@ -1024,6 +1082,8 @@ pub enum PlayAct {
     Drop(PlayBox)
     /// Makes a check of a file as the run left it.
     Expect(u64)
+    /// Makes one of something that was logged.
+    ExpectLog(u64)
 }
 
 pub fn App.play_act(mut a: App, act: PlayAct) {
@@ -1044,16 +1104,18 @@ pub fn App.play_act(mut a: App, act: PlayAct) {
             a.plays[i].bad = .None
             a.focus = .Editor
         }
-        .Expect(k) => if a.plays[i].out is .Some(o) && k < o.files.len() {
-            let text = file_check(o.files[k])
-            // What the run itself suggested stays, too.
-            for n in 0..a.plays[i].checks.len() { a.plays[i].checks[n].own = true }
-            a.plays[i].checks.push(PlayCheck { input: Buffer.new(text), own: true })
-            a.to_box(.Check(a.plays[i].checks.len() - 1))
-        }
+        .Expect(k) => if a.plays[i].out is .Some(o) && k < o.files.len() { a.expect(i, file_check(o.files[k])) }
+        .ExpectLog(k) => if a.plays[i].out is .Some(o) && k < o.logs.len() { a.expect(i, log_check(o.logs[k])) }
         _ => ()
     }
     a.stale = true
+}
+
+priv fn App.expect(mut a: App, i: u64, text: str) {
+    // What the run itself suggested stays, too.
+    for n in 0..a.plays[i].checks.len() { a.plays[i].checks[n].own = true }
+    a.plays[i].checks.push(PlayCheck { input: Buffer.new(text), own: true })
+    a.to_box(.Check(a.plays[i].checks.len() - 1))
 }
 
 // --- drawing -----------------------------------------------------------------------------------------------------
@@ -1171,7 +1233,7 @@ priv fn App.paint_play_row(a: App, mut c: Canvas, p: Play, r: PlayRow, at: ui.Re
             let n = p.needs[i]
             let w = at.w * 0.36
             let _ = c.label(rect(at.x, at.y, w - 8.0, at.h), last_part(n.service), mono, t.text)
-            if n.layers.is_empty() { let _ = c.label(rect(at.x + w, at.y, at.w - w, at.h), "No test layer. Write `layer ${last_part(n.service)}.Fake: ${last_part(n.service)}`", T_SMALL, t.warn); return }
+            if n.layers.is_empty() { let _ = c.label(rect(at.x + w, at.y, at.w - w, at.h), a.no_layer(p.ns, n.service), T_SMALL, t.warn); return }
             let x = at.x + w
             for k in 0..n.layers.len() {
                 let label = last_part(n.layers[k])
@@ -1222,6 +1284,12 @@ priv fn App.paint_play_row(a: App, mut c: Canvas, p: Play, r: PlayRow, at: ui.Re
     }
 }
 
+/// What to do about a service nothing can stand in for.
+pub fn App.no_layer(a: App, ns: str, service: str) -> str {
+    for b in a.contracts { if b.name == service && is_shut(b.home, ns) { return "Sealed. Only ${b.home ?? ""} can add a layer" } }
+    "No test layer. Write `layer ${last_part(service)}.Fake: ${last_part(service)}`"
+}
+
 priv fn App.paint_there(a: App, mut c: Canvas, at: ui.Rect, b: PlayBox, there: bool) {
     let r = rect(at.x - 2.0, at.y + 3.0, 20.0, 20.0)
     let hot = c.hit(r, .Playing(.There(b)))
@@ -1264,6 +1332,14 @@ priv fn App.play_told(a: App, p: Play, cols: u64) -> Vec<PlayLine> {
         out.push(PlayLine { text: what.clone(), ink: t.dim, ty: T_SMALL })
         told_lines(mut out, cols, text, t.text, mono, .None)
     }
+    if !o.logs.is_empty() { out.push(PlayLine { text: "Logged", ink: t.dim, ty: T_SMALL }) }
+    for k in 0..std.num.min(o.logs.len(), TOLD) {
+        let l = o.logs[k]
+        let what = match l.kind { "event" => l.level.clone(), "broken" => "error in span", "end" => "end of span", _ => "span" }
+        let ink = if l.kind == "broken" || l.level == "error" { t.bad } else if l.level == "warn" { t.warn } else { t.text }
+        out.push(PlayLine { text: "$what  ${first_line(l.text)}", ink, ty: mono, note: std.text.join(l.with, " "), act: .Some(("Expect This", .ExpectLog(k))) })
+    }
+    if o.logged > TOLD { out.push(PlayLine { text: "… ${o.logged - TOLD} more", ink: t.dim, ty: T_SMALL }) }
     for k in 0..o.files.len() {
         let f = o.files[k]
         if f.how == "same" { continue }

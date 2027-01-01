@@ -100,7 +100,7 @@ pub fn App.type_text(mut a: App, text: str) {
         a.edited(ix)
         a.reveal = true
         let c = text.scalar_at(0)
-        if is_word(c) || c == '.' || a.deriving(ix) { a.timers.complete = a.after(if a.suggest is .Some(_) { 1 } else { 35 }) } else { a.suggest = .None; a.timers.complete = 0 }
+        if is_word(c) || c == '.' || c == '@' || a.deriving(ix) { a.timers.complete = a.after(if a.suggest is .Some(_) { 1 } else { 35 }) } else { a.suggest = .None; a.timers.complete = 0 }
         a.timers.ghost = a.after(350)
         return
     }

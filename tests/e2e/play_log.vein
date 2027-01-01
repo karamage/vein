@@ -1,0 +1,40 @@
+# A function that only logs: what it said is shown, and becomes the check of a test.
+wait 900
+open src/logbook.blood 1 1
+key ⌘↓
+key ⏎
+type fn watch(name: str, n: u64) needs { std.Log } {
+key ⏎
+type std.Log.info("watch begins", [.Str("name", name), .Uint("n", n)])
+key ⏎
+type let s = std.Log.span("round", [])
+key ⏎
+type if n > 9 { std.Log.warn("too many"); s.end_with(.Error, [.Uint("left", n - 9)]) } else { s.end() }
+wait 900
+key ⌥⌘G
+wait 500
+expect SERVICES
+expect Sim
+key ⇥
+type 12
+key ⏎
+wait 500
+expect Returned, without a value
+expect Logged
+expect info  watch begins
+expect name=""
+expect n=12
+expect span  round
+expect warn  too many
+expect error in span  round
+expect left=3
+expect std.sim.Log.events().any({ r => r.level is .Info && r.msg == "watch begins" })
+shot @OUT/play_log.png
+cmd Save Playground as Test
+expect provide { std.Log.Sim } {
+expect assert std.sim.Log.events().any({ r => r.level is .Info && r.msg == "watch begins" })
+key ⌘S
+wait 900
+cmd Run Test at Caret
+wait 500
+expect Passed

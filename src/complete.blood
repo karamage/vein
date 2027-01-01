@@ -8,6 +8,31 @@ pub struct Shape {
     pub name: str
     pub is_enum: bool
     pub parts: Vec<(str, str)>
+    /// The namespace it is `@sealed` to.
+    pub home: Option<str> = .None
+}
+
+/// Whether something sealed to `home` is out of reach for code in `ns`: no `impl` of the trait there, no
+/// `layer` for the service, and neither a literal nor a pattern of the struct, not even `{ .. }`.
+pub fn is_shut(home: Option<str>, ns: str) -> bool { match home { .Some(h) => h != ns, .None => false } }
+
+/// The bare attribute. `@pkg.sealed` and `@sealed(..)` are something else.
+priv fn has_seal(line: str) -> bool {
+    line.starts_with("@") && word_hits(line, "sealed").any({ h => line.byte(h - 1) == '@' && (h + 6 >= line.len() || (line.byte(h + 6) != '(' && line.byte(h + 6) != '.')) })
+}
+
+/// Whether the declaration on line `at` is sealed, there or in the attributes above it.
+pub fn sealed_at(lines: Vec<str>, at: u64) -> bool {
+    if has_seal(lines[at]) { return true }
+    let i = at
+    while i > 0 && at - i < 20 {
+        i -= 1
+        let l = lines[i]
+        // Another declaration, with or without attributes in front, or the end of one.
+        if l.is_empty() || l.starts_with("}") || is_word(l.scalar_at(0)) || (l.starts_with("@") && l.contains("{")) { return false }
+        if has_seal(l) { return true }
+    }
+    false
 }
 
 /// Reads `struct` and `enum` bodies out of source text.
@@ -16,12 +41,14 @@ pub fn scan_shapes(lines: Vec<str>) -> Vec<Shape> {
     let out: Vec<Shape> = []
     let open: Option<Shape> = .None
     let depth: u64 = 0
-    for raw in lines {
+    for at in 0..lines.len() {
+        let raw = lines[at]
         // Outside of a type nearly every line is ruled out here.
         if open is .None && !raw.contains("struct ") && !raw.contains("enum ") { continue }
         let line = match try raw.find("//") { .Ok(i) => raw[0..i].trim(), .Err(_) => raw.trim() }
         if open is .None {
             let t = line.clone()
+            if t.starts_with("@sealed ") { t = t[8..].clone() }
             if t.starts_with("pub ") { t = t[4..].clone() }
             if t.starts_with("priv ") { t = t[5..].clone() }
             if t.starts_with("linear ") { t = t[7..].clone() }
@@ -30,7 +57,7 @@ pub fn scan_shapes(lines: Vec<str>) -> Vec<Shape> {
             let head = t[if is_enum { 5 } else { 7 }..].clone()
             let end = head.skip_bytes(0, { c => is_word(c.to_u32()) || c == '.' })
             let name = head[0..end].clone()
-            open = .Some(Shape { name: if ns.is_empty() || name.contains(".") { name } else { "$ns.$name" }, is_enum, parts: [] })
+            open = .Some(Shape { name: if ns.is_empty() || name.contains(".") { name } else { "$ns.$name" }, is_enum, parts: [], home: if !is_enum && sealed_at(lines, at) { .Some(ns.clone()) } else { .None } })
             depth = 1
             line = t[((try t.find("{")).ok() ?? 0) + 1..].trim()
         }
@@ -344,6 +371,15 @@ pub fn App.complete(mut a: App, ix: u64, asked: bool) {
         a.stale = true
         return
     }
+    if is_blood && start > 0 && line.byte(start - 1) == '@' {
+        let found = a.attributes_for(ix, start)
+        if found is .Some(_) {
+            a.suggest = found
+            a.scroll[Region.Suggest.index()] = 0.0
+            a.stale = true
+            return
+        }
+    }
     if !asked && !after_dot && word.is_empty() { a.suggest = .None; return }
     if !word.is_empty() && std.text.is_ascii_digit(word.byte(0)) { a.suggest = .None; return }
     let pool: Vec<Suggestion> = []
@@ -532,6 +568,8 @@ pub fn App.take_suggestion(mut a: App, ix: u64, which: u64) {
     a.typed_at = a.now
     if text.contains(".") || text.contains("($0)") { a.timers.complete = 0 }
     a.edited(ix)
+    // What goes into the brackets comes from a list, too.
+    if item.insert == "derive($0)" { a.timers.complete = a.after(1) }
 }
 
 /// The call the caret is inside of: its signature, and which argument.

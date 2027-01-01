@@ -1,0 +1,25 @@
+# What an `@` can become, from what is below it.
+wait 900
+open src/vec2.blood 1 1
+key ⌘↓
+key ⏎
+type pub struct Seal { mark: u64 }
+key ⏎
+key ↑
+key ⌘←
+key ⏎
+key ↑
+type @
+wait 300
+expect derive
+expect sealed
+type se
+wait 300
+key ⏎
+expect @sealed
+key ⏎
+type @de
+wait 300
+key ⏎
+wait 300
+expect copied, never moved

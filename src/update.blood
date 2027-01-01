@@ -643,7 +643,7 @@ priv fn file_pick(short: str, root: str, kind: PaletteKind) -> Pick {
 /// Kind and name declared on a line, if it declares something at top level.
 pub fn decl_of(line: str) -> Option<(str, str)> {
     let t = line.clone()
-    for lead in ["pub ", "priv ", "linear "] { if t.starts_with(lead) { t = t[lead.len()..].clone() } }
+    for lead in ["@sealed ", "pub ", "priv ", "linear "] { if t.starts_with(lead) { t = t[lead.len()..].clone() } }
     if t.starts_with("test \"") { return .Some(("test", t[6..(try t.find_from("\"", 6)).ok() ?? t.len()].clone())) }
     for k in ["fn", "struct", "enum", "trait", "const", "service", "layer", "type"] {
         if t.starts_with("$k ") {

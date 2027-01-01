@@ -148,3 +148,57 @@ test "play: kept below the function, and undone in one step" {
     a.run(.Undo)
     assert a.docs[0].buf.text() == VAULT
 }
+
+const BELL: str = "namespace app\n\nfn ring(n: u64) needs { std.Log } {\n    std.Log.info(\"ding\", [.Uint(\"n\", n)])\n}\n"
+
+priv fn bell_app() -> App {
+    let a = app_with(BELL)
+    for (name, kind, sig) in [
+        ("std.Log", "service", "pub shareable service std.Log default std.Log.Null"), ("std.Log.Null", "layer", "pub layer std.Log.Null: std.Log")
+        ("std.Log.Sim", "layer", "pub layer std.Log.Sim: std.Log, std.sim.Log"), ("std.sim.Log", "service", "pub shareable service std.sim.Log")
+        ("std.sys.Fs", "service", "pub shareable service std.sys.Fs default std.sys.SystemFs"), ("std.sys.SimFs", "layer", "pub layer std.sys.SimFs: std.sys.Fs")
+    ] { a.known_std.push(Known { name: name.clone(), kind: kind.clone(), sig: sig.clone() }) }
+    a.reqs = []
+    a
+}
+
+test "play: what is logged is kept, told and checked" {
+    let a = bell_app()
+    // Of everything simulated only the log is there to be looked at.
+    assert a.layers_for("app", "std.sys.Fs", ["std.sys.Fs"]).is_empty()
+    a.play("app.ring")
+    assert a.plays[0].needs[0].layers == ["std.Log.Sim"]
+    a.play_run()
+    let text = rehearsed(a)
+    let logs = text.find_index({ l => l.trim() == "vein_logs()" }) ?? 0
+    // The test fails on purpose, but only after the layer is done.
+    assert logs > 0 && text[logs + 1] == "    }" && text[logs + 2] == "    assert false"
+    finish(mut a, .Play, play_said("src/a.blood:9: vein:[\"returned\",\"()\",\"\"]\nsrc/a.blood:9: vein:[\"log\",\"event info\",\"ding \\\"1\\\"\"]\nsrc/a.blood:9: vein:[\"with\",\"n\",\"0\"]\nsrc/a.blood:9: vein:[\"with\",\"ok\",\"true\"]\nsrc/a.blood:9: vein:[\"log\",\"broken info\",\"work\"]\nsrc/a.blood:9: vein:[\"logged\",\"2\",\"\"]\nblood failure: assert failed in app:app.x (src/a.blood:50)", "Complete", ""))
+    let p = a.plays[0]
+    assert p.out is .Some(o) && o.logged == 2 && o.logs.len() == 2 && o.logs[0].level == "info" && o.logs[0].with == ["n=0", "ok=true"]
+    // With no value to compare, what it logged first is what should happen.
+    assert [c.input.text() for c in p.checks] == ["std.sim.Log.events().any({ r => r.level is .Info && r.msg == \"ding \\\"1\\\"\" })"]
+    a.play_act(.ExpectLog(1))
+    assert a.plays[0].checks.len() == 2 && a.plays[0].checks[1].input.text() == "std.sim.Log.spans().any({ r => r.status is .Error && r.msg == \"work\" })"
+    let kept = code_text(a.kept_play(a.plays[0], "t", false))
+    assert kept.contains("provide { std.Log.Sim } {") && kept.contains("assert std.sim.Log.events().any(")
+}
+
+test "play: what is sealed elsewhere is shown, but not as code" {
+    let lib = "namespace lib\n@sealed\npub struct Token { pub id: u64 }\n@sealed\npub struct Jam { pub at: u64 }\n@sealed\npub service Gate { fn open() -> u64 }\n"
+    let a = app_with("namespace app\n\nfn pass(t: lib.Token) -> lib.Token needs { lib.Gate } fails { lib.Jam } { t }\n\nfn plain(a: u64) -> lib.Token fails { lib.Jam } { lib.make(a) }\n")
+    a.shapes = scan_shapes(split_lines(lib))
+    a.contracts = scan_contracts(split_lines(lib))
+    a.play("app.pass")
+    // There is no way to write one down.
+    assert a.plays[0].args[0].input.text().is_empty()
+    assert a.no_layer("app", "lib.Gate").contains("Only lib can add") && a.no_layer("lib", "lib.Gate").contains("Write `layer Gate.Fake: Gate`")
+    a.play("app.plain")
+    a.reqs = []
+    a.play_run()
+    let text = std.text.join(rehearsed(a), "\n")
+    assert !text.contains("lib.Jam {") && text.contains("e => vein_say(")
+    finish(mut a, .Play, play_said("src/a.blood:9: vein:[\"returned\",\"lib.Token { id: 1 }\",\"\"]\nblood failure: assert failed in app:app.x (src/a.blood:50)", "Complete", ""))
+    assert a.plays[1].out is .Some(o) && o.text == "lib.Token { id: 1 }" && !o.exact
+    assert a.plays[1].checks.is_empty()
+}

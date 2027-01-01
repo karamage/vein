@@ -102,6 +102,7 @@ priv fn App.missing_parts(a: App, ix: u64) -> Option<Ghost> {
         // The body of an `impl` or of a function that returns the type.
         if head.starts_with("impl") || head[0..from].trim_end().ends_with("->") { return .None }
         let .Some(k) = a.shapes.find_index({ s => !s.is_enum && (s.name == name || s.name.ends_with(".$name")) }) else { return .None }
+        if is_shut(a.shapes[k].home, namespace_of(b.lines)) { return .None }
         for (field, ty) in a.shapes[k].parts { out.push("$field: ${blank_of(ty)},") }
     }
     if out.is_empty() { return .None }

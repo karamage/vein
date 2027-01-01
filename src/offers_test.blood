@@ -261,3 +261,58 @@ test "offers: a derive list has what the type can have" {
     assert derivable("namespace app\n@derive(Eq)\nstruct Q { x: u64 }\nimpl std.Show for Q {\n}\n@derive(^)\nstruct P { q: Q }\n") == ["Eq", "Show"].to_vec()
     assert derivable("namespace app\n@derive(Eq)^\nstruct Q { x: u64 }\n").is_empty()
 }
+
+/// A file of another namespace, with what is sealed there.
+const SHUT: str = "namespace lib\n\n@sealed\n/// Only made here.\npub struct Token {\n    pub id: u64\n}\n@sealed pub struct Jam { pub at: u64 }\n@derive(Eq)\n@sealed\npub trait Mark {\n    fn mark(x: Self) -> u64\n}\n@sealed pub service Gate { fn open() -> u64 }\npub struct Free { pub n: u64 }\n"
+
+test "offers: what is sealed is read, and nothing else is" {
+    let shapes = scan_shapes(split_lines(SHUT))
+    assert [s.name.clone() for s in shapes] == ["lib.Token", "lib.Jam", "lib.Free"].to_vec()
+    assert [is_shut(s.home, "app") for s in shapes] == [true, true, false].to_vec()
+    assert shapes.all({ s => !is_shut(s.home, "lib") })
+    let all = scan_contracts(split_lines(SHUT))
+    assert [c.name.clone() for c in all] == ["lib.Mark", "lib.Gate"].to_vec()
+    assert all.all({ c => is_shut(c.home, "app") })
+    // An attribute of somebody else's that goes by the same name.
+    assert scan_shapes(split_lines("namespace lib\n@pkg.sealed\npub struct A { n: u64 }\n@sealed(x)\npub struct B { n: u64 }\n")).all({ s => s.home is .None })
+}
+
+/// The caret where `^` stands in `body`, in a project that also has `SHUT`.
+priv fn beside(body: str) -> App {
+    let i = (try body.find("^")).ok() ?? 0
+    let a = offer_app("${body[0..i]}${body[i + 1..]}")
+    for s in scan_shapes(split_lines(SHUT)) { a.shapes.push(Shape { path: "/p/src/lib.blood", ..s.clone() }) }
+    for c in scan_contracts(split_lines(SHUT)) { a.contracts.push(Contract { path: "/p/src/lib.blood", ..c.clone() }) }
+    a.known.push(Known { name: "lib.take", kind: "fn", sig: "pub fn lib.take() -> u64 fails { app.Bad, Jam }" })
+    a.known.push(Known { name: "lib.pour", kind: "fn", sig: "pub fn lib.pour() -> u64 needs { Gate } fails { Spill }" })
+    a.shapes.push(Shape { path: "/p/src/lib.blood", name: "lib.Spill", is_enum: true, parts: [("All", "")] })
+    a.docs[0].buf.select(Sel.point(end_of(Pos {}, "$LOG${body[0..i]}")))
+    a.predict(0)
+    a
+}
+
+test "offers: nothing that is sealed elsewhere is written out" {
+    // Not its fields, not its methods.
+    assert beside("fn f() {\n    let t = lib.Token {\n        ^\n    }\n}\n").docs[0].ghost is .None
+    assert beside("fn f() {\n    let t = lib.Free {\n        ^\n    }\n}\n").docs[0].ghost is .Some(_)
+    assert beside("struct Dog { n: u64 }\nimpl lib.Mark for Dog {\n    ^\n}\n").docs[0].ghost is .None
+    // No pattern may name it, so the last arm takes it.
+    let a = beside("fn f() -> u64 {\n    try { lib.take()? } catch {\n        ^\n    }\n}\n")
+    let text = taken(mut a, 0)
+    assert text.contains("Bad.Odd => 0\n        _ => 0\n") && !text.contains("Jam")
+}
+
+test "offers: a signature names things the way its own namespace does" {
+    let a = beside("fn f() -> u64 {\n    try { lib.pour()? } catch {\n        ^\n    }\n}\n")
+    assert taken(mut a, 0).contains("        lib.Spill.All => 0\n")
+}
+
+test "offers: attributes that fit what is below" {
+    assert derivable("namespace app\n@^\npub struct P { x: f64 }\n") == ["derive", "sealed"].to_vec()
+    assert derivable("namespace app\n@se^\n/// Words.\npub trait T {\n}\n") == ["sealed"].to_vec()
+    assert derivable("namespace app\n@^\npub enum E { A }\n") == ["derive"].to_vec()
+    assert derivable("namespace app\n@derive(Eq)\n@^\npub struct P { x: f64 }\n").contains("sealed")
+    assert derivable("namespace app\n@^\n@sealed\nlinear struct P { x: f64 }\n").is_empty()
+    assert derivable("namespace app\n@^\nfn f() {}\n").is_empty()
+    assert derivable("namespace app\n@sealed @derive(^)\npub struct P { x: str }\n") == ["Eq", "Ord", "Hash", "Show", "Default", "std.Json"].to_vec()
+}

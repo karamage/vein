@@ -179,6 +179,20 @@ priv fn Facts.symbol(mut facts: Facts, ts: Vec<Spot>, i: u64, lines: Vec<str>, k
     facts.put(Fact { key: label.clone(), label, owner: "", at: ts[i].pos() })
 }
 
+/// Sealing a type closes it to other namespaces, and opening it again lets them in. Both change what
+/// callers can write without changing any signature.
+priv fn Facts.seal(mut facts: Facts, ts: Vec<Spot>, at: u64, scope: str) {
+    if at + 2 >= ts.len() || ts[at + 1].name != "sealed" || ts[at + 2].name == "(" || ts[at + 2].name == "." { return }
+    for i in at + 2..ts.len() {
+        let t = ts[i].name
+        if t == "{" || t == "fn" || t == "enum" { return }
+        if t != "struct" && t != "trait" && t != "service" { continue }
+        let name = dotted(ts, i + 1)
+        if !name.is_empty() { facts.put(Fact { key: "sealed $scope.$name", label: "@sealed $name", owner: "", at: ts[at].pos() }) }
+        return
+    }
+}
+
 /// A clone already present on a rewritten line does not count twice. Match occurrences
 /// by receiver within a hunk, never cancelling a removal against an unrelated addition.
 priv fn read_facts(lines: Vec<str>, hunks: Vec<Hunk>, old: bool) -> Facts {
@@ -201,6 +215,7 @@ priv fn read_facts(lines: Vec<str>, hunks: Vec<Hunk>, old: bool) -> Facts {
             if t == "@" && i + 2 < ts.len() && ts[i + 1].name == "export" && ts[i + 2].name == "(" {
                 facts.symbol(ts, i + 3, lines, "export")
             }
+            if t == "@" { facts.seal(ts, i, scope) }
         }
         if external && depth == 1 && t == "=" { facts.symbol(ts, i + 1, lines, "import") }
         if t == "{" { depth += 1 }

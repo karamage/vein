@@ -51,6 +51,16 @@ test "semantic: clone sites and explicit FFI symbols survive strings and comment
     assert d.groups[4].sites.len() == 1
 }
 
+test "semantic: what is sealed and what is opened" {
+    let old = "namespace a\npub struct Token { id: u64 }\n@sealed\npub service Gate { fn open() }\n@sealed @derive(Eq) pub struct Kept { n: u64 }"
+    let new = "namespace a\n/// Doc.\n@derive(Eq)\n@sealed\npub linear struct Token { id: u64 }\npub service Gate { fn open() }\n@derive(Eq)\n@sealed\npub struct Kept { n: u64 }"
+    let d = changes(old, new)
+    assert labels(d) == ["+ @sealed Token", "− @sealed Gate"]
+    assert d.groups[0].sites[0].at == Pos.at(3, 0)
+    // Neither somebody else's attribute nor a word in a comment or a string.
+    assert changes("struct A {}", "@pkg.sealed\n// @sealed\n@note(\"@sealed\")\nstruct A {}").groups.is_empty()
+}
+
 priv fn review_app() -> App {
     let a = App.new("/p", "/h", Tools {})
     a.w = 1400.0
