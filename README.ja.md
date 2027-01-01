@@ -211,7 +211,7 @@ Blood コンパイラの言語サーバー（`blood lsp`）は別プロセスと
 ### 必要なもの
 
 - **macOS 15 以降**（Apple silicon 搭載 Mac）
-- **[`blood` コンパイラ](https://blood-lang.org)**（`0.0.26` で検証済み） — `PATH` や `~/.blood/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`.toolchain/blood` から自動検出します。別のパスを指定したい場合は環境変数 `VEIN_BLOOD` を設定してください。
+- **[`blood` コンパイラ](https://blood-lang.org)**（`0.0.29` で検証済み） — `PATH` や `~/.blood/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`.toolchain/blood` から自動検出します。別のパスを指定したい場合は環境変数 `VEIN_BLOOD` を設定してください。
 - **[Claude Code](https://claude.com/claude-code)**（`claude`）または **`ANTHROPIC_API_KEY`** — *任意*（AI エージェント、`⌘K`、AI コマンド、*AI suggestions* を使う場合のみ必要）
 
 ### ソースからビルドする
@@ -223,7 +223,7 @@ scripts/app.sh          # build/Vein.app をビルド（--opt z --lto thin で�
 open build/Vein.app     # または直接起動: build/vein path/to/project
 ```
 
-- Vein のビルドに使うコンパイラは `package.blood` で `0.0.26` に固定しています。
+- Vein のビルドに使うコンパイラは `package.blood` で `0.0.29` に固定しています。
 - 開発中に高速なデバッグビルドを行いたい場合は `scripts/app.sh --dev` を使えます。
 - ローカルでビルドした `.app` は、ビルド時に使ったコンパイラの場所（`VEIN_BLOOD`）を `Info.plist` に記憶するため、Dock や Finder から起動してもそのまま動作します。
 - パスを指定せずに起動すると、前回開いていたプロジェクトを自動で開きます。
