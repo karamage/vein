@@ -2,7 +2,8 @@
 namespace vein
 
 pub fn tool_list(edits: bool) -> str {
-    let tools = "[${tool("read_file", "Read a text file of the project. Lines come back numbered.", "\"path\":{\"type\":\"string\",\"description\":\"Relative to the project\"}", "\"path\"")},${tool("list_files", "List every file in the project.", "", "")},${tool("search", "Find a literal string in the project's files.", "\"query\":{\"type\":\"string\"}", "\"query\"")},${tool("blood", "Run the Blood command line and get its output. Allowed verbs: check, test, lint, map, show, guide.", "\"args\":{\"type\":\"string\",\"description\":\"For example: show --docs std.Vec.push\"}", "\"args\"")}"
+    let verbs = if edits { "check, test, lint, map, show, guide" } else { "map, show, guide" }
+    let tools = "[${tool("read_file", "Read a text file of the project. Lines come back numbered.", "\"path\":{\"type\":\"string\",\"description\":\"Relative to the project\"}", "\"path\"")},${tool("list_files", "List every file in the project.", "", "")},${tool("search", "Find a literal string in the project's files.", "\"query\":{\"type\":\"string\"}", "\"query\"")},${tool("blood", "Run the Blood command line and get its output. Allowed verbs: $verbs.", "\"args\":{\"type\":\"string\",\"description\":\"For example: show --docs std.Vec.push\"}", "\"args\"")}"
     if edits {
         tools.push(",${tool("edit_file", "Replace one exact occurrence of old_text in a file with new_text. old_text must appear exactly once, so include enough around it.", "\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}", "\"path\",\"old_text\",\"new_text\"")}")
         tools.push(",${tool("write_file", "Create a file, or replace all of it.", "\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}", "\"path\",\"text\"")}")
@@ -51,11 +52,23 @@ pub fn App.next_tool(mut a: App) {
     let c = a.chat.calls[0].clone()
     a.chat.status = tool_verb(c.name)
     if c.name == "blood" {
+        if a.root.is_empty() { a.tool_done(false, "No project is open"); return }
         let args = sub_str(c.input, "args").split_whitespace()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
-        if !has(["check", "test", "lint", "map", "show", "guide"], verb) { a.tool_done(false, "Only check, test, lint, map, show and guide are allowed."); return }
+        let allowed: Vec<str> = if a.chat.edits { ["check", "test", "lint", "map", "show", "guide"] } else { ["map", "show", "guide"] }
+        if !has(allowed, verb) {
+            a.tool_done(false, if a.chat.edits { "Only check, test, lint, map, show and guide are allowed." } else { "In read-only mode, only map, show and guide are allowed." })
+            return
+        }
         let argv: Vec<str> = [a.tools.blood.clone()]
-        for x in args { argv.push(x.trim_matches("'\"")) }
+        for x in args {
+            let tok = x.trim_matches("'\"")
+            if is_blocked_blood_flag(tok) {
+                a.tool_done(false, "Flag '$tok' is not allowed.")
+                return
+            }
+            argv.push(tok)
+        }
         a.ask_for(.Start { job: .Tool, argv, cwd: a.root.clone(), input: "", keep_open: false })
         return
     }
@@ -80,10 +93,22 @@ pub fn App.tool_done(mut a: App, ok: bool, output: str) {
     a.next_tool()
 }
 
+priv fn is_blocked_blood_flag(tok: str) -> bool {
+    tok == "--fix" || tok == "--update"
+        || tok == "--db" || tok.starts_with("--db=")
+        || tok == "--slot" || tok.starts_with("--slot=")
+        || tok == "--store-branch" || tok.starts_with("--store-branch=")
+        || tok == "--self-profile" || tok.starts_with("--self-profile=")
+        || tok.starts_with("--self-profile-")
+}
+
 /// Where a tool may look: inside the project, whatever the path tries.
 pub fn inside_root(root: str, path: str) -> Option<str> {
-    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { "$root/$path" })
-    if full.starts_with("$root/") { .Some(full) } else { .None }
+    if root.is_empty() { return .None }
+    let base = if root.ends_with("/") && root.len() > 1 { root[0..root.len() - 1].clone() } else { root.clone() }
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { "$base/$path" })
+    let ok = if base == "/" { full.starts_with("/") } else { full.starts_with("$base/") }
+    if ok { .Some(full) } else { .None }
 }
 
 /// The edit itself, apart from the file: exactly one match or a reason why not.

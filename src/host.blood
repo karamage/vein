@@ -37,7 +37,12 @@ pub struct Host {
     priv home: str
     /// `PATH` for children, with the compiler's folder in front.
     priv path: str
+    /// Environment for general child processes (credentials stripped).
     priv env: Vec<str>
+    /// Full environment reserved for API requests sent through `curl`.
+    priv ai_env: Vec<str>
+    /// Exact curl program path allowed to receive `ai_env`.
+    priv curl: str
     priv seen: Map<str, u64> = Map.new()
     priv snap: Map<str, u64> = Map.new()
     priv looked: u64 = 0
@@ -88,15 +93,55 @@ priv fn seek(name: str, path: str) -> str needs { std.sys.Fs } {
     for d in path.split(":") {
         if !d.starts_with("/") { continue }
         let full = "$d/$name"
-        if (try std.sys.Fs.stat(full)) is .Ok(s) && !(s.kind is .Dir) && s.mode & 0o111 != 0 { return full }
+        if stat_follow(full) is .Ok(s) && !(s.kind is .Dir) && s.mode & 0o111 != 0 { return full }
     }
     ""
+}
+
+priv fn is_secret_env(name: str) -> bool {
+    let u = std.text.upper(name)
+    u == "ANTHROPIC_API_KEY"
+        || u == "AWS_ACCESS_KEY_ID"
+        || u == "AWS_SECRET_ACCESS_KEY"
+        || u == "GOOGLE_APPLICATION_CREDENTIALS"
+        || u == "PRIVATE_KEY"
+        || u == "DATABASE_URL"
+        || u == "REDIS_URL"
+        || u == "POSTGRES_URL"
+        || u == "MONGODB_URI"
+        || u == "PGPASSWORD"
+        || u.ends_with("_API_KEY")
+        || u.ends_with("_SECRET")
+        || u.ends_with("_SECRET_KEY")
+        || u.ends_with("_ACCESS_KEY")
+        || u.ends_with("_PRIVATE_KEY")
+        || u.ends_with("_TOKEN")
+        || u.ends_with("_PASSWORD")
+        || u.ends_with("_PASSWD")
+        || u.ends_with("_PASS")
+        || u.ends_with("_CREDENTIAL")
+        || u.ends_with("_CREDENTIALS")
+        || (u != "PWD" && u != "OLDPWD" && u.ends_with("_PWD"))
+}
+
+priv fn env_for_job(h: Host, job: Job, prog: str) -> Vec<str> {
+    let needs_key = (job is .Agent | .Inline | .Tab | .Message) && !h.curl.is_empty() && prog == h.curl
+    if needs_key { h.ai_env.clone() } else { h.env.clone() }
 }
 
 pub fn Host.new(root: str, home: str, path: str) -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     sweep_old()
     let env: Vec<str> = ["PATH=$path", "TERM=dumb", "NO_COLOR=1"]
-    for e in std.sys.Env.vars() { if e.0 != "PATH" && e.0 != "TERM" && e.0 != "NO_COLOR" { env.push("${e.0}=${e.1}") } }
+    let ai_env: Vec<str> = ["PATH=$path", "TERM=dumb", "NO_COLOR=1"]
+    for e in std.sys.Env.vars() {
+        if e.0 == "PATH" || e.0 == "TERM" || e.0 == "NO_COLOR" { continue }
+        if e.0 == "ANTHROPIC_API_KEY" { ai_env.push("${e.0}=${e.1}") }
+        if is_secret_env(e.0) { continue }
+        env.push("${e.0}=${e.1}")
+        ai_env.push("${e.0}=${e.1}")
+    }
+    let raw_curl = std.sys.Env.var_non_empty("VEIN_CURL") ?? "/usr/bin/curl"
+    let curl = if raw_curl.starts_with("/") { raw_curl } else { "/usr/bin/curl" }
     let watcher: Vec<watch.Watch> = Vec.new_linear<watch.Watch>()
     let watch_root = ""
     if !root.is_empty() {
@@ -114,7 +159,7 @@ pub fn Host.new(root: str, home: str, path: str) -> Host needs { std.sys.Env, st
             }
         }
     }
-    Host { watcher, watch_root, root: root.clone(), home: home.clone(), path: path.clone(), env }
+    Host { watcher, watch_root, root: root.clone(), home: home.clone(), path: path.clone(), env, ai_env, curl }
 }
 
 priv fn why(e: std.sys.IoError) -> str {
@@ -243,10 +288,12 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
             for e in a.tree {
                 if e.is_dir || !e.path.ends_with(".blood") { continue }
                 let full = "${h.root}/${e.path}"
+                if !stays_in(h.root, parent_of(full)) || !stays_in(h.root, full) { continue }
                 let .Ok(s) = try std.sys.Fs.stat(full) else { continue }
+                if s.kind is .Symlink || s.kind is .Dir { continue }
                 now.insert(full.clone(), stamp_of(s))
                 if h.seen.get_cloned(full) == Option<u64>.Some(stamp_of(s)) || s.len > 2_000_000 { continue }
-                if read_file(full) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
+                if read_file_bounded(full, true) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
             }
             for s in a.sources { if now.get_cloned(s.path) is .None { out.push(Saved { path: s.path.clone(), text: "" }) } }
             h.seen = now
@@ -260,11 +307,12 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
             for e in found {
                 if e.is_dir || is_binary(e.path) { continue }
                 let full = "${h.root}/${e.path}"
+                if !stays_in(h.root, parent_of(full)) || !stays_in(h.root, full) { continue }
                 let .Ok(s) = try std.sys.Fs.stat(full) else { continue }
-                if s.len > 1_000_000 { continue }
+                if s.kind is .Symlink || s.kind is .Dir || s.len > 1_000_000 { continue }
                 now.insert(full.clone(), stamp_of(s))
                 if !first && h.snap.get_cloned(full) == Option<u64>.Some(stamp_of(s)) { continue }
-                if read_file(full) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
+                if read_file_bounded(full, true) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
             }
             if !first {
                 for path in h.snap.keys_view() {
@@ -291,13 +339,19 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
         .TermStop => h.stop_shell()
         .ClipSet { text } => { h.clip = text.clone(); if h.window != 0 { let _ = ui.WindowHost.clipboard_write(h.window, text) } }
         .ClipGet => a.on_ev(.Clip { text: h.read_clip() })
-        .Remove { path } => { let _ = try std.sys.Fs.remove(path); a.timers.tree = a.after(50) }
+        .Remove { path } => {
+            if !h.root.is_empty() && inside_root_clean(h.root, path) && stays_in(h.root, parent_of(path)) {
+                if (try std.sys.Fs.remove(path)) is .Err(e) { a.say("Couldn't remove ${base_name(path)}: ${why(e)}") }
+                a.timers.tree = a.after(50)
+            }
+        }
         .Trash { path } => {
             if !h.root.is_empty() && inside_root_clean(h.root, path) && stays_in(h.root, parent_of(path)) {
                 let has_trash = (try std.sys.Fs.exists("/usr/bin/trash")) is .Ok(true)
                 if has_trash {
                     let c = std.sys.command("/usr/bin/trash")
                     c.args = [path.clone()]
+                    c.env = .Some(h.env.clone())
                     c.timeout_ns = 5000 * MS
                     match try std.sys.Process.run_status(c) {
                         .Ok(out) if out.status is .Code { code: 0 } => a.say("Moved ${base_name(path)} to Trash")
@@ -314,17 +368,15 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
             }
         }
         .CreateFile { path } => {
-            if !h.root.is_empty() && inside_root_clean(h.root, path) {
+            if !h.root.is_empty() && stays_in_for_write(h.root, path) {
                 let parent = parent_of(path)
                 if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) {
                     a.say("Couldn't create ${base_name(path)}: ${why(e)}")
                 } else if !stays_in(h.root, parent) {
                     a.say("Couldn't create ${base_name(path)}: path is outside the project")
-                } else if (try std.sys.Fs.exists(path)) is .Ok(true) {
-                    a.say("Already exists: ${base_name(path)}")
                 } else {
-                    let err = write_file(path, "")
-                    if !err.is_empty() { a.say("Couldn't create ${base_name(path)}: $err") }
+                    let err = create_empty_file(path)
+                    if err == "exists" { a.say("Already exists: ${base_name(path)}") } else if !err.is_empty() { a.say("Couldn't create ${base_name(path)}: $err") }
                 }
                 a.timers.tree = a.after(50)
             }
@@ -341,26 +393,26 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
             }
         }
         .MakeDir { path } => {
-            if !h.root.is_empty() && inside_root_clean(h.root, path) {
+            if !h.root.is_empty() && stays_in_for_write(h.root, path) {
                 if (try std.sys.Fs.make_dir_all(path)) is .Err(e) { a.say("Couldn't create ${base_name(path)}: ${why(e)}") }
                 a.timers.tree = a.after(50)
             }
         }
         .Folders { typed } => a.on_ev(.Folders { typed, found: folders_like(typed) })
-        .Reveal { path } => if path.starts_with("https://") || path.starts_with("/") {
+        .Reveal { path } => if is_safe_https_url(path) {
             let c = std.sys.command("/usr/bin/open")
-            c.args = [path]
-            c.timeout_ns = 3000 * MS
-            let _: Option<std.sys.Output> = try std.sys.Process.run(c)
-        }
-        .RevealItem { path } => if !h.root.is_empty() && (path == h.root || inside_root_clean(h.root, path)) {
-            let c = std.sys.command("/usr/bin/open")
-            c.args = ["-R", path.clone()]
+            c.args = ["--", path.clone()]
+            c.env = .Some(h.env.clone())
             c.timeout_ns = 3000 * MS
             match try std.sys.Process.run_status(c) {
                 .Ok(out) if out.status is .Code { code: 0 } => ()
-                _ => a.say("Couldn't reveal ${base_name(path)}")
+                _ => a.say("Couldn't open link")
             }
+        } else if !h.root.is_empty() && inside_root_clean(h.root, path) && stays_in(h.root, parent_of(path)) {
+            reveal_path(h, mut a, path)
+        }
+        .RevealItem { path } => if !h.root.is_empty() && (path == h.root || (inside_root_clean(h.root, path) && stays_in(h.root, parent_of(path)))) {
+            reveal_path(h, mut a, path)
         }
         .Quit => h.quit = true
     }
@@ -399,8 +451,27 @@ priv fn Host.perform(mut h: Host, mut a: App, job: Job, dir: str, r: Rehearsal) 
     h.launch(mut a, job, r.argv, copy, "", false, dir, .None)
 }
 
+priv fn is_safe_https_url(u: str) -> bool {
+    if !u.starts_with("https://") || u.len() <= 8 { return false }
+    let bytes: [u8] = u
+    for b in bytes { if b <= 0x20u8 || b == 0x7fu8 { return false } }
+    true
+}
+
+priv fn reveal_path(h: Host, mut a: App, path: str) needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/open")
+    c.args = ["-R", path.clone()]
+    c.env = .Some(h.env.clone())
+    c.timeout_ns = 3000 * MS
+    match try std.sys.Process.run_status(c) {
+        .Ok(out) if out.status is .Code { code: 0 } => ()
+        _ => a.say("Couldn't reveal ${base_name(path)}")
+    }
+}
+
 /// Whether `path` is spelled as something below `root`, without a way back up.
 priv fn inside_root_clean(root: str, path: str) -> bool {
+    if root.is_empty() || path.ends_with("/") || path.ends_with("/.") { return false }
     let base = if root.ends_with("/") && root.len() > 1 { root[0..root.len() - 1] } else { root }
     if base == "/" { return path.starts_with("/") && !path.contains("/../") && !path.ends_with("/..") }
     path.starts_with("$base/") && !path.contains("/../") && !path.ends_with("/..")
@@ -418,7 +489,30 @@ priv fn is_taken(from: str, to: str) -> bool needs { std.sys.Fs } {
 priv fn stays_in(dir: str, path: str) -> bool needs { std.sys.Fs } {
     let .Ok(top) = try std.sys.Fs.resolve(dir) else { return false }
     let .Ok(full) = try std.sys.Fs.resolve(path) else { return false }
-    full == top || full.starts_with("$top/")
+    if top == "/" { full.starts_with("/") } else { full == top || full.starts_with("$top/") }
+}
+
+/// Checks confinement before creating directories or writing a file: the nearest existing ancestor
+/// must stay inside `root`, and if `path` already exists (including a symlink) it must stay inside too.
+priv fn stays_in_for_write(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !inside_root_clean(root, path) { return false }
+    let d = parent_of(path)
+    while !d.is_empty() && d != "/" {
+        if (try std.sys.Fs.exists(d)) is .Ok(true) {
+            if !stays_in(root, d) { return false }
+            break
+        }
+        let up = parent_of(d)
+        if up == d { return false }
+        d = up
+    }
+    if d == "/" && !stays_in(root, d) { return false }
+    if (try std.sys.Fs.exists(path)) is .Ok(true) { return stays_in(root, path) }
+    true
+}
+
+priv fn stat_follow(path: str) -> Result<std.sys.Stat, std.sys.IoError> needs { std.sys.Fs } {
+    try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
 }
 
 /// Removes a copy of the project. What a killed process was still writing can get in the way, so
@@ -460,10 +554,24 @@ priv fn Host.read_clip(h: Host) -> str needs { ui.WindowHost } {
 }
 
 priv fn read_file(path: str) -> Result<(str, u64), str> needs { std.sys.Fs } {
-    let s = match try std.sys.Fs.stat(path) { .Ok(s) => s, .Err(e) => return .Err(why(e)) }
+    read_file_bounded(path, false)
+}
+
+priv fn read_file_bounded(path: str, nofollow: bool) -> Result<(str, u64), str> needs { std.sys.Fs } {
+    let s = if nofollow {
+        match try std.sys.Fs.stat(path) { .Ok(s) => s, .Err(e) => return .Err(why(e)) }
+    } else {
+        match stat_follow(path) { .Ok(s) => s, .Err(e) => return .Err(why(e)) }
+    }
     if s.kind is .Dir { return .Err("it is a folder") }
+    if nofollow && s.kind is .Symlink { return .Err("refusing to follow a symlink") }
     if s.len > 20_000_000 { return .Err("it is larger than 20 MB") }
-    let bytes = match try std.sys.Fs.read(path) { .Ok(b) => b, .Err(e) => return .Err(why(e)) }
+    let raw = if nofollow {
+        match try std.sys.Fs.read_regular_bounded_nofollow(path, 20_000_000) { .Ok(b) => b, .Err(e) => return .Err(why(e)) }
+    } else {
+        match try std.sys.Fs.read_regular_bounded(path, 20_000_000) { .Ok(b) => b, .Err(e) => return .Err(why(e)) }
+    }
+    let bytes = std.bytes.Bytes.into_vec(raw)
     for i in 0..if bytes.len() < 4096 { bytes.len() } else { 4096 } { if bytes[i] == 0 { return .Err("it isn't a text file") } }
     match try std.text.from_utf8(bytes) { .Ok(t) => .Ok((t.clone(), stamp_of(s))), .Err(_) => .Err("it isn't UTF-8 text") }
 }
@@ -472,6 +580,27 @@ priv fn read_file(path: str) -> Result<(str, u64), str> needs { std.sys.Fs } {
 priv fn write_file(path: str, text: str) -> str needs { std.sys.Fs } {
     let dir = parent_of(path)
     if !dir.is_empty() { if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { return why(e) } }
+    match try std.sys.Fs.write_atomic(path, text) { .Ok(_) => "", .Err(e) => why(e) }
+}
+
+/// Atomically creates a new empty file without replacing an existing one (`O_CREAT | O_EXCL`).
+priv fn create_empty_file(path: str) -> str needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+        e => return if e.kind is .Exists { "exists" } else { why(e) }
+    }
+    match try std.sys.Fs.close(move fd) { .Ok(_) => "", .Err(e) => why(e) }
+}
+
+/// Writes a file on behalf of an agent tool, refusing symlinks and verifying containment before and after mkdir.
+priv fn write_tool_file(root: str, path: str, text: str) -> str needs { std.sys.Fs } {
+    if !stays_in_for_write(root, path) { return "path is outside the project" }
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .Symlink { return "refusing to write through a symlink" }
+    let dir = parent_of(path)
+    if !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { return why(e) }
+        if !stays_in(root, dir) { return "path is outside the project" }
+    }
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .Symlink { return "refusing to write through a symlink" }
     match try std.sys.Fs.write_atomic(path, text) { .Ok(_) => "", .Err(e) => why(e) }
 }
 
@@ -505,7 +634,7 @@ priv fn folders_like(typed: str) -> Vec<(str, bool)> needs { std.sys.Fs } {
     out
 }
 
-priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { match stat_follow(path) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
 
 priv fn is_project(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("$dir/package.blood")) == Result<bool, std.sys.IoError>.Ok(true) }
 
@@ -538,6 +667,7 @@ priv fn walk(root: str, dir: str, mut out: Vec<Entry>) needs { std.sys.Fs } {
 // --- the agent's file tools --------------------------------------------------------------------------
 
 priv fn Host.tool(mut h: Host, name: str, input: std.json.Value, tree: Vec<Entry>) -> (bool, str) needs { std.sys.Fs } {
+    if h.root.is_empty() { return (false, "No project is open") }
     if name == "search" {
         let what = sub_str(input, "query")
         if what.is_empty() { return (false, "query is missing") }
@@ -545,7 +675,9 @@ priv fn Host.tool(mut h: Host, name: str, input: std.json.Value, tree: Vec<Entry
         let n: u64 = 0
         for e in tree {
             if e.is_dir || is_binary(e.path) || n >= 200 { continue }
-            let .Ok((text, _)) = read_file("${h.root}/${e.path}") else { continue }
+            let .Some(full) = inside_root(h.root, e.path) else { continue }
+            if !stays_in(h.root, parent_of(full)) || !stays_in(h.root, full) { continue }
+            let .Ok((text, _)) = read_file_bounded(full, true) else { continue }
             if !text.contains(what) { continue }
             let k: u64 = 0
             for l in split_lines(text) {
@@ -558,8 +690,10 @@ priv fn Host.tool(mut h: Host, name: str, input: std.json.Value, tree: Vec<Entry
     let given = sub_str(input, "path")
     if given.is_empty() { return (false, "path is missing") }
     let .Some(path) = inside_root(h.root, given) else { return (false, "$given is outside the project") }
+    let ok = if name == "write_file" { stays_in_for_write(h.root, path) } else { stays_in(h.root, parent_of(path)) && stays_in(h.root, path) }
+    if !ok { return (false, "$given is outside the project") }
     match name {
-        "read_file" => match read_file(path) {
+        "read_file" => match read_file_bounded(path, true) {
             .Ok((text, _)) => {
                 let out = std.text.Builder.new()
                 let k: u64 = 0
@@ -569,15 +703,15 @@ priv fn Host.tool(mut h: Host, name: str, input: std.json.Value, tree: Vec<Entry
             .Err(e) => (false, "Can't read $given: $e")
         }
         "write_file" => {
-            if input.get_view("text") is .None { return (false, "text is missing") }
-            let e = write_file(path, sub_str(input, "text"))
+            if !(input.get_view("text") is .Some(tv) && tv.is_str()) { return (false, "text is missing") }
+            let e = write_tool_file(h.root, path, sub_str(input, "text"))
             if e.is_empty() { (true, "Wrote $given") } else { (false, "Can't write $given: $e") }
         }
         "edit_file" => {
-            if input.get_view("new_text") is .None { return (false, "new_text is missing") }
-            let text = match read_file(path) { .Ok((t, _)) => t, .Err(e) => return (false, "Can't read $given: $e") }
+            if !(input.get_view("new_text") is .Some(nv) && nv.is_str()) { return (false, "new_text is missing") }
+            let text = match read_file_bounded(path, true) { .Ok((t, _)) => t, .Err(e) => return (false, "Can't read $given: $e") }
             match edit_once(text, sub_str(input, "old_text"), sub_str(input, "new_text")) {
-                .Ok(next) => { let e = write_file(path, next); if e.is_empty() { (true, "Edited $given") } else { (false, "Can't write $given: $e") } }
+                .Ok(next) => { let e = write_tool_file(h.root, path, next); if e.is_empty() { (true, "Edited $given") } else { (false, "Can't write $given: $e") } }
                 .Err(e) => (false, e)
             }
         }
@@ -599,7 +733,7 @@ priv fn Host.launch(mut h: Host, mut a: App, job: Job, argv: Vec<str>, cwd: str,
     let c = std.sys.command(argv[0])
     c.args = Vec.from_fn<str>(argv.len() - 1, { i => argv[i + 1].clone() })
     c.cwd = cwd.clone()
-    c.env = .Some(h.env.clone())
+    c.env = .Some(env_for_job(h, job, argv[0]))
     match try std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) {
         .Ok(child) => {
             let todo = bytes_of(input)

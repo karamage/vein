@@ -116,3 +116,494 @@ test "rename: a file whose name differs only in case is not overwritten, and the
 }
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+
+test "security: inside_root handles empty root, root slash, trailing slash, and escapes" {
+    assert inside_root("", "a.blood") is .None
+    assert inside_root("/", "a.blood") == Option<str>.Some("/a.blood")
+    assert inside_root("/p/", "src/main.blood") == Option<str>.Some("/p/src/main.blood")
+    assert inside_root("/p", "../outside.txt") is .None
+    assert inside_root("/p", "/p2/secret.txt") is .None
+    assert inside_root("/p", "/etc/passwd") is .None
+    assert inside_root("/p", "src/../main.blood") == Option<str>.Some("/p/main.blood")
+}
+
+test "security: stays_in_for_write refuses symlinked ancestors and symlink targets" {
+    provide { std.sys.MemFs() } {
+        for d in ["/p/src", "/outside"] { assert (try std.sys.Fs.make_dir_all(d)) is .Ok(_) }
+        assert write_file("/outside/secret.txt", "top-secret").is_empty()
+        assert (try std.sys.Fs.symlink("/outside", "/p/escape_dir")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("/outside/secret.txt", "/p/escape_file")) is .Ok(_)
+        assert stays_in_for_write("/p", "/p/src/new.blood")
+        assert stays_in_for_write("/p", "/p/new_dir/deep/file.blood")
+        assert !stays_in_for_write("/p", "/p/escape_dir/new.blood")
+        assert !stays_in_for_write("/p", "/p/escape_dir/nested/deep.blood")
+        assert !stays_in_for_write("/p", "/p/escape_file")
+        assert !stays_in_for_write("/p", "/outside/secret.txt")
+        assert !stays_in_for_write("/p", "/p/../outside/secret.txt")
+    }
+}
+
+/// Runs one agent tool request through `Host.turn` and returns the `(ok, output)` from the wire `tool_result`.
+priv fn run_tool(mut h: Host, mut a: App, name: str, input: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    a.chat.busy = true
+    a.chat.calls = [ToolCall { id: "t1", name: name.clone(), input: parse_json(input) }]
+    a.chat.results = []
+    a.chat.wire = []
+    a.reqs = [.Tool { name: name.clone(), input: parse_json(input) }]
+    let _ = h.turn(mut a)
+    a.reqs = []
+    a.chat.busy = false
+    if a.chat.wire.is_empty() { return (false, "no result") }
+    let items = list_of(sub(a.chat.wire[0], "content"))
+    if items.is_empty() { return (false, "no result") }
+    let res = items[0].clone()
+    let is_err = match res.get_view("is_error") { .Some(v) => v.as_bool() ?? false, .None => false }
+    (!is_err, sub_str(res, "content"))
+}
+
+test "security: Host.tool blocks symlink escapes, internal symlinks, and empty root" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-sec-tool") else { assert false; return }
+        let base = td.path().clone()
+        defer { let _ = try td.close() }
+        let root = "$base/project"
+        let outside = "$base/outside"
+        for d in ["$root/src", outside.clone()] { assert (try std.sys.Fs.make_dir_all(d)) is .Ok(_) }
+        assert write_file("$root/src/ok.blood", "pub fn hi() { \"secret-needle\" }").is_empty()
+        assert write_file("$outside/secret.txt", "secret-needle").is_empty()
+        assert (try std.sys.Fs.symlink("$outside/secret.txt", "$root/link_file.txt")) is .Ok(_)
+        assert (try std.sys.Fs.symlink(outside, "$root/link_dir")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$root/src/ok.blood", "$root/internal_link.blood")) is .Ok(_)
+
+        let h = Host.new(root, base, "/usr/bin:/bin")
+        defer Host.close(move h)
+        let a = App.new(root, base, Tools {})
+        a.now = std.sys.Clock.now()
+
+        let (ok_r1, out_r1) = run_tool(mut h, mut a, "read_file", "{\"path\":\"link_file.txt\"}")
+        assert !ok_r1 && out_r1 != "no result" && out_r1.contains("outside")
+        let (ok_r2, out_r2) = run_tool(mut h, mut a, "read_file", "{\"path\":\"link_dir/secret.txt\"}")
+        assert !ok_r2 && out_r2 != "no result" && out_r2.contains("outside")
+        let (ok_r3, out_r3) = run_tool(mut h, mut a, "read_file", "{\"path\":\"internal_link.blood\"}")
+        assert !ok_r3 && out_r3 != "no result" && out_r3.contains("symlink")
+        let (ok_r4, out_r4) = run_tool(mut h, mut a, "read_file", "{\"path\":\"src/ok.blood\"}")
+        assert ok_r4 && out_r4.contains("pub fn hi")
+
+        let (ok_w1, out_w1) = run_tool(mut h, mut a, "write_file", "{\"path\":\"link_dir/sub/pwn.txt\",\"text\":\"bad\"}")
+        assert !ok_w1 && out_w1.contains("outside")
+        assert !is_there("$outside/sub")
+        let (ok_w2, out_w2) = run_tool(mut h, mut a, "write_file", "{\"path\":\"link_file.txt\",\"text\":\"bad\"}")
+        assert !ok_w2 && out_w2.contains("outside")
+        let (ok_w3, out_w3) = run_tool(mut h, mut a, "write_file", "{\"path\":\"internal_link.blood\",\"text\":\"bad\"}")
+        assert !ok_w3 && out_w3.contains("symlink")
+        assert read_file("$outside/secret.txt") is .Ok((t1, _)) && t1 == "secret-needle"
+        assert read_file("$root/src/ok.blood") is .Ok((t2, _)) && t2.contains("pub fn hi")
+        let (ok_w4, _) = run_tool(mut h, mut a, "write_file", "{\"path\":\"new_dir/created.blood\",\"text\":\"good\"}")
+        assert ok_w4 && read_file("$root/new_dir/created.blood") is .Ok((t3, _)) && t3 == "good"
+
+        let (ok_e1, out_e1) = run_tool(mut h, mut a, "edit_file", "{\"path\":\"link_file.txt\",\"old_text\":\"secret\",\"new_text\":\"bad\"}")
+        assert !ok_e1 && out_e1.contains("outside")
+        let (ok_e2, out_e2) = run_tool(mut h, mut a, "edit_file", "{\"path\":\"internal_link.blood\",\"old_text\":\"hi\",\"new_text\":\"bad\"}")
+        assert !ok_e2 && out_e2.contains("symlink")
+        let (ok_e3, _) = run_tool(mut h, mut a, "edit_file", "{\"path\":\"src/ok.blood\",\"old_text\":\"hi\",\"new_text\":\"bye\"}")
+        assert ok_e3 && read_file("$root/src/ok.blood") is .Ok((t4, _)) && t4.contains("pub fn bye")
+
+        a.tree = [
+            Entry { path: "src/ok.blood", is_dir: false },
+            Entry { path: "link_file.txt", is_dir: false },
+            Entry { path: "link_dir/secret.txt", is_dir: false },
+            Entry { path: "internal_link.blood", is_dir: false },
+        ]
+        let (ok_s, out_s) = run_tool(mut h, mut a, "search", "{\"query\":\"secret-needle\"}")
+        assert ok_s
+        assert out_s.contains("src/ok.blood")
+        assert !out_s.contains("link_file.txt")
+        assert !out_s.contains("link_dir/secret.txt")
+        assert !out_s.contains("internal_link.blood")
+
+        // Empty root must refuse all tools.
+        let h_empty = Host.new("", base, "/usr/bin:/bin")
+        defer Host.close(move h_empty)
+        let a_empty = App.new("", base, Tools {})
+        let (ok_empty, _) = run_tool(mut h_empty, mut a_empty, "read_file", "{\"path\":\"$outside/secret.txt\"}")
+        assert !ok_empty
+    }
+}
+
+test "security: Host.serve CreateFile, MakeDir, and Remove enforce confinement and CreateNew" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-sec-fs") else { assert false; return }
+        let base = td.path().clone()
+        defer { let _ = try td.close() }
+        let root = "$base/project"
+        let outside = "$base/outside"
+        for d in [root.clone(), outside.clone()] { assert (try std.sys.Fs.make_dir_all(d)) is .Ok(_) }
+        assert write_file("$root/existing.txt", "keep-me").is_empty()
+        assert write_file("$outside/victim.txt", "safe").is_empty()
+        assert (try std.sys.Fs.symlink(outside, "$root/link_dir")) is .Ok(_)
+
+        let h = Host.new(root, base, "/usr/bin:/bin")
+        defer Host.close(move h)
+        let a = App.new(root, base, Tools {})
+        a.now = std.sys.Clock.now()
+
+        // CreateFile must not create dirs outside root through symlink, and must not overwrite existing file.
+        a.reqs = [
+            .CreateFile { path: "$root/link_dir/new_sub/evil.txt" },
+            .CreateFile { path: "$root/existing.txt" },
+            .CreateFile { path: "$root/sub/fresh.blood" },
+        ]
+        let _ = h.turn(mut a)
+        assert !is_there("$outside/new_sub")
+        assert read_file("$root/existing.txt") is .Ok((kept, _)) && kept == "keep-me"
+        assert is_there("$root/sub/fresh.blood")
+
+        // MakeDir must not create dirs outside root through symlink.
+        a.reqs = [
+            .MakeDir { path: "$root/link_dir/bad_dir" },
+            .MakeDir { path: "$root/good_dir" },
+        ]
+        let _ = h.turn(mut a)
+        assert !is_there("$outside/bad_dir")
+        assert is_dir("$root/good_dir")
+
+        // Remove must refuse paths outside root or through symlinked parent, while allowing valid file inside root.
+        a.reqs = [
+            .Remove { path: "$outside/victim.txt" },
+            .Remove { path: "$root/link_dir/victim.txt" },
+            .Remove { path: "$root/sub/fresh.blood" },
+        ]
+        let _ = h.turn(mut a)
+        assert is_there("$outside/victim.txt")
+        assert !is_there("$root/sub/fresh.blood")
+
+        // Unlinking the symlink itself inside root is allowed and must leave outside untouched.
+        a.reqs = [.Remove { path: "$root/link_dir" }]
+        let _ = h.turn(mut a)
+        assert !is_there("$root/link_dir")
+        assert is_there("$outside/victim.txt")
+    }
+}
+
+test "security: stat_follow makes is_dir and seek follow symlinks while read_file enforces bounds" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-sec-stat") else { assert false; return }
+        let base = td.path().clone()
+        defer { let _ = try td.close() }
+        assert (try std.sys.Fs.make_dir_all("$base/real_dir")) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all("$base/bin")) is .Ok(_)
+        assert write_file("$base/real_file.txt", "hello").is_empty()
+        assert (try std.sys.Fs.symlink("$base/real_dir", "$base/dir_link")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$base/real_file.txt", "$base/file_link")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$base/missing", "$base/broken_link")) is .Ok(_)
+        assert is_dir("$base/real_dir")
+        assert is_dir("$base/dir_link")
+        assert !is_dir("$base/file_link")
+        assert !is_dir("$base/broken_link")
+
+        // read_file follows symlink for user reads, but read_file_bounded(..., true) refuses symlinks.
+        assert read_file("$base/file_link") is .Ok((t, _)) && t == "hello"
+        assert read_file_bounded("$base/file_link", true) is .Err(_)
+        assert read_file_bounded("$base/dir_link", false) is .Err(_)
+
+        // seek follows symlinks to executables and rejects symlinks to directories/non-executables.
+        assert (try std.sys.Fs.symlink("/bin/sh", "$base/bin/sh_link")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$base/real_dir", "$base/bin/dir_prog")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$base/real_file.txt", "$base/bin/txt_prog")) is .Ok(_)
+        assert seek("sh_link", "$base/bin") == "$base/bin/sh_link"
+        assert seek("dir_prog", "$base/bin") == ""
+        assert seek("txt_prog", "$base/bin") == ""
+    }
+}
+
+test "security: secrets are stripped from non-API subprocesses and kept only for curl API jobs" {
+    assert is_secret_env("ANTHROPIC_API_KEY")
+    assert is_secret_env("OPENAI_API_KEY")
+    assert is_secret_env("MY_APP_SECRET")
+    assert is_secret_env("GH_TOKEN")
+    assert !is_secret_env("PATH")
+    assert !is_secret_env("HOME")
+    assert !is_secret_env("VEIN_BLOOD")
+
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let h = Host {
+            root: "/p", home: "/h", path: "/usr/bin:/bin",
+            env: ["PATH=/usr/bin:/bin", "HOME=/h"],
+            ai_env: ["PATH=/usr/bin:/bin", "HOME=/h", "ANTHROPIC_API_KEY=sk-test"],
+            curl: "/usr/bin/curl",
+        }
+        defer Host.close(move h)
+        let e_task = env_for_job(h, .Task, "/usr/local/bin/blood")
+        let e_lsp = env_for_job(h, .Lsp, "/usr/local/bin/blood")
+        let e_retrace = env_for_job(h, .Retrace, "/usr/local/bin/blood")
+        let e_play = env_for_job(h, .Play, "/usr/local/bin/blood")
+        let e_tool = env_for_job(h, .Tool, "/usr/local/bin/blood")
+        let e_claude = env_for_job(h, .Agent, "/opt/homebrew/bin/claude")
+        let e_curl_wrong = env_for_job(h, .Task, "/usr/bin/curl")
+        let e_api = env_for_job(h, .Agent, "/usr/bin/curl")
+        let e_inline = env_for_job(h, .Inline, "/usr/bin/curl")
+        let e_tab = env_for_job(h, .Tab, "/usr/bin/curl")
+        let e_msg = env_for_job(h, .Message, "/usr/bin/curl")
+
+        for e in [e_task, e_lsp, e_retrace, e_play, e_tool, e_claude, e_curl_wrong] {
+            assert !has(e, "ANTHROPIC_API_KEY=sk-test")
+        }
+        for e in [e_api, e_inline, e_tab, e_msg] {
+            assert has(e, "ANTHROPIC_API_KEY=sk-test")
+        }
+    }
+}
+
+test "security: agent blood tool enforces read-only mode and blocks mutating or escape flags" {
+    let ro = tool_list(false)
+    assert ro.contains("map, show, guide")
+    assert !ro.contains("check, test, lint")
+    assert !ro.contains("\"edit_file\"")
+    assert !ro.contains("\"write_file\"")
+
+    let rw = tool_list(true)
+    assert rw.contains("check, test, lint, map, show, guide")
+    assert rw.contains("\"edit_file\"")
+    assert rw.contains("\"write_file\"")
+
+    let blocked = [
+        "test --update", "lint --fix", "check --db", "check --db=/tmp/x",
+        "show --slot", "show --slot=dev", "check --store-branch", "check --store-branch=x",
+        "check --self-profile", "check --self-profile-json=/tmp/p", "check --self-profile-trace=/tmp/t",
+    ]
+    for cmd_args in blocked {
+        let a = App.new("/p", "/h", Tools { blood: "/b/blood" })
+        a.chat.busy = true
+        a.chat.edits = true
+        a.chat.calls = [ToolCall { id: "c1", name: "blood", input: parse_json("{\"args\":\"$cmd_args\"}") }]
+        a.reqs = []
+        a.next_tool()
+        assert !a.reqs.any({ r => r is .Start { job: .Tool, .. } })
+    }
+
+    // Read-only mode refuses check, test, lint and allows show/map/guide.
+    for denied in ["check", "test", "lint"] {
+        let a = App.new("/p", "/h", Tools { blood: "/b/blood" })
+        a.chat.busy = true
+        a.chat.edits = false
+        a.chat.calls = [ToolCall { id: "c1", name: "blood", input: parse_json("{\"args\":\"$denied\"}") }]
+        a.reqs = []
+        a.next_tool()
+        assert !a.reqs.any({ r => r is .Start { job: .Tool, .. } })
+    }
+    for ok_cmd in ["show --docs std.Vec", "map --sig", "guide ownership"] {
+        let a = App.new("/p", "/h", Tools { blood: "/b/blood" })
+        a.chat.busy = true
+        a.chat.edits = false
+        a.chat.calls = [ToolCall { id: "c1", name: "blood", input: parse_json("{\"args\":\"$ok_cmd\"}") }]
+        a.reqs = []
+        a.next_tool()
+        assert a.reqs.any({ r => r is .Start { job: .Tool, .. } })
+    }
+    // Quoted blocked flags, quoted verbs, empty args, and empty root must all fail closed.
+    let extra_blocked = [
+        "'--fix'", "\"--db=/tmp/x\"", "'--self-profile-trace=/tmp/t'",
+        "\"--slot=dev\"", "\"--update\"", "\"--store-branch=x\"",
+    ]
+    for flag in extra_blocked {
+        let a = App.new("/p", "/h", Tools { blood: "/b/blood" })
+        a.chat.busy = true
+        a.chat.edits = true
+        a.chat.calls = [ToolCall { id: "c1", name: "blood", input: parse_json("{\"args\":\"check $flag\"}") }]
+        a.reqs = []
+        a.next_tool()
+        assert !a.reqs.any({ r => r is .Start { job: .Tool, .. } })
+    }
+    for bad in ["'test'", "\"show\"", ""] {
+        let a = App.new("/p", "/h", Tools { blood: "/b/blood" })
+        a.chat.busy = true
+        a.chat.edits = false
+        a.chat.calls = [ToolCall { id: "c1", name: "blood", input: parse_json("{\"args\":\"$bad\"}") }]
+        a.reqs = []
+        a.next_tool()
+        assert !a.reqs.any({ r => r is .Start { job: .Tool, .. } })
+    }
+    let a_no_root = App.new("", "/h", Tools { blood: "/b/blood" })
+    a_no_root.chat.busy = true
+    a_no_root.chat.edits = true
+    a_no_root.chat.calls = [ToolCall { id: "c1", name: "blood", input: parse_json("{\"args\":\"show std.Vec\"}") }]
+    a_no_root.reqs = []
+    a_no_root.next_tool()
+    assert !a_no_root.reqs.any({ r => r is .Start { job: .Tool, .. } })
+    // show --docs works with edits=true too.
+    let a_rw_show = App.new("/p", "/h", Tools { blood: "/b/blood" })
+    a_rw_show.chat.busy = true
+    a_rw_show.chat.edits = true
+    a_rw_show.chat.calls = [ToolCall { id: "c1", name: "blood", input: parse_json("{\"args\":\"show --docs std.Vec.push\"}") }]
+    a_rw_show.reqs = []
+    a_rw_show.next_tool()
+    assert a_rw_show.reqs.any({ r => r is .Start { job: .Tool, .. } })
+}
+
+test "security: inside_root_clean, stays_in edge cases, URL guard, and secret env coverage" {
+    assert !inside_root_clean("", "/etc/passwd")
+    assert !inside_root_clean("/p", "/p/")
+    assert !inside_root_clean("/p", "/p/.")
+    assert !inside_root_clean("/p", "/p2/secret.txt")
+    assert !inside_root_clean("/p", "/p/../outside")
+    assert inside_root_clean("/", "/a.txt")
+    assert inside_root_clean("/p", "/p/a.txt")
+
+    assert is_safe_https_url("https://blood-lang.org")
+    assert !is_safe_https_url("https://")
+    assert !is_safe_https_url("http://example.com")
+    assert !is_safe_https_url("file:///etc/passwd")
+    assert !is_safe_https_url("/tmp/evil.command")
+    assert !is_safe_https_url("https://example.com\nevil")
+    assert !is_safe_https_url("https://example.com/a b")
+
+    for secret in [
+        "ANTHROPIC_API_KEY", "anthropic_api_key", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS", "DATABASE_URL", "REDIS_URL", "POSTGRES_URL",
+        "MONGODB_URI", "PGPASSWORD", "MY_PASSWORD", "DB_PASS", "APP_PRIVATE_KEY",
+        "SERVICE_CREDENTIALS", "GH_TOKEN", "gh_token", "CUSTOM_PWD",
+    ] { assert is_secret_env(secret) }
+    for safe in ["PATH", "HOME", "TERM", "LANG", "PWD", "OLDPWD", "SSH_AUTH_SOCK", "COLORTERM", "KEYMAP", "VEIN_BLOOD"] {
+        assert !is_secret_env(safe)
+    }
+
+    provide { std.sys.MemFs() } {
+        for d in ["/p", "/outside"] { assert (try std.sys.Fs.make_dir_all(d)) is .Ok(_) }
+        assert (try std.sys.Fs.symlink("/outside/missing.txt", "/p/dangling")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("/p/loop_b", "/p/loop_a")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("/p/loop_a", "/p/loop_b")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("/p", "/p_link")) is .Ok(_)
+        assert stays_in("/", "/etc/passwd")
+        assert !stays_in_for_write("/p", "/p/dangling")
+        assert !stays_in_for_write("/p", "/p/loop_a")
+        assert !stays_in_for_write("/p", "/p/")
+        assert !stays_in_for_write("/p", "/p/dangling/")
+        assert stays_in_for_write("/p_link", "/p_link/sub/new.blood")
+    }
+}
+
+test "security: Sources and Snapshot skip symlinks outside root, and CreateFile refuses dangling links" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-sec-snap") else { assert false; return }
+        let base = td.path().clone()
+        defer { let _ = try td.close() }
+        let root = "$base/project"
+        let outside = "$base/outside"
+        for d in [root.clone(), outside.clone()] { assert (try std.sys.Fs.make_dir_all(d)) is .Ok(_) }
+        assert write_file("$root/ok.blood", "pub fn ok() {}").is_empty()
+        assert write_file("$outside/secret.blood", "pub fn secret() {}").is_empty()
+        assert (try std.sys.Fs.symlink("$outside/secret.blood", "$root/leak.blood")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$outside/planted.txt", "$root/dangling.txt")) is .Ok(_)
+
+        let h = Host.new(root, base, "/usr/bin:/bin")
+        defer Host.close(move h)
+        let a = App.new(root, base, Tools {})
+        a.now = std.sys.Clock.now()
+        a.tree = [
+            Entry { path: "ok.blood", is_dir: false },
+            Entry { path: "leak.blood", is_dir: false },
+        ]
+        a.reqs = [.Sources, .Snapshot { first: true }]
+        let _ = h.turn(mut a)
+        assert a.sources.any({ s => s.path == "$root/ok.blood" })
+        assert !a.sources.any({ s => s.path == "$root/leak.blood" })
+        assert !a.chat.before.any({ s => s.path == "$root/leak.blood" })
+
+        // CreateFile must refuse dangling symlink pointing outside root.
+        a.reqs = [.CreateFile { path: "$root/dangling.txt" }]
+        let _ = h.turn(mut a)
+        assert !is_there("$outside/planted.txt")
+
+        // Reveal must silently refuse non-https local paths outside root.
+        a.reqs = [
+            .Reveal { path: "/tmp/evil.command" },
+            .Reveal { path: "file:///etc/passwd" },
+            .Reveal { path: "https://" },
+            .Reveal { path: "https://example.com\nevil" },
+            .RevealItem { path: "$outside/secret.blood" },
+        ]
+        let _ = h.turn(mut a)
+        assert a.reqs.is_empty()
+    }
+}
+
+test "security: Host.tool rejects traversal, sibling prefix, dangling/cyclic links, non-string payloads, and dir edits" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-sec-edge") else { assert false; return }
+        let base = td.path().clone()
+        defer { let _ = try td.close() }
+        let root = "$base/proj"
+        let sib = "$base/proj2"
+        for d in ["$root/sub", sib.clone()] { assert (try std.sys.Fs.make_dir_all(d)) is .Ok(_) }
+        assert write_file("$sib/secret.txt", "sib-secret").is_empty()
+        assert (try std.sys.Fs.symlink("$sib/missing.txt", "$root/dangling")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$root/loop_b", "$root/loop_a")) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$root/loop_a", "$root/loop_b")) is .Ok(_)
+        assert (try std.sys.Fs.symlink(root, "$base/proj_link")) is .Ok(_)
+
+        let h = Host.new("$base/proj_link", base, "/usr/bin:/bin")
+        defer Host.close(move h)
+        let a = App.new("$base/proj_link", base, Tools {})
+        a.now = std.sys.Clock.now()
+
+        for bad in ["../proj2/secret.txt", "/etc/passwd", "$sib/secret.txt", "dangling", "loop_a"] {
+            let (ok_r, _) = run_tool(mut h, mut a, "read_file", "{\"path\":\"$bad\"}")
+            assert !ok_r
+            let (ok_w, _) = run_tool(mut h, mut a, "write_file", "{\"path\":\"$bad\",\"text\":\"x\"}")
+            assert !ok_w
+            let (ok_e, _) = run_tool(mut h, mut a, "edit_file", "{\"path\":\"$bad\",\"old_text\":\"a\",\"new_text\":\"b\"}")
+            assert !ok_e
+        }
+        // Missing/non-string text or new_text and directory edit must fail cleanly.
+        let (ok_wt1, _) = run_tool(mut h, mut a, "write_file", "{\"path\":\"sub/a.blood\"}")
+        assert !ok_wt1
+        let (ok_wt2, _) = run_tool(mut h, mut a, "write_file", "{\"path\":\"sub/a.blood\",\"text\":null}")
+        assert !ok_wt2
+        let (ok_wt3, _) = run_tool(mut h, mut a, "write_file", "{\"path\":\"sub/a.blood\",\"text\":123}")
+        assert !ok_wt3
+        assert !is_there("$root/sub/a.blood")
+        let (ok_ed, _) = run_tool(mut h, mut a, "edit_file", "{\"path\":\"sub\",\"old_text\":\"a\",\"new_text\":\"b\"}")
+        assert !ok_ed
+        let (ok_valid, _) = run_tool(mut h, mut a, "write_file", "{\"path\":\"sub/ok.blood\",\"text\":\"hi\"}")
+        assert ok_valid
+        let (ok_en, _) = run_tool(mut h, mut a, "edit_file", "{\"path\":\"sub/ok.blood\",\"old_text\":\"hi\",\"new_text\":42}")
+        assert !ok_en
+        assert read_file("$root/sub/ok.blood") is .Ok((kept, _)) && kept == "hi"
+
+        // search must skip traversal entries, dangling links, and cycles without leaking secrets.
+        a.tree = [
+            Entry { path: "../proj2/secret.txt", is_dir: false },
+            Entry { path: "dangling", is_dir: false },
+            Entry { path: "loop_a", is_dir: false },
+        ]
+        let (ok_s, out_s) = run_tool(mut h, mut a, "search", "{\"query\":\"sib-secret\"}")
+        assert ok_s && !out_s.contains("sib-secret")
+    }
+}
+
+test "security: read_file_bounded rejects >20 MB sparse file symlink and FIFO without hanging" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-sec-bound") else { assert false; return }
+        let base = td.path().clone()
+        defer { let _ = try td.close() }
+
+        // Create a sparse >20 MB regular file via ftruncate and point a symlink to it.
+        let fd = try { std.sys.Fs.open("$base/big.txt", .CreateNew)? } catch { _ => { assert false; return } }
+        assert (try std.sys.Fs.truncate(fd, 20_000_001)) is .Ok(_)
+        assert (try std.sys.Fs.close(move fd)) is .Ok(_)
+        assert (try std.sys.Fs.symlink("$base/big.txt", "$base/big_link.txt")) is .Ok(_)
+        assert read_file("$base/big_link.txt") is .Err(err_big) && err_big.contains("20 MB")
+        assert read_file_bounded("$base/big.txt", true) is .Err(err_big2) && err_big2.contains("20 MB")
+
+        // Create a real FIFO (if mkfifo is available) and verify O_NONBLOCK read fails immediately.
+        let c = std.sys.command("/usr/bin/mkfifo")
+        c.args = ["$base/pipe"]
+        c.timeout_ns = 3000 * MS
+        if (try std.sys.Process.run_status(c)) is .Ok(out) && out.status is .Code { code: 0 } {
+            assert (try std.sys.Fs.symlink("$base/pipe", "$base/pipe_link")) is .Ok(_)
+            assert read_file_bounded("$base/pipe", false) is .Err(_)
+            assert read_file_bounded("$base/pipe_link", false) is .Err(_)
+            assert read_file_bounded("$base/pipe_link", true) is .Err(_)
+        }
+    }
+}
