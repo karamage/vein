@@ -475,7 +475,15 @@ pub fn App.run(mut a: App, cmd: Cmd) {
             a.ask_for(.Start { job: .Diff, argv: if staged { ["git", "diff", "--staged"] } else { ["git", "diff", "HEAD"] }, cwd: a.root.clone(), input: "", keep_open: false })
         }
         .Settings => a.open_settings()
-        .SettingsFile => { a.font_edit = .None; a.focus = .Editor; a.ask_for(.Write { path: a.settings_path(), text: a.settings_text() }); a.open_path(a.settings_path(), true) }
+        .SettingsFile => {
+            a.font_edit = .None
+            a.focus = .Editor
+            let path = a.settings_path()
+            let text = a.settings_text()
+            a.sync_settings_doc(path, text)
+            a.ask_for(.Write { path: path.clone(), text })
+            a.open_path(path, true)
+        }
         _ => if here is .Some(ix) { a.run_on(ix, cmd) }
     }
 }
