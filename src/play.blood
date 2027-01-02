@@ -915,7 +915,14 @@ priv fn App.is_code(a: App, ns: str, ty: str) -> bool { let w = Writers {}; let 
 pub fn log_check(l: PlayLog) -> str {
     let text = code_str(l.text)
     match l.kind {
-        "event" => "std.sim.Log.events().any({ r => r.level is .${l.level[0..1].upper()}${l.level[1..]} && r.msg == $text })"
+        "event" => {
+            if l.level.is_empty() {
+                "std.sim.Log.events().any({ r => r.msg == $text })"
+            } else {
+                let d = std.text.decode_char(l.level, 0)
+                "std.sim.Log.events().any({ r => r.level is .${l.level[0..d.len].upper()}${l.level[d.len..]} && r.msg == $text })"
+            }
+        }
         "broken" => "std.sim.Log.spans().any({ r => r.status is .Error && r.msg == $text })"
         _ => "std.sim.Log.spans().any({ r => r.msg == $text })"
     }
@@ -1092,10 +1099,10 @@ pub fn App.play_act(mut a: App, act: PlayAct) {
     match act {
         .Run => if a.plays[i].running { a.stop_play() } else { a.play_run() }
         .Save => a.play_save()
-        .Layer(n, k) => if n < a.plays[i].needs.len() { a.plays[i].needs[n].at = k }
-        .There(.Name(k)) => a.plays[i].vars[k].there = !a.plays[i].vars[k].there
-        .There(.Path(k)) => a.plays[i].files[k].there = !a.plays[i].files[k].there
-        .Open(k) => { a.plays[i].files[k].open = !a.plays[i].files[k].open; if a.plays[i].files[k].open { a.to_box(.Text(k)) } else { a.focus = .Play(.Path(k)) } }
+        .Layer(n, k) => if n < a.plays[i].needs.len() && k < a.plays[i].needs[n].layers.len() { a.plays[i].needs[n].at = k }
+        .There(.Name(k)) => if k < a.plays[i].vars.len() { a.plays[i].vars[k].there = !a.plays[i].vars[k].there }
+        .There(.Path(k)) => if k < a.plays[i].files.len() { a.plays[i].files[k].there = !a.plays[i].files[k].there }
+        .Open(k) => if k < a.plays[i].files.len() { a.plays[i].files[k].open = !a.plays[i].files[k].open; if a.plays[i].files[k].open { a.to_box(.Text(k)) } else { a.focus = .Play(.Path(k)) } }
         .Add(.Name(_)) => { a.plays[i].vars.push(PlayVar { name: Buffer.new(""), value: Buffer.new("") }); a.to_box(.Name(a.plays[i].vars.len() - 1)) }
         .Add(.Path(_)) => { a.plays[i].files.push(PlayFile { path: Buffer.new(""), text: Buffer.new(""), open: true }); a.to_box(.Path(a.plays[i].files.len() - 1)) }
         .Add(_) => { a.plays[i].checks.push(PlayCheck { input: Buffer.new(""), own: true }); a.to_box(.Check(a.plays[i].checks.len() - 1)) }

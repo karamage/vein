@@ -246,3 +246,27 @@ test "replay: a value of many lines isn't the reason" {
     finish(mut a, .Retrace, told("counts", "Failed", "src/a.blood:22: vein:21:\nsrc/a.blood:22: vein:21:n = one\n  two\nblood failure: assert failed in app:app.counts (src/a.blood:23)\n90 != 91\n", "", "null", ""))
     assert a.traced is .Some(t) && t.ran[0].said == ["n = one two"] && t.end is .Some(e) && e.said == ["assert failed: 90 != 91"]
 }
+
+test "replay: malformed loops, match arms, and test headers do not panic" {
+    let weird = "namespace app\nfn f(xs: Vec<u64>, x: u64) {\n    let s: u64 = 0\n    for in xs {\n        s += 1\n    }\n    match x {\n        0 => \n        _ => s\n    }\n    for y in xs {}\n    for y in xs { }\n    for y in xs { s += y }\n}\ntest \"loop\" (seed: u64) {\n    f([seed], seed)\n}\n"
+    let a = app_with(weird)
+    a.sources = [Saved { path: "/p/src/a.blood", text: weird.clone() }]
+    a.tests = scan_tests("/p/src/a.blood", split_lines(weird))
+    a.failures = [Failure { name: "app.loop", path: "/p/src/a.blood", token: "bt1_10_app.loop_5" }]
+    a.trace_failure(0)
+    let trace_json = "{\"ok\":false,\"choices\":[{\"name\":\"app.loop\",\"observation\":{\"stop\":\"Failed\",\"events\":1,\"history\":[{\"symbol\":\"app:app.f\"}]}}]}"
+    a.on_trace(trace_json, "")
+    assert a.traced is .Some(t) && !t.plan.spots.is_empty()
+    // kept_test returns .None when a single-line test has no braces (no trailing newline so code.len() == 1).
+    let no_brace: Vec<str> = ["test \"bad\" (seed: u64) assert seed < 5"]
+    assert kept_test(no_brace, Failure { name: "app.bad", path: "/p/src/a.blood", token: "bt1_10_app.bad_5" }) is .None
+    // Exercise fix_input via on_trace with malformed header missing closing paren: file text must stay unchanged.
+    let broken = "namespace app\ntest \"broken\" (seed: u64 {\n    assert seed < 5\n}\n"
+    let b = app_with(broken)
+    b.sources = [Saved { path: "/p/src/a.blood", text: broken.clone() }]
+    b.tests = scan_tests("/p/src/a.blood", split_lines(broken))
+    b.failures = [Failure { name: "app.broken", path: "/p/src/a.blood", token: "bt1_10_app.broken_5" }]
+    b.trace_failure(0)
+    b.on_trace("{\"ok\":false,\"choices\":[{\"name\":\"app.broken\",\"observation\":{\"stop\":\"Failed\",\"events\":1,\"history\":[]}}]}", "")
+    assert b.traced is .Some(tb) && !tb.plan.files.is_empty() && tb.plan.files[0].text.contains("test \"broken\" (seed: u64 {")
+}

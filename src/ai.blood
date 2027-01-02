@@ -197,8 +197,9 @@ pub fn App.model_label(a: App) -> str {
 /// `claude-opus-5-6` as `Opus 5.6`; other names stay as they are.
 pub fn model_title(m: str) -> str {
     let p = m.split("-")
-    if p.len() < 3 || p[0] != "claude" { return m.clone() }
-    "${std.text.upper(p[1][0..1])}${p[1][1..]} ${std.text.join(Vec.from_fn<str>(p.len() - 2, { i => p[i + 2].clone() }), ".")}"
+    if p.len() < 3 || p[0] != "claude" || p[1].is_empty() { return m.clone() }
+    let d = std.text.decode_char(p[1], 0)
+    "${std.text.upper(p[1][0..d.len])}${p[1][d.len..]} ${std.text.join(Vec.from_fn<str>(p.len() - 2, { i => p[i + 2].clone() }), ".")}"
 }
 
 /// A single question with no tools: the inline prompt, Tab, and commit messages.
@@ -659,13 +660,13 @@ pub fn App.restore(mut a: App, only: str) {
 pub fn App.open_ask(mut a: App) {
     let .Some(ix) = a.here() else { return }
     if a.docs[ix].kind is .Compare { return }
-    if a.ask is .Some(_) { a.focus = .Ask; return }
+    if a.ask is .Some(_) { a.close_overlays(); a.focus = .Ask; return }
+    a.close_overlays()
     let b = a.docs[ix].buf.clone()
     let s = b.main()
     let from = Pos.at(s.from().line, 0)
     let last = if s.to().line > from.line && s.to().col == 0 { s.to().line - 1 } else { s.to().line }
     let to = Pos.at(last, b.lines[last].len())
-    a.suggest = .None
     a.docs[ix].ghost = .None
     a.inline_diff = SemanticDiff {}
     a.ask = .Some(AskBox { doc: a.docs[ix].id, from, to, original: b.slice(from, to), input: Buffer.new(""), end: to })

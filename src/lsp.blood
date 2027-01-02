@@ -235,7 +235,7 @@ priv fn App.on_lsp_message(mut a: App, m: std.json.Value) {
     let was = a.lsp.asked[k].clone()
     let _ = try a.lsp.asked.remove(k)
     let r = sub(m, "result")
-    a.lsp.deaths = 0
+    if !(was.want is .Init) { a.lsp.deaths = 0 }
     match was.want {
         .Init => {
             a.lsp.ready = true
@@ -251,12 +251,12 @@ priv fn App.on_lsp_message(mut a: App, m: std.json.Value) {
             let uri = sub_str(spot, "uri")
             if uri.is_empty() { a.on_no_definition(was); return }
             let start = sub(sub(spot, "range"), "start")
-            a.go(path_of(uri), Pos.at(sub_num(start, "line"), sub_num(start, "character")))
+            a.go(path_of(uri), Pos.at(sub_num(start, "line"), sub_num(start, "character")), .None, true)
         }
         .Symbols => {
             let .Some(ix) = a.doc_at(was.path) else { return }
             let out: Vec<Symbol> = []
-            for s in list_of(r) { push_symbol(s, was.path, 0, mut out) }
+            for s in list_of(r) { push_symbol(s, was.path, a.docs[ix].buf.lines, 0, mut out) }
             a.docs[ix].symbols = out
             a.stale = true
         }
@@ -273,7 +273,7 @@ priv fn App.on_lsp_message(mut a: App, m: std.json.Value) {
     }
 }
 
-priv fn push_symbol(s: std.json.Value, path: str, depth: u64, mut out: Vec<Symbol>) {
+priv fn push_symbol(s: std.json.Value, path: str, lines: Vec<str>, depth: u64, mut out: Vec<Symbol>) {
     let at = sub(sub(s, "selectionRange"), "start")
     let kind = match sub_num(s, "kind") {
         5 | 23 => "struct", 6 | 12 => "fn", 8 | 7 => "field", 10 => "enum", 11 => "trait", 13 | 14 => "const", 22 => "variant"
@@ -281,12 +281,21 @@ priv fn push_symbol(s: std.json.Value, path: str, depth: u64, mut out: Vec<Symbo
     }
     let detail = sub_str(s, "detail")
     let shown = if detail == "test" || detail.starts_with("test ") { "test" } else { kind }
-    out.push(Symbol { name: sub_str(s, "name"), detail, kind: shown, path: path.clone(), line: sub_num(at, "line"), col: sub_num(at, "character"), depth })
-    for c in list_of(sub(s, "children")) { push_symbol(c, path, depth + 1, mut out) }
+    let line = sub_num(at, "line")
+    let col = sub_num(at, "character")
+    if line < lines.len() { col = from_utf16(lines[line], col) }
+    out.push(Symbol { name: sub_str(s, "name"), detail, kind: shown, path: path.clone(), line, col, depth })
+    for c in list_of(sub(s, "children")) { push_symbol(c, path, lines, depth + 1, mut out) }
 }
 
 priv fn App.on_diagnostics(mut a: App, path: str, version: u64, items: Vec<std.json.Value>) {
     let ix = a.doc_at(path)
+    let fallback: Vec<str> = if ix is .None && !items.is_empty() {
+        match a.sources.find_index({ s => s.path == path }) {
+            .Some(k) => split_lines(a.sources[k].text)
+            .None => []
+        }
+    } else { [] }
     let fresh: Vec<Diag> = []
     for d in items {
         let r = sub(d, "range")
@@ -297,6 +306,9 @@ priv fn App.on_diagnostics(mut a: App, path: str, version: u64, items: Vec<std.j
         if ix is .Some(i) {
             if from.line < a.docs[i].buf.lines.len() { from.col = from_utf16(a.docs[i].buf.lines[from.line], from.col) }
             if to.line < a.docs[i].buf.lines.len() { to.col = from_utf16(a.docs[i].buf.lines[to.line], to.col) }
+        } else {
+            if from.line < fallback.len() { from.col = from_utf16(fallback[from.line], from.col) }
+            if to.line < fallback.len() { to.col = from_utf16(fallback[to.line], to.col) }
         }
         let severity = match sub_num(d, "severity") { 1 => Severity.Error, 2 => Severity.Warning, _ => Severity.Note }
         let code = sub_str(d, "code")

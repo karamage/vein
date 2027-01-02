@@ -158,7 +158,9 @@ priv fn App.on_file(mut a: App, path: str, text: str, stamp: u64, why: ReadFor) 
             if to is .Some(k) {
                 let at = a.pending[k].at
                 let removed = a.pending[k].removed
+                let utf16 = a.pending[k].utf16
                 let _ = try a.pending.remove(k)
+                if utf16 && at.line < a.docs[ix].buf.lines.len() { at.col = from_utf16(a.docs[ix].buf.lines[at.line], at.col) }
                 a.land(ix, at, removed)
             }
             a.timers.lsp = a.after(1)
@@ -524,11 +526,10 @@ pub fn App.replace_found(mut a: App) {
 // --- the palette ------------------------------------------------------------------------------------------------------------
 
 pub fn App.open_palette(mut a: App, kind: PaletteKind) {
+    a.close_overlays()
     a.palette = .Some(Palette { kind, input: Buffer.new(if kind is .NewFile { "src/" } else { "" }) })
     if a.palette is .Some(p) { let q = p.clone(); q.input.travel(.Bottom, false); a.palette = .Some(q) }
     a.focus = .Palette
-    a.suggest = .None
-    a.hover = .None
     a.scroll[Region.Palette.index()] = 0.0
     a.fill_palette()
 }

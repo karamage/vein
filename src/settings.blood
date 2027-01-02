@@ -124,13 +124,9 @@ pub fn App.choose_next(mut a: App, s: Setting) {
 }
 
 pub fn App.open_settings(mut a: App) {
+    a.close_overlays()
     a.focus = .Settings
-    a.palette = .None
-    a.suggest = .None
-    a.hover = .None
-    a.rename = .None
     a.setting_at = 0
-    a.font_edit = .None
     a.scroll[Region.Settings.index()] = 0.0
 }
 
@@ -319,7 +315,7 @@ priv fn App.paint_font(a: App, mut c: Canvas, right: f32, row: ui.Rect, on: bool
     let max_w = std.f32.min(row.w * 0.52, 340.0)
     let end = right
     if a.font_edit is .Some(buf) {
-        let w = std.f32.clamp(c.width(buf.lines[0], T_UI_M) + 28.0, 200.0, max_w)
+        let w = std.f32.clamp(c.width(buf.lines[0], T_UI_M) + 28.0, 200.0, std.f32.max(max_w, 200.0))
         let b = rect(end - w, row.y + (row.h - 28.0) / 2.0, w, 28.0)
         a.field(mut c, b, .Settings, buf, "system mono", T_UI_M, false, true)
         return b.x

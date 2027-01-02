@@ -85,7 +85,7 @@ priv fn angled(s: str, open: u64) -> str {
     let depth: u64 = 0
     for i in open..bytes.len() {
         if bytes[i] == '<' { depth += 1 }
-        if bytes[i] == '>' && bytes[i - 1] != '-' { depth -= 1; if depth == 0 { return s[open + 1..i].clone() } }
+        if bytes[i] == '>' && i > 0 && bytes[i - 1] != '-' { depth -= 1; if depth == 0 { return s[open + 1..i].clone() } }
     }
     ""
 }
@@ -739,13 +739,13 @@ priv fn App.lacking(a: App, h: Around, word: str, said: Vec<str>, call: Option<C
 
 /// Where a borrowed value has to become an owned one, and what does that for its type.
 pub fn own_of(code: Vec<str>, d: Diag) -> Option<(Pos, str)> {
-    if d.from.line != d.to.line || d.to.line >= code.len() || d.to.col > code[d.to.line].len() { return .None }
+    if d.from.line != d.to.line || d.to.line >= code.len() || d.from.col > d.to.col || d.to.col > code[d.to.line].len() || !code[d.from.line].is_char_boundary(d.from.col) || !code[d.to.line].is_char_boundary(d.to.col) { return .None }
     let l = code[d.from.line]
     if d.code == "type_mismatch" {
         let want = quoted(d.text, "expected `")
         let got = quoted(d.text, "found `")
         if got == "view $want" { return .Some((d.to, ".to_owned()")) }
-        if got.starts_with("[") && want == "std.Vec<${got[1..got.len() - 1]}>" { return .Some((d.to, ".to_vec()")) }
+        if got.len() >= 2 && got.starts_with("[") && got.ends_with("]") && want == "std.Vec<${got[1..got.len() - 1]}>" { return .Some((d.to, ".to_vec()")) }
         return .None
     }
     let kept = d.code == "moved_read_param" || d.code == "view_escapes" || d.code == "convention_mismatch" || d.code == "unsupported:ownership"
@@ -1079,7 +1079,7 @@ pub fn App.can(a: App, path: str, ns: str, params: Vec<str>, ty: str, what: str)
     let t = ty.trim()
     if has(["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"], t) || params.contains(t) { return true }
     if t == "str" { return what != "Copy" }
-    if t.starts_with("(") { return what != "Json" && split_top(t[1..t.len() - 1]).all({ x => a.can(path, ns, params, x, what) }) }
+    if t.len() >= 2 && t.starts_with("(") && t.ends_with(")") { return what != "Json" && split_top(t[1..t.len() - 1]).all({ x => a.can(path, ns, params, x, what) }) }
     if t.starts_with("[") {
         let end = (try t.rfind(";")).ok() ?? 0
         return end > 0 && what != "Default" && what != "Json" && a.can(path, ns, params, t[1..end], what)
@@ -1090,7 +1090,7 @@ pub fn App.can(a: App, path: str, ns: str, params: Vec<str>, ty: str, what: str)
             "Option" => true
             "Result" => what != "Default" && what != "Json"
             "Vec" => what != "Copy"
-            "Map" => what == "Eq" || what == "Show" || what == "Default" || (what == "Json" && parts[0].trim() == "str")
+            "Map" => what == "Eq" || what == "Show" || what == "Default" || (what == "Json" && !parts.is_empty() && parts[0].trim() == "str")
             "Set" => what == "Eq" || what == "Show" || what == "Default"
             _ => false
         }

@@ -221,7 +221,7 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
 /// Lists and cards that sit on top get first pick of the keys.
 priv fn App.overlay_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) -> bool {
     if a.focus is .Settings { a.settings_key(key, m, c); return true }
-    if a.tree_menu is .Some(_) { let _ = a.tree_menu_key(c); return true }
+    if a.focus is .Tree && a.tree_menu is .Some(_) { let _ = a.tree_menu_key(c); return true }
     if a.focus is .TreePrompt && a.tree_prompt is .Some(p) {
         match c {
             "⎋" => { a.cancel_tree_prompt(); return true }
@@ -541,6 +541,7 @@ priv fn App.run_on(mut a: App, ix: u64, cmd: Cmd) {
             let w = a.docs[ix].buf.word_at(p)
             let word = a.docs[ix].buf.slice(w.from(), w.to())
             if word.trim().is_empty() || !is_word(word.scalar_at(0)) { return }
+            a.close_overlays()
             a.rename_from = word.clone()
             let b = Buffer.new(word)
             b.select_all()
@@ -624,15 +625,29 @@ priv fn App.show_panel(mut a: App, t: Tab) {
     a.scroll[Region.Panel.index()] = 0.0
 }
 
+/// Closes transient overlays and clears any pending IME composition text.
+pub fn App.close_overlays(mut a: App) {
+    a.commit_font_edit()
+    a.palette = .None
+    a.suggest = .None
+    a.hover = .None
+    a.rename = .None
+    a.tree_menu = .None
+    a.tree_prompt = .None
+    a.preedit = ""
+}
+
 priv fn App.toggle_chat(mut a: App) {
-    if a.chat_open && a.focus is .Chat { a.chat_open = false; a.focus = .Editor; return }
+    if a.chat_open && a.focus is .Chat { a.chat_open = false; a.focus = .Editor; a.preedit = ""; return }
     if a.focus is .Editor { let _ = a.mention_selection() }
+    a.close_overlays()
     a.chat_open = true
     a.focus = .Chat
 }
 
 priv fn App.open_find(mut a: App, replacing: bool) {
     let .Some(ix) = a.here() else { return }
+    a.close_overlays()
     let s = a.docs[ix].buf.selected()
     if !s.is_empty() && !s.contains("\n") { a.find.what = Buffer.new(s) }
     a.find.what.select_all()
@@ -690,7 +705,7 @@ pub fn App.pointer_down(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, rig
     a.hover = .None
     a.stale = true
     if right {
-        if a.tree_prompt is .Some(_) || a.palette is .Some(_) || a.focus is .Settings { return }
+        if (a.focus is .TreePrompt && a.tree_prompt is .Some(_)) || (a.focus is .Palette && a.palette is .Some(_)) || a.focus is .Settings { return }
         if !a.right_click_tree(x, y) { a.tree_menu = .None }
         return
     }
@@ -775,7 +790,7 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Case => if a.focus is .Find | .Replace { a.find.exact = !a.find.exact; a.refind() } else { a.search.exact = !a.search.exact; a.run_search() }
         .Word => { a.search.word = !a.search.word; a.run_search() }
         .Regex => { a.search.regex = !a.search.regex; a.run_search() }
-        .Dismiss => { a.commit_font_edit(); a.focus = if a.tree_menu is .Some(_) { .Tree } else if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None; a.tree_menu = .None; a.tree_prompt = .None }
+        .Dismiss => { a.commit_font_edit(); a.preedit = ""; a.hover = .None; a.focus = if a.tree_menu is .Some(_) { .Tree } else if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None; a.tree_menu = .None; a.tree_prompt = .None }
         .Set(s, i) => { if !(s is .Font) { a.commit_font_edit() }; a.press_setting(s); a.choose(s, i) }
         .PickSetting(s) => { if !(s is .Font) { a.commit_font_edit() }; a.press_setting(s) }
         .EditFont => a.start_font_edit()
@@ -873,15 +888,15 @@ pub fn App.pointer_move(mut a: App, x: f32, y: f32) {
         a.stale = true
         let f = a.frame()
         match g {
-            .Sidebar => a.side_w = std.f32.clamp(x, 180.0, a.w * 0.4)
-            .Chat => a.chat_w = std.f32.clamp(a.w - x, 300.0, a.w * 0.5)
-            .Panel => a.panel_h = std.f32.clamp(a.h - STATUS_H - y, 110.0, a.h - 260.0)
+            .Sidebar => a.side_w = std.f32.clamp(x, 180.0, std.f32.max(a.w * 0.4, 180.0))
+            .Chat => a.chat_w = std.f32.clamp(a.w - x, 300.0, std.f32.max(a.w * 0.5, 300.0))
+            .Panel => a.panel_h = std.f32.clamp(a.h - STATUS_H - y, 110.0, std.f32.max(a.h - 260.0, 110.0))
             .Text | .Words | .Lines | .Column => if a.here() is .Some(ix) {
                 // Dragging past an edge scrolls.
                 if y < f.editor.y { a.docs[ix].scroll_y -= f.editor.y - y }
                 if y > f.editor.y + f.editor.h { a.docs[ix].scroll_y += y - f.editor.y - f.editor.h }
                 a.clamp_scroll(ix)
-                let p = a.pos_at(ix, x, std.f32.clamp(y, f.editor.y, f.editor.y + f.editor.h - 1.0))
+                let p = a.pos_at(ix, x, std.f32.clamp(y, f.editor.y, std.f32.max(f.editor.y + f.editor.h - 1.0, f.editor.y)))
                 let from = a.grab_from
                 if g is .Words {
                     let u = a.docs[ix].buf.word_at(from)

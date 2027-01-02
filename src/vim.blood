@@ -1158,15 +1158,16 @@ priv fn App.vim_address(a: App, ix: u64, s: str) -> Option<(u64, u64)> {
     let digits = s.skip_bytes(0, { c => c >= '0' && c <= '9' })
     let line: u64 = 0
     let used = digits
-    if digits > 0 { let n = (try std.text.parse_u64(s[0..digits])).ok() ?? 0; line = if n > 0 { n - 1 } else { 0 } } else if s.starts_with(".") { line = a.cursor(ix).line; used = 1 } else if s.starts_with("$$") { line = last; used = 1 } else if s.starts_with("'<") || s.starts_with("'>") {
+    if digits > 0 { let n = (try std.text.parse_u64(s[0..digits])).ok() ?? (last + 1); line = if n > 0 { n - 1 } else { 0 } } else if s.starts_with(".") { line = a.cursor(ix).line; used = 1 } else if s.starts_with("$$") { line = last; used = 1 } else if s.starts_with("'<") || s.starts_with("'>") {
         let .Some((x, y, _)) = a.vim.was else { return .None }
         line = if s.starts_with("'<") { x.min(y).line } else { x.max(y).line }
         used = 2
     } else { return .None }
     if used < s.len() && (s.byte(used) == '+' || s.byte(used) == '-') {
         let end = s.skip_bytes(used + 1, { c => c >= '0' && c <= '9' })
-        let n = if end > used + 1 { (try std.text.parse_u64(s[used + 1..end])).ok() ?? 0 } else { 1 }
-        line = if s.byte(used) == '+' { line + std.num.min(n, last) } else if line > n { line - n } else { 0 }
+        let n = if end > used + 1 { (try std.text.parse_u64(s[used + 1..end])).ok() ?? std.u64.MAX } else { 1 }
+        line = std.num.min(line, last)
+        line = if s.byte(used) == '+' { std.num.min(line + std.num.min(n, last), last) } else if line > n { line - n } else { 0 }
         used = end
     }
     .Some((std.num.min(line, last), used))

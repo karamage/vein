@@ -310,3 +310,28 @@ test "settings: arrow keys reach the Font row" {
 
 /// Whether the last row's title is inside the list and not cut off by it.
 priv fn in_view(a: App) -> bool { a.canvas.layers.any({ l => l.texts.any({ x => x.text == "Suggestion model" && x.y + 18.0 < l.clip.y + l.clip.h }) }) }
+
+test "UI-04: tiny window clamps do not panic when painting or dragging" {
+    let a = app_with("fn greet(name: str, loud: bool) -> str { name }\ngreet(\n")
+    a.w = 180.0
+    a.h = 160.0
+    a.suggest = .Some(Suggest { from: Pos.at(0, 0), items: [Suggestion { label: "greet", detail: "fn()", kind: "fn", insert: "", score: 0 }], at: 0 })
+    a.hover = .Some(HoverCard { at: Pos.at(0, 0), text: "hello" })
+    a.paint()
+    a.suggest = .None
+    a.paint()
+    // Clear hover so paint_signature reaches its clamp path.
+    a.hover = .None
+    a.docs[0].buf.select(Sel.point(Pos.at(1, 6)))
+    a.paint()
+    assert !a.canvas.layers.is_empty()
+    a.open_settings()
+    a.start_font_edit()
+    a.paint()
+    for g in [Grab.Sidebar, Grab.Chat, Grab.Panel, Grab.Text] {
+        a.grab = .Some(g)
+        a.pointer_move(50.0, 50.0)
+    }
+    a.grab = .None
+    assert a.side_w >= 180.0 && a.chat_w >= 300.0 && a.panel_h >= 110.0
+}

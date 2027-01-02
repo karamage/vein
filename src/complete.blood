@@ -410,7 +410,10 @@ pub fn rank(move pool: Vec<Suggestion>, word: str) -> Vec<Suggestion> {
         if !word.is_empty() {
             let .Some(score) = m.score_only(word, s.label) else { continue }
             // Nobody types a word's middle; the first letter has to fit.
-            let first = s.label.starts_with(word[0..1]) || s.label.contains("_${word[0..1]}") || s.label.contains(".${word[0..1]}") || s.label.lower().starts_with(word[0..1].lower())
+            let d = std.text.decode_char(word, 0)
+            let head = word[0..d.len]
+            let low = head.lower()
+            let first = s.label.starts_with(head) || s.label.contains("_$head") || s.label.contains(".$head") || s.label.lower().starts_with(low)
             if !first { continue }
             s.score += score * 4
             if s.label.starts_with(word) { s.score += 60 }
