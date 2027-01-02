@@ -86,6 +86,8 @@ pub struct Saved {
     pub path: str
     pub text: str
     pub deleted: bool = false
+    /// Pre-existing file skipped during the initial snapshot (e.g., > 1 MB, binary, or unreadable).
+    pub skipped: bool = false
 }
 
 // --- documents -----------------------------------------------------------------------------------
@@ -169,6 +171,9 @@ pub struct Doc {
     pub conflict: bool = false
     /// Set until the first click or key: a single click in the tree reuses the tab.
     pub preview: bool = false
+    /// `(rev, undos.len())` of the most recent in-flight `.Write`, plus how many writes are pending.
+    pub pending_save: Option<(u64, u64)> = .None
+    pub pending_saves: u64 = 0
 }
 
 pub fn Doc.new(id: u64, path: str, name: str, text: str) -> Doc {
@@ -416,6 +421,8 @@ pub struct Chat {
     /// How often the compiler has sent the agent back since the last message.
     pub rounds: u64 = 0
     pub before: Vec<Saved> = []
+    /// Pre-existing files not snapshotted on `first: true` so `restore` never deletes them.
+    pub skipped: Vec<str> = []
     pub changed: Vec<str> = []
     pub deleted: Vec<str> = []
     pub semantic: SemanticDiff = SemanticDiff {}
@@ -450,6 +457,13 @@ pub struct AskBox {
     /// End of what has been written into the file so far.
     pub end: Pos
     pub applied: bool = false
+    /// Whether `send_ask` created `doc.before` (as opposed to reusing an Agent review baseline).
+    pub own_before: bool = false
+    /// `buf.undos.len()` and `buf.rev` right after the last inline write, to avoid blind `undo()`.
+    pub undo_depth: u64 = 0
+    pub undo_rev: u64 = 0
+    /// `buf.rev` when `send_ask` started, to detect concurrent edits before the first chunk lands.
+    pub base_rev: u64 = 0
 }
 
 pub struct Settings {
@@ -660,6 +674,10 @@ pub struct App {
 
     pub toast: str = ""
     pub toast_until: u64 = 0
+    /// Document IDs requested to close once their pending `.Write` succeeds (`:wq` / `:x`).
+    pub close_after_save: Vec<u64> = []
+    /// Wait for all pending `.Write` requests before invoking `ask_quit` (`:wqa` / `:xa`).
+    pub quit_after_save: bool = false
     pub reqs: Vec<Req> = []
     pub stale: bool = true
     pub quitting: bool = false

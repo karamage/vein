@@ -275,6 +275,7 @@ pub fn App.send_chat(mut a: App) {
     a.chat.semantic = SemanticDiff {}
     a.scroll[Region.Semantic.index()] = 0.0
     a.chat.before.clear()
+    a.chat.skipped.clear()
     if a.chat.edits { a.ask_for(.Snapshot { first: true }) }
     a.run_agent(prompt)
 }
@@ -547,8 +548,12 @@ pub fn App.on_changed(mut a: App, files: Vec<Saved>) {
             // A disk reload can beat the snapshot. Install the baseline in either order.
             if !pending || same || a.docs[ix].before is .None { a.docs[ix].before = a.text_before(f.path) }
             if a.docs[ix].buf.text() != f.text {
-                a.docs[ix].buf.set_text(f.text)
-                a.docs[ix].buf.mark_saved()
+                if a.docs[ix].buf.is_modified() {
+                    a.docs[ix].conflict = true
+                } else {
+                    a.docs[ix].buf.set_text(f.text)
+                    a.docs[ix].buf.mark_saved()
+                }
             }
             a.edited(ix)
             a.refresh_semantic(ix)
@@ -638,18 +643,31 @@ pub fn App.restore(mut a: App, only: str) {
     let paths: Vec<str> = [only.clone()]
     if only.is_empty() { paths = a.chat.changed.clone() }
     for p in paths {
+        let restored = false
         match a.chat.before.find_index({ s => s.path == p }) {
             .Some(i) => {
-                let text = a.chat.before[i].text.clone()
-                a.ask_for(.Write { path: p.clone(), text: text.clone() })
-                if a.doc_at(p) is .Some(ix) { a.docs[ix].buf.set_text(text); a.docs[ix].buf.mark_saved(); a.end_review(ix); a.edited(ix) }
+                if a.doc_at(p) is .Some(ix) && a.docs[ix].buf.is_modified() {
+                    a.say("Keeping ${base_name(p)}: it has unsaved changes")
+                } else {
+                    let text = a.chat.before[i].text.clone()
+                    a.ask_for(.Write { path: p.clone(), text: text.clone() })
+                    if a.doc_at(p) is .Some(ix) { a.docs[ix].buf.set_text(text); a.docs[ix].buf.mark_saved(); a.end_review(ix); a.edited(ix) }
+                    restored = true
+                }
             }
             .None => {
-                a.ask_for(.Remove { path: p.clone() })
-                if a.doc_at(p) is .Some(ix) { a.end_review(ix); a.drop_doc(ix) }
+                if a.chat.skipped.contains(p) {
+                    a.say("Can't restore ${base_name(p)}: it wasn't snapshotted before the run")
+                } else if a.doc_at(p) is .Some(ix) && a.docs[ix].buf.is_modified() {
+                    a.say("Keeping ${base_name(p)}: it has unsaved changes")
+                } else {
+                    a.ask_for(.Remove { path: p.clone() })
+                    if a.doc_at(p) is .Some(ix) { a.end_review(ix); a.drop_doc(ix) }
+                    restored = true
+                }
             }
         }
-        a.chat.forget_change(p)
+        if restored { a.chat.forget_change(p) }
     }
     a.timers.tree = a.after(100)
 }
@@ -685,13 +703,23 @@ pub fn App.send_ask(mut a: App) {
     let head = if whole.len() < 60000 { b.slice(Pos {}, box.from) } else { b.slice(Pos.at(if box.from.line > 200 { box.from.line - 200 } else { 0 }, 0), box.from) }
     let tail_to = if whole.len() < 60000 { b.end() } else { b.clamp(Pos.at(box.end.line + 200, 0)) }
     let tail = b.slice(box.end, tail_to)
-    let region_text = b.slice(box.from, box.end)
+    if box.applied && a.docs[ix].buf.undos.len() == box.undo_depth && a.docs[ix].buf.rev == box.undo_rev {
+        let _ = a.docs[ix].buf.undo()
+        a.edited(ix)
+    }
+    let cur_b = a.docs[ix].buf.clone()
+    let region_text = cur_b.slice(box.from, box.end)
     let prompt = "File ${a.short(a.docs[ix].path)}:\n\n$head<REGION>$region_text</REGION>$tail\n\n"
     let faults = ""
     for d in a.docs[ix].diags { if d.from.line >= box.from.line && d.from.line <= box.end.line { faults.push("line ${d.from.line + 1}: ${d.text}\n") } }
     if !faults.is_empty() { prompt.push("The compiler says about the region:\n$faults\n") }
     prompt.push("Instruction: $want")
-    if a.docs[ix].before is .None { a.docs[ix].before = .Some(b.lines.clone()) }
+    let own = a.docs[ix].before is .None
+    if own { a.docs[ix].before = .Some(cur_b.lines.clone()) }
+    box.own_before = box.own_before || own
+    box.base_rev = cur_b.rev
+    box.undo_depth = 0
+    box.undo_rev = 0
     box.busy = true
     a.inline_diff = SemanticDiff {}
     a.scroll[Region.InlineDiff.index()] = 0.0
@@ -721,14 +749,27 @@ priv fn App.on_inline(mut a: App, move e: AiEvent) {
             box.answer.push(t)
             // Only whole lines, so the diff doesn't flicker on half a word.
             let upto = (try box.answer.rfind("\n")).ok()
-            if upto is .Some(n) && n > 0 { a.write_answer(ix, mut box, strip_fence(box.answer[0..n].clone())) }
+            if upto is .Some(n) && n > 0 {
+                let chunk = strip_fence(box.answer[0..n].clone())
+                if box.applied || !chunk.trim().is_empty() { a.write_answer(ix, mut box, chunk) }
+            }
         }
         .Done | .Message { .. } => {
             if box.busy {
-                a.write_answer(ix, mut box, strip_fence(box.answer))
+                let final_text = strip_fence(box.answer)
+                if final_text.trim().is_empty() {
+                    if box.applied && a.docs[ix].buf.undos.len() == box.undo_depth && a.docs[ix].buf.rev == box.undo_rev {
+                        let _ = a.docs[ix].buf.undo()
+                        box.applied = false
+                        a.edited(ix)
+                    }
+                    box.error = "No change was returned."
+                } else {
+                    a.write_answer(ix, mut box, final_text)
+                    if a.docs[ix].hunks.is_empty() && box.error.is_empty() { box.error = "No change was needed." }
+                }
                 box.busy = false
                 box.input = Buffer.new("")
-                if a.docs[ix].hunks.is_empty() { box.error = "No change was needed." }
             }
         }
         .Failed(why) => { box.busy = false; box.error = if why.is_empty() { "The request failed." } else { why } }
@@ -740,11 +781,24 @@ priv fn App.on_inline(mut a: App, move e: AiEvent) {
 
 /// Replaces the region with the answer so far, as one undo step however often it runs.
 priv fn App.write_answer(mut a: App, ix: u64, mut box: AskBox, text: str) {
-    if box.applied { let _ = a.docs[ix].buf.undo() }
+    if box.applied {
+        if a.docs[ix].buf.undos.len() != box.undo_depth || a.docs[ix].buf.rev != box.undo_rev {
+            box.busy = false
+            box.error = "Stopped applying: the file changed while waiting."
+            return
+        }
+        let _ = a.docs[ix].buf.undo()
+    } else if a.docs[ix].buf.rev != box.base_rev {
+        box.busy = false
+        box.error = "Stopped applying: the file changed while waiting."
+        return
+    }
     let before = a.docs[ix].buf.sels.clone()
     let to = end_of(box.from, box.original)
     box.end = a.docs[ix].buf.splice(box.from, to, text)
     a.docs[ix].buf.commit(before, .Other)
+    box.undo_depth = a.docs[ix].buf.undos.len()
+    box.undo_rev = a.docs[ix].buf.rev
     box.applied = true
     a.edited(ix)
 }
@@ -756,8 +810,17 @@ pub fn App.close_ask(mut a: App, keep: bool) {
     a.focus = .Editor
     if a.doc_ix(box.doc) is .Some(ix) {
         if a.docs[ix].before is .Some(_) && !a.docs[ix].hunks.is_empty() {
-            if keep { a.settle_all(ix, true) } else if box.applied { let _ = a.docs[ix].buf.undo(); a.docs[ix].before = .None }
-        } else { a.docs[ix].before = .None }
+            if keep {
+                if box.own_before { a.settle_all(ix, true) }
+            } else {
+                if box.applied && a.docs[ix].buf.undos.len() == box.undo_depth && a.docs[ix].buf.rev == box.undo_rev {
+                    let _ = a.docs[ix].buf.undo()
+                }
+                if box.own_before { a.docs[ix].before = .None }
+            }
+        } else if box.own_before {
+            a.docs[ix].before = .None
+        }
         a.docs[ix].laid_rev = 0
         a.edited(ix)
     }

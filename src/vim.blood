@@ -1210,10 +1210,21 @@ pub fn App.vim_ex(mut a: App, typed: str) {
         "wa" | "wall" => a.run(.SaveAll)
         "q" | "quit" | "bd" | "bdelete" | "clo" | "close" => if a.cur is .None { a.ask_quit() } else { a.run(.CloseTab) }
         "q!" | "quit!" | "bd!" | "bdelete!" => match a.cur { .Some(id) => { a.close_twice = id; a.close_doc(id) }, .None => a.quitting = true }
-        "wq" | "x" | "xit" => { a.run(.Save); if a.palette is .None && a.cur is .Some(id) { a.close_doc(id) } }
+        "wq" | "x" | "xit" => if a.here() is .Some(ix) {
+            let id = a.docs[ix].id
+            if a.docs[ix].kind is .Compare { a.close_doc(id); return }
+            let has_path = !a.docs[ix].path.is_empty()
+            a.run(.Save)
+            if a.palette is .None && has_path && !a.close_after_save.contains(id) {
+                a.close_after_save.push(id)
+            }
+        }
         "qa" | "qall" | "quita" => a.ask_quit()
         "qa!" | "qall!" => a.quitting = true
-        "wqa" | "xa" | "wqall" | "xall" => { a.save_all(); a.ask_quit() }
+        "wqa" | "xa" | "wqall" | "xall" => {
+            a.save_all()
+            if a.docs.any({ d => d.pending_saves > 0 }) { a.quit_after_save = true } else { a.ask_quit() }
+        }
         "e" | "edit" | "tabe" | "tabedit" => if arg.is_empty() { a.run(.QuickOpen) } else { a.open_path(a.full(arg), true) }
         "ene" | "enew" | "tabnew" => a.run(.NewFile)
         "bn" | "bnext" | "tabn" | "tabnext" => a.run(.NextTab)

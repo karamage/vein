@@ -258,13 +258,27 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
             let found: Vec<Entry> = []
             walk(h.root, "", mut found)
             for e in found {
-                if e.is_dir || is_binary(e.path) { continue }
+                if e.is_dir { continue }
                 let full = "${h.root}/${e.path}"
-                let .Ok(s) = try std.sys.Fs.stat(full) else { continue }
-                if s.len > 1_000_000 { continue }
+                if is_binary(e.path) {
+                    if first { out.push(Saved { path: full, text: "", skipped: true }) }
+                    continue
+                }
+                let .Ok(s) = try std.sys.Fs.stat(full) else {
+                    if first { out.push(Saved { path: full, text: "", skipped: true }) }
+                    continue
+                }
+                if s.len > 1_000_000 {
+                    if first { out.push(Saved { path: full, text: "", skipped: true }) }
+                    continue
+                }
                 now.insert(full.clone(), stamp_of(s))
                 if !first && h.snap.get_cloned(full) == Option<u64>.Some(stamp_of(s)) { continue }
-                if read_file(full) is .Ok((text, _)) { out.push(Saved { path: full, text }) }
+                if read_file(full) is .Ok((text, _)) {
+                    out.push(Saved { path: full, text })
+                } else if first {
+                    out.push(Saved { path: full, text: "", skipped: true })
+                }
             }
             if !first {
                 for path in h.snap.keys_view() {

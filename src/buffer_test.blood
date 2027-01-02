@@ -172,3 +172,44 @@ test "word moves, brackets and tidy" {
     c.tidy()
     assert c.text() == "a\nb\n"
 }
+
+test "splice, end_of, undo and redo handle CRLF with multibyte UTF-8" {
+    assert end_of(Pos.at(0, 0), "a\r\nb\r\n日本語") == Pos.at(2, 9)
+    assert end_of(Pos.at(1, 2), "x\r\ny") == Pos.at(2, 1)
+    assert end_of(Pos.at(0, 0), "a\rb") == Pos.at(0, 3)
+    assert end_of(Pos.at(0, 0), "\r\n\r\n") == Pos.at(2, 0)
+    assert end_of(Pos.at(0, 0), "\r\nabc") == Pos.at(1, 3)
+    assert end_of(Pos.at(0, 0), "abc\r\n") == Pos.at(1, 0)
+    assert end_of(Pos.at(0, 0), "a\r") == Pos.at(0, 2)
+    assert end_of(Pos.at(2, 4), "") == Pos.at(2, 4)
+
+    let b = Buffer.new("start\nend")
+    let before = b.sels.clone()
+    let end = b.splice(Pos.at(0, 2), Pos.at(0, 5), "a\r\nb\r\n日本語")
+    b.commit(before, .Other)
+    assert end == Pos.at(2, 9)
+    assert b.text() == "sta\nb\n日本語\nend"
+    assert b.undo()
+    assert b.text() == "start\nend"
+    assert b.redo()
+    assert b.text() == "sta\nb\n日本語\nend"
+
+    // Multi-line splice with consecutive, leading, and trailing CRLF + lone trailing `\r`.
+    let c = Buffer.new("one\ntwo\nthree")
+    c.select(Sel.point(Pos.at(2, 3)))
+    let cb = c.sels.clone()
+    let cend = c.splice(Pos.at(0, 1), Pos.at(1, 2), "\r\n\r\nmid\r\n")
+    c.commit(cb, .Other)
+    assert cend == Pos.at(3, 0)
+    assert c.text() == "o\n\nmid\no\nthree"
+    assert c.caret() == Pos.at(4, 3)
+    assert c.undo()
+    assert c.text() == "one\ntwo\nthree"
+    let db = c.sels.clone()
+    let dend = c.splice(Pos.at(0, 0), Pos.at(0, 0), "x\r")
+    c.commit(db, .Other)
+    assert dend == Pos.at(0, 2)
+    assert c.text() == "x\rone\ntwo\nthree"
+    assert c.undo()
+    assert c.text() == "one\ntwo\nthree"
+}

@@ -112,7 +112,13 @@ pub fn App.on_ev(mut a: App, move e: Ev) {
             a.stale = true
         }
         .Sources { files } => a.on_sources(files)
-        .Snapshot { files, first } => if first { a.chat.before = files } else { a.on_changed(files); a.maybe_verify() }
+        .Snapshot { files, first } => if first {
+            a.chat.before = []
+            a.chat.skipped = []
+            for f in move files {
+                if f.skipped { a.chat.skipped.push(f.path) } else { a.chat.before.push(f) }
+            }
+        } else { a.on_changed(files); a.maybe_verify() }
         .ToolDone { ok, output } => a.tool_done(ok, output)
         .Out { job, bytes } => match job {
             .Lsp => a.on_lsp(bytes)

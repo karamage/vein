@@ -408,6 +408,7 @@ pub fn App.close_doc(mut a: App, id: u64) {
 
 pub fn App.drop_doc(mut a: App, ix: u64) {
     let was = a.docs[ix].id
+    a.close_after_save.retain({ d => d != was })
     let _ = try a.docs.remove(ix)
     if a.cur == Option<u64>.Some(was) {
         a.cur = .None
@@ -429,9 +430,10 @@ pub fn App.save(mut a: App, ix: u64) {
         return
     }
     if a.docs[ix].hl.lang == "blood" { a.docs[ix].buf.tidy(); a.edited(ix) }
-    a.docs[ix].conflict = false
+    a.docs[ix].buf.seal()
     a.docs[ix].preview = false
-    a.docs[ix].buf.mark_saved()
+    a.docs[ix].pending_save = .Some((a.docs[ix].buf.rev, a.docs[ix].buf.head_step()))
+    a.docs[ix].pending_saves += 1
     a.ask_for(.Write { path: a.docs[ix].path.clone(), text: a.docs[ix].buf.text() })
     a.stale = true
 }
@@ -443,10 +445,48 @@ pub fn App.save_all(mut a: App) {
 pub fn App.on_wrote(mut a: App, path: str, stamp: u64, error: str) {
     if !error.is_empty() {
         a.say("Couldn't save ${base_name(path)}: $error")
-        if a.doc_at(path) is .Some(ix) { a.docs[ix].buf.saved = .None }
+        a.quit_after_save = false
+        if a.doc_at(path) is .Some(ix) {
+            let id = a.docs[ix].id
+            if a.docs[ix].pending_saves == 0 {
+                // Optimistic write outside App.save (e.g., keep_settings / sync_settings_doc).
+                a.docs[ix].buf.saved = .None
+            } else {
+                a.docs[ix].pending_saves -= 1
+                if a.docs[ix].pending_saves == 0 {
+                    a.docs[ix].pending_save = .None
+                    a.close_after_save.retain({ x => x != id })
+                }
+            }
+        }
         return
     }
-    if a.doc_at(path) is .Some(ix) { a.docs[ix].stamp = stamp }
+    if a.doc_at(path) is .Some(ix) {
+        a.docs[ix].stamp = stamp
+        if a.docs[ix].pending_saves > 0 { a.docs[ix].pending_saves -= 1 }
+        if a.docs[ix].pending_saves == 0 {
+            let pending = std.mem.replace(mut a.docs[ix].pending_save, .None)
+            if pending is .Some((rev, step_id)) {
+                if a.docs[ix].buf.rev == rev {
+                    a.docs[ix].buf.saved = .Some(a.docs[ix].buf.undos.len())
+                    a.docs[ix].conflict = false
+                } else if step_id != 0 && a.docs[ix].buf.undos.find_index({ s => s.id == step_id }) is .Some(k) {
+                    a.docs[ix].buf.saved = .Some(k + 1)
+                } else {
+                    a.docs[ix].buf.saved = .None
+                }
+            }
+            let id = a.docs[ix].id
+            if a.close_after_save.contains(id) {
+                a.close_after_save.retain({ x => x != id })
+                if !a.docs[ix].buf.is_modified() { a.close_doc(id) }
+            }
+        }
+    }
+    if a.quit_after_save && !a.docs.any({ d => d.pending_saves > 0 }) {
+        a.quit_after_save = false
+        a.ask_quit()
+    }
     if path == a.settings_path() { a.ask_for(.Read { path: path.clone(), why: .Settings }) }
     if path.starts_with("${a.root}/") { a.after_disk_change() }
 }

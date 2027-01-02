@@ -271,6 +271,10 @@ pub fn App.on_moved(mut a: App, from: str, to: str) {
         if was != from && !was.starts_with(inside) { continue }
         if a.docs[i].kind is .File { a.lsp_close(was); a.docs[i].lsp_rev = .None; lsp_changed = true }
         a.docs[i].diags = []
+        let moved_id = a.docs[i].id
+        a.docs[i].pending_saves = 0
+        a.docs[i].pending_save = .None
+        a.close_after_save.retain({ x => x != moved_id })
         if was == from {
             a.docs[i].path = to.clone()
             if a.docs[i].kind is .File { a.docs[i].name = base_name(to) }
