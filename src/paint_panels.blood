@@ -420,6 +420,8 @@ pub fn App.paint_overlays(a: App, mut c: Canvas, f: Frame) {
         }
     }
     if a.palette is .Some(p) { a.paint_palette(mut c, p) }
+    if a.tree_menu is .Some(m) { a.paint_tree_menu(mut c, m) }
+    if a.tree_prompt is .Some(p) { a.paint_tree_prompt(mut c, p) }
     if a.focus is .Settings { a.paint_settings(mut c) }
     if !a.toast.is_empty() {
         let w = std.f32.min(c.width(a.toast, T_UI) + 32.0, 620.0)

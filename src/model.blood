@@ -36,12 +36,18 @@ pub enum Req {
     ClipSet { text: str }
     ClipGet
     Remove { path: str }
+    /// Moves a file or folder inside the project root to the OS Trash (falls back to remove if trash is unavailable).
+    Trash { path: str }
+    /// Creates an empty file inside the project root without overwriting an existing one.
+    CreateFile { path: str }
     Move { from: str, to: str }
     MakeDir { path: str }
     /// Folders that could finish a path being typed.
     Folders { typed: str }
     /// Hands a path or URL to macOS.
     Reveal { path: str }
+    /// Reveals a file or folder selected in Finder.
+    RevealItem { path: str }
     Quit
 }
 
@@ -171,7 +177,7 @@ pub fn Doc.new(id: u64, path: str, name: str, text: str) -> Doc {
 
 /// Who gets the keys.
 @derive(Copy, Eq)
-pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree, Settings, Effects, Play(PlayBox) }
+pub enum Focus { Editor, Palette, Find, Replace, Search, SearchWith, Chat, Ask, Commit, Rename, Term, Tree, TreePrompt, Settings, Effects, Play(PlayBox) }
 
 @derive(Copy, Eq)
 pub enum Side { Files, Search, Git, Outline }
@@ -249,6 +255,9 @@ pub enum Act {
     Set(Setting, u64)
     PickSetting(Setting)
     EditFont
+    TreeMenuAct(TreeOp)
+    TreePromptOk
+    TreePromptCancel
     /// In the Effect Map: goes to a row, opens it, follows another service, turns around, starts from another function.
     Effect(u64)
     EffectOpen(u64)
@@ -541,6 +550,8 @@ pub struct App {
     pub tree: Vec<Entry> = []
     pub open_dirs: Vec<str> = []
     pub tree_at: str = ""
+    pub tree_menu: Option<TreeMenu> = .None
+    pub tree_prompt: Option<TreePrompt> = .None
     pub palette: Option<Palette> = .None
     pub suggest: Option<Suggest> = .None
     pub hover: Option<HoverCard> = .None

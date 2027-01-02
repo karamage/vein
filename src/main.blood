@@ -235,8 +235,12 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
                 let _ = w.set_title(name)
             }
         }
-        // Vim's commands and the settings screen (except while editing the font field) take keys and not text, so an input method has to leave them alone.
-        if !quiet { let ime = if a.vim_commands() || (a.focus is .Settings && a.font_edit is .None) { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(a.canvas.ime, 0u32, 0u32) }; let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ime) } } }
+        // Vim's commands, settings (except while editing the font field), the file tree menu, and delete confirmation take keys and not text.
+        if !quiet {
+            let no_ime = a.vim_commands() || (a.focus is .Settings && a.font_edit is .None) || a.focus is .Tree || a.tree_menu is .Some(_) || (a.focus is .TreePrompt && a.tree_prompt is .Some(p) && p.kind is .Delete)
+            let ime = if no_ime { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(a.canvas.ime, 0u32, 0u32) }
+            let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ime) } }
+        }
         if !script.posts.is_empty() {
             let posts = std.mem.take(mut script.posts)
             let _ = r.with_window(ui.app.MAIN) { mut w => for (k, m, x, y) in posts { let _ = w.post_event(k, m, x, y) } }

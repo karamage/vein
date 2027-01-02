@@ -1,0 +1,348 @@
+/// Context menu and file management (new file, new folder, rename, move to Trash,
+/// copy path, reveal in Finder) for the project sidebar.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum TreeOp { NewFile, NewFolder, Rename, Delete, CopyPath, CopyRel, Reveal }
+
+@derive(Copy, Eq)
+pub enum TreePromptKind { NewFile, NewFolder, Rename, Delete }
+
+pub struct TreeMenu {
+    pub x: f32
+    pub y: f32
+    /// Relative to `a.root`; empty means the root folder (empty sidebar area).
+    pub path: str
+    pub is_dir: bool
+    pub at: u64 = 0
+}
+
+pub struct TreePrompt {
+    pub kind: TreePromptKind
+    /// Relative to `a.root`: parent directory for New*, item path for Rename/Delete.
+    pub target: str
+    pub is_dir: bool
+    pub input: Buffer
+}
+
+priv const MENU_W: f32 = 212.0
+priv const MENU_ROW_H: f32 = 26.0
+priv const MENU_PAD: f32 = 5.0
+
+priv fn tree_menu_items(m: TreeMenu) -> Vec<(TreeOp, str, str)> {
+    if m.path.is_empty() {
+        return [
+            (.NewFile, "New File…", ""),
+            (.NewFolder, "New Folder…", ""),
+            (.CopyPath, "Copy Path", ""),
+            (.Reveal, "Reveal in Finder", ""),
+        ]
+    }
+    if m.is_dir {
+        return [
+            (.NewFile, "New File…", ""),
+            (.NewFolder, "New Folder…", ""),
+            (.Rename, "Rename…", "F2"),
+            (.CopyPath, "Copy Path", "⌥⌘C"),
+            (.CopyRel, "Copy Relative Path", ""),
+            (.Reveal, "Reveal in Finder", ""),
+            (.Delete, "Move to Trash…", "⌫"),
+        ]
+    }
+    [
+        (.Rename, "Rename…", "F2"),
+        (.CopyPath, "Copy Path", "⌥⌘C"),
+        (.CopyRel, "Copy Relative Path", ""),
+        (.Reveal, "Reveal in Finder", ""),
+        (.Delete, "Move to Trash…", "⌫"),
+    ]
+}
+
+/// Validates a user-entered relative name. Rejects empty names, control chars (including
+/// newlines and NUL), backslashes, leading/trailing slashes, `.` and `..` segments, and
+/// (when `allow_slash` is false) any `/`.
+priv fn clean_tree_name(raw: str, allow_slash: bool) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() || s.starts_with("/") || s.ends_with("/") || s.contains("\\") { return .None }
+    let bytes: [u8] = s
+    for b in bytes {
+        if b < 32 || b == 127 { return .None }
+    }
+    if !allow_slash && s.contains("/") { return .None }
+    for part in s.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return .None }
+    }
+    .Some(s)
+}
+
+priv fn join_rel(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "$dir/$name" }
+}
+
+priv fn App.expand_dir(mut a: App, rel: str) {
+    if !rel.is_empty() && !a.open_dirs.contains(rel) { a.open_dirs.push(rel.clone()) }
+}
+
+pub fn App.open_tree_menu(mut a: App, x: f32, y: f32, path: str, is_dir: bool) {
+    if a.root.is_empty() { return }
+    a.tree_menu = .Some(TreeMenu { x, y, path: path.clone(), is_dir, at: 0 })
+    a.tree_at = if path.is_empty() { "" } else { a.full(path) }
+    a.tree_prompt = .None
+    a.suggest = .None
+    a.hover = .None
+    a.palette = .None
+    a.focus = .Tree
+    a.stale = true
+}
+
+/// Handles a right-click anywhere inside the file tree sidebar.
+pub fn App.right_click_tree(mut a: App, x: f32, y: f32) -> bool {
+    if !(a.side is .Files) || a.root.is_empty() { return false }
+    let side = a.frame().side
+    let list = rect(side.x, side.y + 66.0, side.w - 1.0, side.h - 66.0)
+    if !inside(list, x, y) { return false }
+    if a.canvas.find_hit(x, y) is .Some(i) {
+        match a.canvas.hits[i].act {
+            .Dir(rel) => { a.open_tree_menu(x, y, rel.clone(), true); return true }
+            .Open { path, .. } => {
+                if !a.root.is_empty() && path.starts_with("${a.root}/") {
+                    let rel = path[a.root.len() + 1..].clone()
+                    a.open_tree_menu(x, y, rel, false)
+                    return true
+                }
+            }
+            .Grab(.Scrollbar(.Side)) => return true
+            _ => ()
+        }
+    }
+    a.open_tree_menu(x, y, "", true)
+    true
+}
+
+pub fn App.tree_menu_key(mut a: App, c: str) -> bool {
+    let .Some(m) = std.mem.replace(mut a.tree_menu, .None) else { return false }
+    let items = tree_menu_items(m)
+    let n = items.len()
+    match c {
+        "⎋" => { a.stale = true }
+        "↓" | "⌃N" => { m.at = (m.at + 1) % n; a.tree_menu = .Some(m); a.stale = true }
+        "↑" | "⌃P" => { m.at = (m.at + n - 1) % n; a.tree_menu = .Some(m); a.stale = true }
+        "⏎" => { let (op, _, _) = items[m.at]; a.run_tree_op(op, m.path, m.is_dir) }
+        _ => { a.tree_menu = .Some(m); return false }
+    }
+    true
+}
+
+pub fn App.run_tree_op(mut a: App, op: TreeOp, rel: str, is_dir: bool) {
+    a.tree_menu = .None
+    if a.root.is_empty() { a.say("Open a folder first"); return }
+    match op {
+        .CopyPath => {
+            a.ask_for(.ClipSet { text: if rel.is_empty() { a.root.clone() } else { a.full(rel) } })
+            a.say("Copied path")
+        }
+        .CopyRel => {
+            if !rel.is_empty() {
+                a.ask_for(.ClipSet { text: rel.clone() })
+                a.say("Copied relative path")
+            }
+        }
+        .Reveal => a.ask_for(.RevealItem { path: if rel.is_empty() { a.root.clone() } else { a.full(rel) } })
+        .NewFile => {
+            let parent = if is_dir { rel.clone() } else { parent_of(rel) }
+            a.tree_prompt = .Some(TreePrompt { kind: .NewFile, target: parent, is_dir: false, input: Buffer.new("") })
+            a.focus = .TreePrompt
+        }
+        .NewFolder => {
+            let parent = if is_dir { rel.clone() } else { parent_of(rel) }
+            a.tree_prompt = .Some(TreePrompt { kind: .NewFolder, target: parent, is_dir: true, input: Buffer.new("") })
+            a.focus = .TreePrompt
+        }
+        .Rename => {
+            if rel.is_empty() { return }
+            let name = base_name(rel)
+            let b = Buffer.new(name)
+            let end = name.len()
+            // Select the filename stem (before the last extension dot) when renaming a file.
+            let pick = if !is_dir {
+                match try name.rfind(".") {
+                    .Ok(dot) if dot > 0 => dot
+                    _ => end
+                }
+            } else { end }
+            b.select(Sel { anchor: Pos.at(0, 0), caret: Pos.at(0, pick) })
+            a.tree_prompt = .Some(TreePrompt { kind: .Rename, target: rel.clone(), is_dir, input: b })
+            a.focus = .TreePrompt
+        }
+        .Delete => {
+            if rel.is_empty() { return }
+            a.tree_prompt = .Some(TreePrompt { kind: .Delete, target: rel.clone(), is_dir, input: Buffer.new("") })
+            a.focus = .TreePrompt
+        }
+    }
+    a.stale = true
+}
+
+pub fn App.cancel_tree_prompt(mut a: App) {
+    a.tree_prompt = .None
+    a.focus = .Tree
+    a.stale = true
+}
+
+pub fn App.finish_tree_prompt(mut a: App) {
+    let .Some(p) = std.mem.replace(mut a.tree_prompt, .None) else { return }
+    match p.kind {
+        .NewFile => {
+            let .Some(name) = clean_tree_name(p.input.text(), true) else { a.tree_prompt = .Some(p); a.say("Invalid file name"); return }
+            let rel = join_rel(p.target, name)
+            if a.tree.any({ e => e.path == rel }) { a.tree_prompt = .Some(p); a.say("Already exists: $rel"); return }
+            let full = a.full(rel)
+            a.expand_dir(p.target)
+            let parent = parent_of(rel)
+            while !parent.is_empty() {
+                a.expand_dir(parent)
+                parent = parent_of(parent)
+            }
+            a.ask_for(.CreateFile { path: full.clone() })
+            a.open_path(full, true)
+            a.tree_at = full
+            a.focus = .Editor
+        }
+        .NewFolder => {
+            let .Some(name) = clean_tree_name(p.input.text(), true) else { a.tree_prompt = .Some(p); a.say("Invalid folder name"); return }
+            let rel = join_rel(p.target, name)
+            if a.tree.any({ e => e.path == rel }) { a.tree_prompt = .Some(p); a.say("Already exists: $rel"); return }
+            let full = a.full(rel)
+            let cur = rel
+            while !cur.is_empty() {
+                a.expand_dir(cur)
+                cur = parent_of(cur)
+            }
+            a.ask_for(.MakeDir { path: full.clone() })
+            a.tree_at = full
+            a.focus = .Tree
+        }
+        .Rename => {
+            let .Some(name) = clean_tree_name(p.input.text(), false) else { a.tree_prompt = .Some(p); a.say("Invalid name"); return }
+            let dir = parent_of(p.target)
+            let next_rel = join_rel(dir, name)
+            if next_rel == p.target { a.cancel_tree_prompt(); return }
+            if a.tree.any({ e => e.path == next_rel }) { a.tree_prompt = .Some(p); a.say("Already exists: $next_rel"); return }
+            let old_full = a.full(p.target)
+            let new_full = a.full(next_rel)
+            let old_prefix = "$old_full/"
+            a.ask_for(.Move { from: old_full.clone(), to: new_full.clone() })
+            let lsp_changed = false
+            for i in 0..a.docs.len() {
+                if a.docs[i].path == old_full {
+                    if a.docs[i].kind is .File { a.lsp_close(old_full); a.docs[i].lsp_rev = .None; lsp_changed = true }
+                    a.docs[i].path = new_full.clone()
+                    a.docs[i].name = base_name(new_full)
+                    a.docs[i].hl = Highlight.new(lang_of(new_full))
+                    a.docs[i].diags = []
+                } else if p.is_dir && a.docs[i].path.starts_with(old_prefix) {
+                    let was = a.docs[i].path.clone()
+                    let tail: view str = was[old_prefix.len()..]
+                    if a.docs[i].kind is .File { a.lsp_close(was); a.docs[i].lsp_rev = .None; lsp_changed = true }
+                    a.docs[i].path = "$new_full/$tail"
+                    a.docs[i].diags = []
+                }
+            }
+            if lsp_changed { a.timers.lsp = a.after(150) }
+            if p.is_dir {
+                let rel_prefix = "${p.target}/"
+                for i in 0..a.open_dirs.len() {
+                    if a.open_dirs[i] == p.target {
+                        a.open_dirs[i] = next_rel.clone()
+                    } else if a.open_dirs[i].starts_with(rel_prefix) {
+                        let tail: view str = a.open_dirs[i][rel_prefix.len()..]
+                        a.open_dirs[i] = "$next_rel/$tail"
+                    }
+                }
+            }
+            a.tree_at = new_full
+            a.focus = .Tree
+        }
+        .Delete => {
+            let full = a.full(p.target)
+            let prefix = "$full/"
+            a.ask_for(.Trash { path: full.clone() })
+            // Close clean open tabs; keep modified tabs open so unsaved work is never lost.
+            let kept_dirty = false
+            let i = a.docs.len()
+            while i > 0 {
+                i -= 1
+                let hit = a.docs[i].path == full || (p.is_dir && a.docs[i].path.starts_with(prefix))
+                if !hit { continue }
+                if a.docs[i].buf.is_modified() && !a.docs[i].buf.is_empty() && !(a.docs[i].kind is .Compare) {
+                    kept_dirty = true
+                } else {
+                    if a.docs[i].kind is .File && !a.docs[i].path.is_empty() { a.lsp_close(a.docs[i].path.clone()) }
+                    a.drop_doc(i)
+                }
+            }
+            if p.is_dir {
+                let rel_prefix = "${p.target}/"
+                a.open_dirs.retain({ d => d != p.target && !d.starts_with(rel_prefix) })
+            }
+            if a.tree_at == full || (p.is_dir && a.tree_at.starts_with(prefix)) { a.tree_at = "" }
+            a.focus = .Tree
+            if kept_dirty { a.say("Moved to Trash (unsaved tab left open)") }
+        }
+    }
+    a.stale = true
+}
+
+pub fn App.paint_tree_menu(a: App, mut c: Canvas, m: TreeMenu) {
+    let t = a.theme
+    let items = tree_menu_items(m)
+    let h = items.len().to_f32() * MENU_ROW_H + MENU_PAD * 2.0
+    let x = std.f32.clamp(m.x, 8.0, std.f32.max(a.w - MENU_W - 8.0, 8.0))
+    let y = std.f32.clamp(m.y, 8.0, std.f32.max(a.h - h - 8.0, 8.0))
+    let r = rect(x, y, MENU_W, h)
+    c.layer(rect(0.0, 0.0, a.w, a.h), .None)
+    let _ = c.hit(rect(0.0, 0.0, a.w, a.h), .Dismiss, .Arrow)
+    c.float(r, t.raised, 9.0)
+    for i in 0..items.len() {
+        let (op, label, hint) = items[i]
+        let row = rect(r.x + MENU_PAD, r.y + MENU_PAD + i.to_f32() * MENU_ROW_H, r.w - MENU_PAD * 2.0, MENU_ROW_H)
+        if op is .Delete && i > 0 { c.hline(r.x + 8.0, row.y - 0.5, r.w - 16.0) }
+        let hot = c.hit(row, .TreeMenuAct(op))
+        if hot || i == m.at { c.fill(row, if op is .Delete { t.wash(t.bad, 0.16) } else { t.hover }, 6.0) }
+        let ink = if op is .Delete { t.bad } else { t.text }
+        let _ = c.label(rect(row.x + 10.0, row.y, row.w - 58.0, row.h), label, T_UI, ink)
+        if !hint.is_empty() { let _ = c.label_right(rect(row.x, row.y, row.w - 10.0, row.h), hint, T_SMALL, t.faint) }
+    }
+}
+
+pub fn App.paint_tree_prompt(a: App, mut c: Canvas, p: TreePrompt) {
+    let t = a.theme
+    let all = rect(0.0, 0.0, a.w, a.h)
+    c.layer(all, .None)
+    let _ = c.hit(all, .TreePromptCancel, .Arrow)
+    c.fill(all, ui.Color.from_rgb(0x000000, if t.dark { 0.28 } else { 0.10 }))
+    let deleting = p.kind is .Delete
+    let w = std.f32.min(a.w - 40.0, 400.0)
+    let h: f32 = if deleting { 132.0 } else { 150.0 }
+    let r = rect((a.w - w) / 2.0, std.f32.max((a.h - h) / 2.0, 56.0), w, h)
+    c.float(r, t.raised, 12.0)
+    let _ = c.hit(r, .Nothing, .Arrow)
+    let title = match p.kind { .NewFile => "New File", .NewFolder => "New Folder", .Rename => "Rename", .Delete => "Move to Trash" }
+    let _ = c.label(rect(r.x + 20.0, r.y + 16.0, r.w - 40.0, 22.0), title, T_TITLE, t.text)
+    let note = match p.kind {
+        .NewFile | .NewFolder => if p.target.is_empty() { "In project root" } else { "In ${p.target}" }
+        .Rename => "Current: ${p.target}"
+        .Delete => if p.is_dir { "Move folder \"${base_name(p.target)}\" and its contents to Trash?" } else { "Move \"${base_name(p.target)}\" to Trash?" }
+    }
+    let _ = c.label(rect(r.x + 20.0, r.y + 42.0, r.w - 40.0, 18.0), note, T_SMALL, t.dim)
+    if !deleting {
+        let hint = match p.kind { .NewFile => "path/to/file.blood", .NewFolder => "folder/name", .Rename | .Delete => "New name" }
+        a.field(mut c, rect(r.x + 20.0, r.y + 68.0, r.w - 40.0, 30.0), .TreePrompt, p.input, hint, T_UI, false, true)
+    }
+    let ok_label = match p.kind { .NewFile | .NewFolder => "Create", .Rename => "Rename", .Delete => "Move to Trash" }
+    let ok_w = c.width(ok_label, T_UI_M) + 28.0
+    let cancel_w = c.width("Cancel", T_UI_M) + 28.0
+    let by = r.y + h - 42.0
+    let _ = c.button(t, r.x + r.w - 20.0 - ok_w, by, 28.0, "", ok_label, .TreePromptOk, .Primary)
+    let _ = c.button(t, r.x + r.w - 20.0 - ok_w - 8.0 - cancel_w, by, 28.0, "", "Cancel", .TreePromptCancel, .Soft)
+}
