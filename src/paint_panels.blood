@@ -89,7 +89,7 @@ pub fn place_in(line: str) -> Option<(str, u64, u64, u64, u64)> {
 priv fn App.paint_output(a: App, mut c: Canvas, at: ui.Rect) {
     let t = a.theme
     let .Some(k) = a.task else { a.empty_note(mut c, at, "Nothing has run yet. ⌘R runs the program"); return }
-    let ty = Type { face: ui.FACE_MONO, pt: 12.0 }
+    let ty = Type { face: a.code_face(), pt: 12.0 }
     let lh: f32 = 18.0
     let end = match k.code { .None => "", .Some(0) => "Finished in ${seconds(k.took)}", .Some(130) => "Stopped", .Some(n) => "Exited with code $n after ${seconds(k.took)}" }
     let content = (k.lines.len() + 2).to_f32() * lh + 12.0
@@ -140,7 +140,7 @@ priv fn App.paint_terminal(a: App, mut c: Canvas, at: ui.Rect) {
                 ink = a.term_ink(term, vt.Color.from_packed(r.style.bg), t.panel)
             }
             if r.style.attrs & vt.ATTR_DIM != 0 { ink = ink.with_alpha(0.6) }
-            let face = if r.style.attrs & vt.ATTR_BOLD != 0 { FACE_MONO_BOLD } else { ui.FACE_MONO }
+            let face = if r.style.attrs & vt.ATTR_BOLD != 0 { a.code_bold_face() } else { a.code_face() }
             c.text(x + r.start_col.to_f32() * cell, yy + 1.0, plain_glyphs(r.text), Type { face, pt: TERM_PT }, ink)
             if !(r.style.underline is .None) { c.fill(rect(x + r.start_col.to_f32() * cell, yy + TERM_LINE - 2.0, (r.end_col - r.start_col).to_f32() * cell, 1.0), ink) }
         }
@@ -157,7 +157,7 @@ priv fn App.paint_terminal(a: App, mut c: Canvas, at: ui.Rect) {
     if snap.cursor is .Visible { row, col, .. } {
         let r = rect(x + col.to_f32() * cell, y + row.to_f32() * TERM_LINE, cell, TERM_LINE)
         if on { c.ime = r; if a.caret_on { c.fill(r, t.blood.with_alpha(0.75), 1.0) } } else { c.outline(r, ui.Color.clear(), t.faint, 1.0) }
-        if on && !a.preedit.is_empty() { c.text(r.x, r.y + 1.0, a.preedit, Type { face: ui.FACE_MONO, pt: TERM_PT }, t.text) }
+        if on && !a.preedit.is_empty() { c.text(r.x, r.y + 1.0, a.preedit, Type { face: a.code_face(), pt: TERM_PT }, t.text) }
     }
     if !a.term_on { let _ = c.label_right(rect(at.x, at.y + at.h - 26.0, at.w - 20.0, 22.0), "The shell has ended", T_SMALL, t.dim) }
 }
@@ -468,7 +468,7 @@ priv fn App.paint_suggest(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
         let hot = c.hit(b, .Suggest(i))
         if i == s.at { c.fill(b, t.select, 5.0) } else if hot { c.fill(b, t.hover, 5.0) }
         c.badge(t, rect(x + 9.0, yy, 18.0, SUGGEST_H), it.kind)
-        let ty = Type { face: ui.FACE_MONO, pt: 12.0 }
+        let ty = Type { face: a.code_face(), pt: 12.0 }
         let hits: Vec<u64> = []
         if !typed.is_empty() { if m.match_indices(typed, it.label) is .Some(k) { hits = k.positions.clone() } }
         let lw = c.lit(rect(x + 34.0, yy, w * 0.55, SUGGEST_H), it.label, ty, t.text, hits, t.blood)
@@ -503,7 +503,7 @@ priv fn App.paint_signature(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
     let .Some((full, which)) = a.signature(ix) else { return }
     let sig = short_sig(full)
     let t = a.theme
-    let ty = Type { face: ui.FACE_MONO, pt: 12.0 }
+    let ty = Type { face: a.code_face(), pt: 12.0 }
     let (x, y) = a.spot(ix, a.docs[ix].buf.caret())
     let w = std.f32.min(c.width(sig, ty) + 24.0, 640.0)
     let r = rect(std.f32.clamp(x - 20.0, e.x + 4.0, std.f32.max(a.w - w - 8.0, 0.0)), y - 33.0, w, 28.0)
@@ -516,7 +516,7 @@ priv fn App.paint_signature(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
     if which < params.len() { if (try sig.find(params[which])) is .Ok(i) { from = i; to = i + params[which].len() } }
     let tx = r.x + 12.0
     tx += c.label(rect(tx, r.y, r.x + w - tx - 8.0, 28.0), sig[0..from].clone(), ty, t.dim)
-    tx += c.label(rect(tx, r.y, std.f32.max(r.x + w - tx - 8.0, 0.0), 28.0), sig[from..to].clone(), Type { face: FACE_MONO_BOLD, pt: 12.0 }, t.blood)
+    tx += c.label(rect(tx, r.y, std.f32.max(r.x + w - tx - 8.0, 0.0), 28.0), sig[from..to].clone(), Type { face: a.code_bold_face(), pt: 12.0 }, t.blood)
     let _ = c.label(rect(tx, r.y, std.f32.max(r.x + w - tx - 8.0, 0.0), 28.0), sig[to..].clone(), ty, t.dim)
 }
 

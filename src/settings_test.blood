@@ -29,7 +29,7 @@ test "settings: a click changes one and it survives the file" {
 test "settings: keys reach every row and leave the file alone" {
     let a = app_with("one two")
     press(mut a, "⌘,")
-    for k in ["↓", "↓", "→"] { press(mut a, k) }
+    for k in ["↓", "↓", "↓", "→"] { press(mut a, k) }
     assert a.settings.wrap
     press(mut a, "←")
     press(mut a, "←")
@@ -44,7 +44,8 @@ test "settings: keys reach every row and leave the file alone" {
     press(mut a, "↑")
     press(mut a, "↑")
     press(mut a, "↑")
-    assert a.setting_at == 10
+    press(mut a, "↑")
+    assert a.setting_at == 11
     press(mut a, "⎋")
     assert a.focus is .Editor
 }
@@ -69,6 +70,192 @@ test "settings: every row can be reached in the smallest window" {
     press(mut a, "↑")
     a.paint()
     assert in_view(a)
+}
+
+test "settings: font family starts empty (system mono)" {
+    let a = app_with("one")
+    press(mut a, "⌘,")
+    assert a.focus is .Settings
+    press(mut a, "↓")
+    press(mut a, "↓")
+    assert a.setting_at == 2
+    assert a.settings.font_family.is_empty()
+    assert a.chosen(.Font) == 0
+    assert a.code_face() == ui.FACE_MONO
+    assert a.code_bold_face() == FACE_MONO_BOLD
+    assert a.code_italic_face() == FACE_MONO_ITALIC
+    a.paint()
+    assert a.canvas.layers.any({ l => l.texts.any({ x => x.text == "system mono" }) })
+    press(mut a, "⎋")
+    assert a.focus is .Editor
+}
+
+test "settings: editing a font path preserves case, spaces, symbols, and UTF-8" {
+    let a = app_with("one")
+    press(mut a, "⌘,")
+    press(mut a, "↓")
+    press(mut a, "↓")
+    assert a.setting_at == 2
+    // Start editing via Enter, type mixed-case path with space, underscore, and UTF-8, then delete trailing char.
+    press(mut a, "⏎")
+    assert a.font_edit is .Some(_)
+    let path = "/Users/João/Library/Fonts/JetBrains_Mono Regular.ttf"
+    for c in path.chars() { a.type_text(std.text.from_scalar(c)) }
+    // Append a multi-byte character and backspace it safely (must not trap on UTF-8 boundary).
+    a.type_text("é")
+    press(mut a, "⌫")
+    // Not yet saved to settings until Enter/navigation.
+    assert a.settings.font_family.is_empty()
+    a.metrics_due = false
+    press(mut a, "⏎")
+    assert a.font_edit is .None
+    assert a.settings.font_family == path
+    assert a.chosen(.Font) == 1
+    assert a.metrics_due
+    // Persisted via settings_text() and reloaded exactly in another app.
+    let b = app_with("two")
+    b.metrics_due = false
+    b.on_ev(.File { path: b.settings_path(), text: a.settings_text(), stamp: 1, why: .Settings })
+    assert b.settings.font_family == path
+    assert b.metrics_due
+}
+
+test "settings: font edit cancel, arrow keys, Space, paste, and Cmd+, shortcut" {
+    let a = app_with("one")
+    a.settings.font_family = "/tmp/Original.ttf"
+    press(mut a, "⌘,")
+    press(mut a, "↓")
+    press(mut a, "↓")
+    assert a.setting_at == 2
+    // Arrows do not wipe font_family when not editing.
+    press(mut a, "←")
+    press(mut a, "→")
+    assert a.settings.font_family == "/tmp/Original.ttf"
+    // Typing directly on the Font row opens edit mode; Escape cancels without mutating settings.
+    a.type_text("X")
+    assert a.font_edit is .Some(_)
+    press(mut a, "⎋")
+    assert a.font_edit is .None
+    assert a.focus is .Settings
+    assert a.settings.font_family == "/tmp/Original.ttf"
+    // Paste with newline replaces newline with space and Enter commits.
+    press(mut a, "⏎")
+    press(mut a, "⌘a")
+    a.paste("JetBrains\nMono")
+    press(mut a, "⏎")
+    assert a.settings.font_family == "JetBrains Mono"
+    // Global Settings shortcut Cmd+, still closes Settings from the Font row.
+    press(mut a, "⌘,")
+    assert a.focus is .Editor
+}
+
+test "settings: clicking the Font row, box, and clear button works" {
+    let a = app_with("one")
+    a.settings.font_family = "/tmp/SomeFont.ttf"
+    press(mut a, "⌘,")
+    assert a.setting_at == 0
+    a.paint()
+    // Clicking the row selects Font without clearing it.
+    let row_hit = a.canvas.hits.find_index({ h => match h.act { .PickSetting(s) => s == .Font, _ => false } })
+    assert row_hit is .Some(_)
+    if row_hit is .Some(n) { let r = a.canvas.hits[n].at; a.pointer_down(r.x + 12.0, r.y + r.h / 2.0, ui.Mods {}, 1, false); a.pointer_up() }
+    assert a.setting_at == 2
+    assert a.settings.font_family == "/tmp/SomeFont.ttf"
+    assert a.font_edit is .None
+    // Clicking the font box enters edit mode without clearing it.
+    a.paint()
+    let box_hit = a.canvas.hits.find_index({ h => h.act is .EditFont })
+    assert box_hit is .Some(_)
+    if box_hit is .Some(n) { let r = a.canvas.hits[n].at; a.pointer_down(r.x + r.w / 2.0, r.y + r.h / 2.0, ui.Mods {}, 1, false); a.pointer_up() }
+    assert a.font_edit is .Some(_)
+    assert a.settings.font_family == "/tmp/SomeFont.ttf"
+    // Clicking inside the active field positions the caret using the real font_edit buffer (not an empty one).
+    a.paint()
+    let grab_hit = a.canvas.hits.find_index({ h => match h.act { .Grab(.Field(.Settings)) => true, _ => false } })
+    assert grab_hit is .Some(_)
+    if grab_hit is .Some(n) {
+        let r = a.canvas.hits[n].at
+        a.pointer_down(r.x + 12.0, r.y + r.h / 2.0, ui.Mods {}, 1, false)
+        a.pointer_move(r.x + 40.0, r.y + r.h / 2.0)
+        a.pointer_up()
+    }
+    assert a.field_text().caret().col > 0
+    // Clicking another setting commits and closes font_edit so focus moves cleanly.
+    a.type_text("_x")
+    click_choice(mut a, .Wrap, 1)
+    assert a.font_edit is .None
+    assert a.settings.wrap
+    assert a.settings.font_family != "/tmp/SomeFont.ttf"
+    // Clear button resets back to system mono.
+    click_choice(mut a, .Font, 0)
+    assert a.settings.font_family.is_empty()
+    assert a.chosen(.Font) == 0
+}
+
+test "settings: code faces fall back when custom font failed to load" {
+    let a = app_with("one")
+    a.settings.font_family = "/nonexistent/Missing.ttf"
+    a.custom_font_loaded = false
+    assert a.code_face() == ui.FACE_MONO
+    assert a.code_bold_face() == FACE_MONO_BOLD
+    assert a.code_italic_face() == FACE_MONO_ITALIC
+    press(mut a, "⌘,")
+    a.paint()
+    assert a.canvas.layers.any({ l => l.texts.any({ x => x.text == "Couldn't load font; using system mono" }) })
+    a.custom_font_loaded = true
+    assert a.code_face() == FACE_CUSTOM
+    assert a.code_bold_face() == FACE_CUSTOM
+    assert a.code_italic_face() == FACE_CUSTOM
+}
+
+test "settings: load_settings handles font_family JSON edge cases" {
+    let a = app_with("one")
+    // Missing key defaults to empty.
+    a.on_ev(.File { path: a.settings_path(), text: "{\"theme\": \"dark\"}", stamp: 1, why: .Settings })
+    assert a.settings.font_family.is_empty()
+    // Non-string value safely defaults to empty.
+    a.on_ev(.File { path: a.settings_path(), text: "{\"font_family\": 123}", stamp: 2, why: .Settings })
+    assert a.settings.font_family.is_empty()
+    // Whitespace-only value is trimmed to empty.
+    a.on_ev(.File { path: a.settings_path(), text: "{\"font_family\": \"   \"}", stamp: 3, why: .Settings })
+    assert a.settings.font_family.is_empty()
+    // Embedded newlines / CRs are normalized to spaces for single-line safety.
+    a.on_ev(.File { path: a.settings_path(), text: "{\"font_family\": \"JetBrains\\r\\nMono\"}", stamp: 4, why: .Settings })
+    assert a.settings.font_family == "JetBrains Mono"
+    // Escaped quotes and backslashes round-trip cleanly.
+    let weird = "/tmp/my \"font\"\\dir.ttf"
+    a.settings.font_family = weird.clone()
+    let b = app_with("two")
+    b.on_ev(.File { path: b.settings_path(), text: a.settings_text(), stamp: 5, why: .Settings })
+    assert b.settings.font_family == weird
+}
+
+test "settings: long font path does not hide the Font title in the smallest window" {
+    let a = app_with("one")
+    a.w = 820.0
+    a.h = 520.0
+    a.settings.font_family = "/Users/developer/Library/Fonts/VeryLongCustomMonospaceFontFamilyName-Regular.ttf"
+    a.custom_font_loaded = true
+    press(mut a, "⌘,")
+    a.paint()
+    assert a.canvas.layers.any({ l => l.texts.any({ x => x.text == "Font" }) })
+    assert a.canvas.layers.any({ l => l.texts.any({ x => x.text.contains("Regular.ttf") && x.text.starts_with("…") }) })
+}
+
+test "settings: arrow keys reach the Font row" {
+    let a = app_with("one")
+    press(mut a, "⌘,")
+    assert a.setting_at == 0
+    press(mut a, "↓")
+    assert a.setting_at == 1
+    press(mut a, "↓")
+    assert a.setting_at == 2
+    press(mut a, "↑")
+    assert a.setting_at == 1
+    press(mut a, "↑")
+    assert a.setting_at == 0
+    press(mut a, "⎋")
+    assert a.focus is .Editor
 }
 
 /// Whether the last row's title is inside the list and not cut off by it.

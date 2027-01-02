@@ -183,7 +183,7 @@
 ### 6. Vim Mode, Settings & Everyday Editing
 
 - **First-class Vim mode**: enable in Settings or via *Toggle Vim Mode* in **⇧⌘P**. Supports normal, insert, visual and visual line modes, motions, operators (`d`, `c`, `y`, `<`, `>`, `gu`, `gU`, `g~`, `gc`), text objects (`iw`/`aw`, quotes, brackets, paragraphs), counts, registers (`"+` for system clipboard), `.` repeat, `/` and `?` search, folds (`za`/`zo`/`zc`/`zM`/`zR`), jump list (`⌃O`/`⌃I`), and common `:` commands alongside Vein’s `⌘` shortcuts. Normal/visual commands bypass the macOS IME so they work smoothly even with Japanese input enabled.
-- **One-screen Settings (`⌘,`)**: adjust theme (Dark / Light), text size, word wrap, Vim mode, Ownership Vision, Clone Lens, AI backend, model, agent verification, and AI suggestions with instant live apply. Stored as plain JSON in `~/.config/vein/settings.json` (*Open Settings File* opens it directly).
+- **One-screen Settings (`⌘,`)**: adjust theme (Dark / Light), text size, font family (a monospace `.ttf/.ttc` path or family name, or empty for system mono), word wrap, Vim mode, Ownership Vision, Clone Lens, AI backend, model, agent verification, and AI suggestions with instant live apply. Stored as plain JSON in `~/.config/vein/settings.json` (*Open Settings File* opens it directly).
 - **Complete native workbench**: fuzzy file palette (**⌘P**), command palette (**⇧⌘P**), symbol search in file (**⇧⌘O**) and project (**⌘T**), multiple carets (**⌥⌘↑/↓**, **⌘D**, **⇧⌘L**), code folding (**⌥⌘[** / **⌥⌘]**), project search & replace (**⇧⌘F**), Git changes / diff comparison / staging / commits (**⌃⇧G**), and a built-in PTY terminal (**⌃`**).
 
 ## ⚡ Small, fast and light
@@ -283,6 +283,7 @@ Settings live in `~/.config/vein/settings.json` (editable in the **⌘,** Settin
 {
   "theme": "dark",
   "font_size": 13.0,
+  "font_family": "",
   "word_wrap": false,
   "vim_mode": false,
   "ownership_vision": true,

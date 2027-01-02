@@ -248,6 +248,7 @@ pub enum Act {
     /// Puts one of a setting's choices in force.
     Set(Setting, u64)
     PickSetting(Setting)
+    EditFont
     /// In the Effect Map: goes to a row, opens it, follows another service, turns around, starts from another function.
     Effect(u64)
     EffectOpen(u64)
@@ -443,6 +444,8 @@ pub struct AskBox {
 pub struct Settings {
     pub dark: bool = true
     pub code_pt: f32 = 13.0
+    /// Path to a monospace .ttf/.ttc font file or family name, or empty for system mono.
+    pub font_family: str = ""
     pub backend: Backend = .Claude
     pub model: str = ""
     pub tab_model: str = "claude-haiku-5-5"
@@ -563,8 +566,12 @@ pub struct App {
     pub commit_text: str = ""
     /// Whether the last check of the whole project passed.
     pub project_ok: Option<bool> = .None
-    /// Font size changed, so text has to be measured again.
+    /// Font size or family changed, so text has to be measured again.
     pub metrics_due: bool = true
+    /// Whether the configured custom font file registered successfully with the window.
+    pub custom_font_loaded: bool = false
+    /// In-progress text edit for the Settings Font field.
+    pub font_edit: Option<Buffer> = .None
 
     pub lsp: Lsp = Lsp {}
     /// What Ownership Vision shows, and the document, revision and caret it last looked at.

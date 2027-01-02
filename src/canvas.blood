@@ -13,6 +13,13 @@ pub struct Type {
 /// Registered at start-up over the two monospaced styles the toolkit has no constant for.
 pub const FACE_MONO_BOLD: u8 = 16
 pub const FACE_MONO_ITALIC: u8 = 17
+/// Used when the user has configured a custom font family in Settings.
+pub const FACE_CUSTOM: u8 = 18
+
+/// Which face code text uses: the custom one only when it actually loaded, else the system mono.
+pub fn App.code_face(a: App) -> u8 { if a.custom_font_loaded { FACE_CUSTOM } else { ui.FACE_MONO } }
+pub fn App.code_bold_face(a: App) -> u8 { if a.custom_font_loaded { FACE_CUSTOM } else { FACE_MONO_BOLD } }
+pub fn App.code_italic_face(a: App) -> u8 { if a.custom_font_loaded { FACE_CUSTOM } else { FACE_MONO_ITALIC } }
 
 pub const T_UI: Type = Type { face: 0, pt: 12.5 }
 pub const T_UI_M: Type = Type { face: 1, pt: 12.5 }
@@ -94,9 +101,10 @@ pub struct Canvas {
     pub layers: Vec<Layer> = []
     pub hits: Vec<Hit> = []
     pub tables: Vec<WidthTable> = []
-    /// Width of one cell of the code font, and the text size it belongs to.
+    /// Width of one cell of the code font, the text size it belongs to, and the active code face.
     pub cell: f32 = 7.8
     pub code_pt: f32 = 13.0
+    pub code_face: u8 = ui.FACE_MONO
     pub mouse_x: f32 = -1.0
     pub mouse_y: f32 = -1.0
     /// The hit area under the pointer in the frame before this one.

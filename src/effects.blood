@@ -922,7 +922,7 @@ pub fn App.paint_effects(a: App, mut c: Canvas, at: ui.Rect) {
         if edge - lx < 20.0 { continue }
         lx += c.label(rect(lx, y, edge - lx, EFFECT_H), r.label, T_UI, t.text) + 10.0
         if !r.note.is_empty() && edge - lx > 40.0 { lx += c.label(rect(lx, y, edge - lx, EFFECT_H), r.note, T_SMALL, if r.ends && e.up || r.kind == "layer" { t.good } else { t.dim }) + 10.0 }
-        if !r.code.is_empty() && edge - lx > 60.0 { let _ = c.label(rect(lx, y, edge - lx, EFFECT_H), r.code, Type { face: ui.FACE_MONO, pt: 11.0 }, t.faint) }
+        if !r.code.is_empty() && edge - lx > 60.0 { let _ = c.label(rect(lx, y, edge - lx, EFFECT_H), r.code, Type { face: a.code_face(), pt: 11.0 }, t.faint) }
     }
     c.scrollbar(t, list, .Panel, tall, down)
 }

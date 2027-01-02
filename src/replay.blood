@@ -1060,7 +1060,7 @@ pub fn App.paint_tests(a: App, mut c: Canvas, at: ui.Rect) {
     let t = a.theme
     if a.tests.is_empty() { a.empty_note(mut c, at, "This project has no tests yet"); return }
     let h = TEST_H
-    let mono = Type { face: ui.FACE_MONO, pt: 11.0 }
+    let mono = Type { face: a.code_face(), pt: 11.0 }
     let rows = a.test_lines()
     let content = rows.len().to_f32() * h + 8.0
     let off = a.offset(.Panel, content, at.h)
@@ -1130,7 +1130,7 @@ priv fn App.paint_input(a: App, mut c: Canvas, i: u64, at: ui.Rect) {
     let room = x - at.x - 34.0
     if room < 40.0 { return }
     let said = if f.has_input() { f.input() } else { "Last failure" }
-    let w = c.label(rect(at.x + 22.0, at.y, room, at.h), said, Type { face: ui.FACE_MONO, pt: 11.0 }, t.text)
+    let w = c.label(rect(at.x + 22.0, at.y, room, at.h), said, Type { face: a.code_face(), pt: 11.0 }, t.text)
     let note = match f.state { "pass" => "passes now", "run" => "running…", "old" => "not run since", _ => if f.was > f.draws().len() { "made smaller from ${f.was} draws" } else if f.has_input() { first_line(f.why) } else { "" } }
     if room - w > 60.0 { let _ = c.label(rect(at.x + 22.0 + w + 14.0, at.y, room - w - 14.0, at.h), note, T_SMALL, if f.state == "pass" { t.good } else { t.dim }) }
 }
@@ -1156,6 +1156,6 @@ pub fn App.paint_ran(a: App, mut c: Canvas, ix: u64, line: u64, x: f32, y: f32, 
     let .Some(i) = t.seen.find_index({ s => s.line == line && s.path == path }) else { return x }
     let s = t.seen[i]
     let times = if s.times > 1 { "×${s.times} " } else { "" }
-    let ty = Type { face: FACE_MONO_ITALIC, pt: a.settings.code_pt - 1.0 }
+    let ty = Type { face: a.code_italic_face(), pt: a.settings.code_pt - 1.0 }
     x + c.label(rect(x, y, room, lh), "▸ $times${s.said}", ty, a.theme.info.with_alpha(0.9)) + a.cell * 2.0
 }

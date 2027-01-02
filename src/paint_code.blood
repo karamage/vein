@@ -33,7 +33,7 @@ pub fn Canvas.code(mut c: Canvas, x: f32, y: f32, line: str, from: u64, to: u64,
 pub fn App.code_line(a: App, mut c: Canvas, x: f32, y: f32, line: str, spans: Vec<syntax.Span>, row: Row, at: u64, shift: f32, fade: f32) {
     let t = a.theme
     let pt = a.settings.code_pt
-    let mono = Type { face: ui.FACE_MONO, pt }
+    let mono = Type { face: a.code_face(), pt }
     let zero = vis_col(line, row.from)
     let put = row.from
     for s in spans {
@@ -43,7 +43,7 @@ pub fn App.code_line(a: App, mut c: Canvas, x: f32, y: f32, line: str, spans: Ve
         let hi = if s.end < row.to { s.end } else { row.to }
         if lo < put { continue }
         a.code_seg(mut c, x, y, line, put, lo, zero, mono, t.text.with_alpha(fade), at, shift)
-        let ty = if s.tone is .Comment { Type { face: FACE_MONO_ITALIC, pt } } else { mono }
+        let ty = if s.tone is .Comment { Type { face: a.code_italic_face(), pt } } else { mono }
         a.code_seg(mut c, x, y, line, lo, hi, zero, ty, t.tone(s.tone).with_alpha(fade), at, shift)
         put = hi
     }
@@ -75,7 +75,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
     let d = a.docs[ix]
     let lh = a.line_h()
     let pt = a.settings.code_pt
-    let mono = Type { face: ui.FACE_MONO, pt }
+    let mono = Type { face: a.code_face(), pt }
     let drop = (lh - line_box(mono)) / 2.0
     let gutter = a.gutter_w(ix)
     let off = d.scroll_y
@@ -149,7 +149,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
                 continue
             }
             .Ghost { k } => {
-                if d.ghost is .Some(g) && k < g.lines.len() { c.code(cx, ty_y, g.lines[k], 0, g.lines[k].len(), 0, Type { face: FACE_MONO_ITALIC, pt }, t.faint) }
+                if d.ghost is .Some(g) && k < g.lines.len() { c.code(cx, ty_y, g.lines[k], 0, g.lines[k].len(), 0, Type { face: a.code_italic_face(), pt }, t.faint) }
                 continue
             }
             .Lens => { a.paint_lens(mut c, ix, row.line, cx, y, lh); continue }
@@ -197,7 +197,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
         if d.hl.known(row.line) { a.code_line(mut c, cx, ty_y, line, d.hl.line(row.line).clone(), row, extra_at, shift, 1.0) }
         if !extra.is_empty() {
             let at = cell_x(cx, a.cell, line, extra_at, zero)
-            c.code(at, ty_y, extra, 0, extra.len(), 0, if composing { mono } else { Type { face: FACE_MONO_ITALIC, pt } }, if composing { t.text } else { t.faint })
+            c.code(at, ty_y, extra, 0, extra.len(), 0, if composing { mono } else { Type { face: a.code_italic_face(), pt } }, if composing { t.text } else { t.faint })
             if composing { c.fill(rect(at, y + lh - 3.0, shift, 1.5), t.text) }
         }
         // Where Tab would change something.
@@ -245,7 +245,7 @@ pub fn App.paint_editor(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
             let ink = match x.severity { .Error => t.bad, .Warning => t.warn, .Note => t.info }
             let at = right + a.cell * 3.0
             let room = e.x + e.w - at - 24.0
-            if room > 80.0 { right = at + c.label(rect(at, y, room, lh), first_line(x.text), Type { face: FACE_MONO_ITALIC, pt: pt - 1.0 }, ink.with_alpha(0.85)) }
+            if room > 80.0 { right = at + c.label(rect(at, y, room, lh), first_line(x.text), Type { face: a.code_italic_face(), pt: pt - 1.0 }, ink.with_alpha(0.85)) }
         }
         if row.to == line.len() { let at = right + a.cell * 3.0; at = a.paint_ran(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh); at = a.paint_marks(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh); a.paint_copies(mut c, ix, row.line, at, y, e.x + e.w - at - 24.0, lh) }
         for k in 0..sels.len() {
@@ -298,7 +298,7 @@ priv fn App.paint_offer(a: App, mut c: Canvas, ix: u64, g: Ghost, line: u64, rig
     if !first.is_empty() {
         let w = vis_col(first, first.len()).to_f32() * a.cell
         c.outline(rect(at - 6.0, y + 1.0, w + 12.0, lh - 2.0), t.add_bg, t.wash(t.good, 0.6), 4.0)
-        c.code(at, ty_y, first, 0, first.len(), 0, Type { face: ui.FACE_MONO, pt: a.settings.code_pt }, t.good)
+        c.code(at, ty_y, first, 0, first.len(), 0, Type { face: a.code_face(), pt: a.settings.code_pt }, t.good)
         at += w + 12.0
     }
     a.paint_ways(mut c, g, at, y, lh)
@@ -406,7 +406,7 @@ priv fn App.paint_sticky(a: App, mut c: Canvas, e: ui.Rect, ix: u64, first: u64)
     c.layer(r, .Some(t.editor))
     if c.hit(r, .At { path: d.path.clone(), line: i, col: 0 }) { c.fill(r, t.hover) }
     c.hline(e.x, e.y + lh + 1.0, e.w)
-    let mono = Type { face: ui.FACE_MONO, pt: a.settings.code_pt }
+    let mono = Type { face: a.code_face(), pt: a.settings.code_pt }
     let gutter = a.gutter_w(ix)
     let y = e.y + (lh - line_box(mono)) / 2.0
     let n = "${i + 1}"

@@ -1164,7 +1164,7 @@ pub fn App.paint_play(a: App, mut c: Canvas, at: ui.Rect) {
     let t = a.theme
     let .Some(i) = a.playing else { a.empty_note(mut c, at, "Click Try above a function, or press ⌥⌘G in one, to call it with files and services that aren't real"); return }
     let p = a.plays[i]
-    let mono = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let mono = Type { face: a.code_face(), pt: 11.5 }
     let x = at.x + at.w - 14.0
     x -= c.width("Save as Test", T_SMALL) + 14.0
     let _ = c.button(t, x, at.y + 4.0, 21.0, "", "Save as Test", .Playing(.Save), .Soft)
@@ -1216,7 +1216,7 @@ pub fn App.paint_play(a: App, mut c: Canvas, at: ui.Rect) {
 
 priv fn App.paint_play_row(a: App, mut c: Canvas, p: Play, r: PlayRow, at: ui.Rect) {
     let t = a.theme
-    let mono = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let mono = Type { face: a.code_face(), pt: 11.5 }
     let edge = at.x + at.w
     match r {
         .Head(text) => { let _ = c.label(rect(at.x, at.y + 4.0, at.w, at.h - 4.0), text, T_SMALL_B, t.faint) }
@@ -1314,7 +1314,7 @@ const TOLD: u64 = 12
 /// What the last run did, line by line.
 priv fn App.play_told(a: App, p: Play, cols: u64) -> Vec<PlayLine> {
     let t = a.theme
-    let mono = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let mono = Type { face: a.code_face(), pt: 11.5 }
     let out: Vec<PlayLine> = []
     if p.running { return [PlayLine { text: "Running it in a copy of the project…", ink: t.dim, ty: T_UI, indent: 0.0 }] }
     let .Some(o) = p.out else {
