@@ -93,22 +93,18 @@ void vein_menu_choose_folder(void) {
         bool picked = (res == NSModalResponseOK && panel.URL != nil);
         NSString *chosen = picked ? [panel.URL.path copy] : nil;
         // Wait until AppKit finishes dismissing the sheet before waking the loop
-        // to close/replace the window or restore focus on cancel.
+        // to close/replace the window and restore the focus.
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (picked) {
-                g_picked_folder = chosen;
-                uint8_t msg = 2;
-                (void)!write(g_pipe[1], &msg, 1);
-            } else {
-                uint8_t msg = 3;
-                (void)!write(g_pipe[1], &msg, 1);
-                NSWindow *w = weak_win ?: [NSApp mainWindow];
-                if (!w) return;
-                [w makeKeyAndOrderFront:nil];
-                NSResponder *prev = weak_prev;
-                NSResponder *target = (prev && prev != w) ? prev : w.contentView;
-                if (target) [w makeFirstResponder:target];
-            }
+            if (picked) g_picked_folder = chosen;
+            uint8_t msg = picked ? 2 : 3;
+            (void)!write(g_pipe[1], &msg, 1);
+            // Also after a pick: the project may stay, for example because of unsaved changes.
+            NSWindow *w = weak_win ?: [NSApp mainWindow];
+            if (!w) return;
+            [w makeKeyAndOrderFront:nil];
+            NSResponder *prev = weak_prev;
+            NSResponder *target = (prev && prev != w) ? prev : w.contentView;
+            if (target) [w makeFirstResponder:target];
         });
     };
     if (win) {

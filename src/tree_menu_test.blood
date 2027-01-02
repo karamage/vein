@@ -88,10 +88,12 @@ test "tree menu: rename updates open file and folder paths and rejects slashes" 
     a.paste("other/name.blood")
     press(mut a, "⏎")
     assert a.tree_prompt is .Some(_)
-    // Valid rename updates doc path, name, and queues Move.
+    // A valid name queues Move; the tab follows once that is done.
     press(mut a, "⌘a")
     a.paste("app.blood")
     press(mut a, "⏎")
+    assert a.docs[0].path == old
+    a.on_ev(.Moved { from: old, to: a.full("src/app.blood") })
     assert a.docs[0].path == a.full("src/app.blood")
     assert a.docs[0].name == "app.blood"
     assert a.reqs.any({ r => match r { .Move { from, to } => from.ends_with("/src/main.blood") && to.ends_with("/src/app.blood"), _ => false } })
@@ -100,6 +102,7 @@ test "tree menu: rename updates open file and folder paths and rejects slashes" 
     press(mut a, "⌘a")
     a.paste("lib")
     press(mut a, "⏎")
+    a.on_ev(.Moved { from: a.full("src"), to: a.full("lib") })
     assert a.open_dirs.contains("lib")
     assert !a.open_dirs.contains("src")
     assert a.docs[0].path == a.full("lib/app.blood")

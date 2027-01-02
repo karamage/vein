@@ -78,3 +78,41 @@ test "watch: an open file outside the project still reloads when it changes else
         }
     }
 }
+
+/// Renames `from` to `to` the way the prompt in the sidebar does, and lets the host do it.
+priv fn rename_in(mut h: Host, mut a: App, from: str, to: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, pty.PtySys, std.os.Libc } {
+    a.run_tree_op(.Rename, from, false)
+    press(mut a, "⌘a")
+    a.paste(to)
+    press(mut a, "⏎")
+    let _ = h.turn(mut a)
+}
+
+test "rename: a file whose name differs only in case is not overwritten, and the tab keeps its path" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-rename") else { assert false; return }
+        let root = td.path().clone()
+        defer { let _ = try td.close() }
+        assert write_file("$root/a.txt", "mine").is_empty()
+        assert write_file("$root/README.md", "keep").is_empty()
+        let h = Host.new(root, root, "/usr/bin:/bin")
+        defer Host.close(move h)
+        let a = App.new(root, root, Tools {})
+        a.now = std.sys.Clock.now()
+        a.tree = [Entry { path: "a.txt", is_dir: false }, Entry { path: "README.md", is_dir: false }]
+        let _ = a.add_doc("$root/a.txt", "mine", 1)
+        // Only a volume that ignores case takes the two for one file.
+        if is_there("$root/readme.md") {
+            rename_in(mut h, mut a, "a.txt", "readme.md")
+            assert read_file("$root/README.md") is .Ok((text, _)) && text == "keep"
+            assert read_file("$root/a.txt") is .Ok((text, _)) && text == "mine"
+            assert a.docs[0].path == "$root/a.txt"
+        }
+        // Changing nothing but the case is a rename like any other.
+        rename_in(mut h, mut a, "a.txt", "A.txt")
+        assert a.docs[0].path == "$root/A.txt"
+        assert (try std.sys.Fs.list(root)) is .Ok(found) && found.any({ e => e.name == "A.txt" })
+    }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)) is .Ok(true) }

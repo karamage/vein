@@ -6,7 +6,7 @@ namespace vein
 
 /// Which conversation with a child process something belongs to.
 @derive(Copy, Eq)
-pub enum Job { Lsp, Task, Check, Status, Head, GitDo, AddAll, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Choose, Calls, Texts, Peek, Shelf, Trace, Retrace, Play }
+pub enum Job { Lsp, Task, Check, Status, Head, GitDo, AddAll, Diff, Grep, MapStd, MapHere, Guide, Agent, Inline, Tab, Message, Callers, Verify, Tool, Calls, Texts, Peek, Shelf, Trace, Retrace, Play }
 
 /// Why a file was read.
 @derive(Copy, Eq)
@@ -72,6 +72,8 @@ pub enum Ev {
     Folders { typed: str, found: Vec<(str, bool)> }
     /// A file changed under an open tab.
     Touched { path: str, stamp: u64 }
+    /// A file or folder of the project got another name.
+    Moved { from: str, to: str }
 }
 
 pub struct Entry {

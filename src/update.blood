@@ -128,6 +128,7 @@ pub fn App.on_ev(mut a: App, move e: Ev) {
         .TermGone => { a.term_on = false; a.stale = true }
         .Clip { text } => if !a.vim_clip(text) { a.paste(text) }
         .Folders { typed, found } => a.on_folders(typed, found)
+        .Moved { from, to } => a.on_moved(from, to)
         .Touched { path, stamp } => {
             if a.doc_at(path) is .Some(ix) && a.docs[ix].stamp != stamp {
                 a.docs[ix].stamp = stamp
@@ -271,7 +272,6 @@ priv fn App.on_done(mut a: App, job: Job, code: i64, out: str, err: str) {
         .MapHere => { let m = std.mem.replace(mut a.map_here, MapFeed {}); let ok = code == 0 && !m.found.is_empty(); a.map_lost = !ok; if ok { a.known = m.found }; if ok || !a.map_again() { a.effects_changed(ok); a.peeks_changed(); a.want_shelf() } }
         .Guide => if code == 0 { a.guide = out.clone() }
         // Closing the window without choosing is an error to osascript and nothing to us.
-        .Choose => if code == 0 && !out.trim().is_empty() { a.open_folder(out.trim()) }
         .Callers => a.on_callers(out)
         .Calls | .Texts => a.on_effects(job, out)
         .Peek => a.on_peek(out)

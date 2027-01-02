@@ -331,7 +331,12 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
         }
         .Move { from, to } => {
             if !h.root.is_empty() && inside_root_clean(h.root, from) && inside_root_clean(h.root, to) && stays_in(h.root, parent_of(from)) && stays_in(h.root, parent_of(to)) {
-                if (try std.sys.Fs.rename(from, to)) is .Err(e) { a.say("Couldn't rename ${base_name(from)}: ${why(e)}") }
+                if is_taken(from, to) { a.say("Already exists: ${base_name(to)}") } else {
+                    match try std.sys.Fs.rename(from, to) {
+                        .Ok(_) => a.on_ev(.Moved { from: from.clone(), to: to.clone() })
+                        .Err(e) => a.say("Couldn't rename ${base_name(from)}: ${why(e)}")
+                    }
+                }
                 a.timers.tree = a.after(50)
             }
         }
@@ -394,14 +399,22 @@ priv fn Host.perform(mut h: Host, mut a: App, job: Job, dir: str, r: Rehearsal) 
     h.launch(mut a, job, r.argv, copy, "", false, dir, .None)
 }
 
-/// Whether `path` is still below `dir` once links are followed. A linked folder is copied as a link,
-/// and writing through it would change the original.
+/// Whether `path` is spelled as something below `root`, without a way back up.
 priv fn inside_root_clean(root: str, path: str) -> bool {
     let base = if root.ends_with("/") && root.len() > 1 { root[0..root.len() - 1] } else { root }
     if base == "/" { return path.starts_with("/") && !path.contains("/../") && !path.ends_with("/..") }
     path.starts_with("$base/") && !path.contains("/../") && !path.ends_with("/..")
 }
 
+/// Whether moving `from` to `to` would replace something else. Most Macs ignore case in names, so `to`
+/// can be there under another spelling; when that is `from` itself, only its case changes.
+priv fn is_taken(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let .Ok(there) = try std.sys.Fs.stat(to) else { return false }
+    !((try std.sys.Fs.stat(from)) is .Ok(s) && s.file_id() is .Some(id) && there.file_id() == Option<std.sys.FileId>.Some(id))
+}
+
+/// Whether `path` is still below `dir` once links are followed. A linked folder is copied as a link,
+/// and writing through it would change the original.
 priv fn stays_in(dir: str, path: str) -> bool needs { std.sys.Fs } {
     let .Ok(top) = try std.sys.Fs.resolve(dir) else { return false }
     let .Ok(full) = try std.sys.Fs.resolve(path) else { return false }

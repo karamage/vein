@@ -167,9 +167,9 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
         if menu >= 0 && a.want_folder { a.want_folder = false; MenuBar.choose_folder() }
         if menu >= 0 {
             let n = MenuBar.take_folder(mut pick_buf.slice_mut(0, pick_buf.len()))
-            if n > 0 {
-                if (try std.text.from_utf8_slice(pick_buf.view_of()[0..n.to_u64()])) is .Ok(picked) && !picked.is_empty() { a.open_folder(picked) }
-            } else if n == -2 {
+            if n > 0 && (try std.text.from_utf8_slice(pick_buf.view_of()[0..n.to_u64()])) is .Ok(picked) && !picked.is_empty() { a.open_folder(picked) }
+            // Cancelled, or the project stays for another reason such as unsaved changes: the window takes keys again.
+            if n != 0 && a.open_root.is_empty() {
                 rooted = false
                 a.stale = true
                 r.wake_now()

@@ -228,39 +228,8 @@ pub fn App.finish_tree_prompt(mut a: App) {
             let next_rel = join_rel(dir, name)
             if next_rel == p.target { a.cancel_tree_prompt(); return }
             if a.tree.any({ e => e.path == next_rel }) { a.tree_prompt = .Some(p); a.say("Already exists: $next_rel"); return }
-            let old_full = a.full(p.target)
-            let new_full = a.full(next_rel)
-            let old_prefix = "$old_full/"
-            a.ask_for(.Move { from: old_full.clone(), to: new_full.clone() })
-            let lsp_changed = false
-            for i in 0..a.docs.len() {
-                if a.docs[i].path == old_full {
-                    if a.docs[i].kind is .File { a.lsp_close(old_full); a.docs[i].lsp_rev = .None; lsp_changed = true }
-                    a.docs[i].path = new_full.clone()
-                    a.docs[i].name = base_name(new_full)
-                    a.docs[i].hl = Highlight.new(lang_of(new_full))
-                    a.docs[i].diags = []
-                } else if p.is_dir && a.docs[i].path.starts_with(old_prefix) {
-                    let was = a.docs[i].path.clone()
-                    let tail: view str = was[old_prefix.len()..]
-                    if a.docs[i].kind is .File { a.lsp_close(was); a.docs[i].lsp_rev = .None; lsp_changed = true }
-                    a.docs[i].path = "$new_full/$tail"
-                    a.docs[i].diags = []
-                }
-            }
-            if lsp_changed { a.timers.lsp = a.after(150) }
-            if p.is_dir {
-                let rel_prefix = "${p.target}/"
-                for i in 0..a.open_dirs.len() {
-                    if a.open_dirs[i] == p.target {
-                        a.open_dirs[i] = next_rel.clone()
-                    } else if a.open_dirs[i].starts_with(rel_prefix) {
-                        let tail: view str = a.open_dirs[i][rel_prefix.len()..]
-                        a.open_dirs[i] = "$next_rel/$tail"
-                    }
-                }
-            }
-            a.tree_at = new_full
+            // Tabs and open folders follow once it's done: a tab that took the name too early would save over another file.
+            a.ask_for(.Move { from: a.full(p.target), to: a.full(next_rel) })
             a.focus = .Tree
         }
         .Delete => {
@@ -290,6 +259,40 @@ pub fn App.finish_tree_prompt(mut a: App) {
             if kept_dirty { a.say("Moved to Trash (unsaved tab left open)") }
         }
     }
+    a.stale = true
+}
+
+/// Open tabs, open folders and the selection go along with a file or folder that got another name.
+pub fn App.on_moved(mut a: App, from: str, to: str) {
+    let inside = "$from/"
+    let lsp_changed = false
+    for i in 0..a.docs.len() {
+        let was = a.docs[i].path.clone()
+        if was != from && !was.starts_with(inside) { continue }
+        if a.docs[i].kind is .File { a.lsp_close(was); a.docs[i].lsp_rev = .None; lsp_changed = true }
+        a.docs[i].diags = []
+        if was == from {
+            a.docs[i].path = to.clone()
+            if a.docs[i].kind is .File { a.docs[i].name = base_name(to) }
+            a.docs[i].hl = Highlight.new(lang_of(to))
+        } else {
+            let tail: view str = was[inside.len()..]
+            a.docs[i].path = "$to/$tail"
+        }
+    }
+    if lsp_changed { a.timers.lsp = a.after(150) }
+    let old = a.short(from)
+    let new = a.short(to)
+    let below = "$old/"
+    for i in 0..a.open_dirs.len() {
+        if a.open_dirs[i] == old {
+            a.open_dirs[i] = new.clone()
+        } else if a.open_dirs[i].starts_with(below) {
+            let tail: view str = a.open_dirs[i][below.len()..]
+            a.open_dirs[i] = "$new/$tail"
+        }
+    }
+    if a.tree_at == from { a.tree_at = to.clone() }
     a.stale = true
 }
 

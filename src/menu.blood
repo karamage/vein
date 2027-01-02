@@ -8,7 +8,8 @@ pub extern service MenuBar {
     fn take() -> bool = "vein_menu_take"
     /// Opens a native folder picker without spawning `osascript`.
     fn choose_folder() = "vein_menu_choose_folder"
-    /// Copies the picked folder's UTF-8 path into `out`. Returns byte length, 0 if none, or -1 if too large.
+    /// Copies the picked folder's UTF-8 path into `out`. Returns byte length, 0 if none,
+    /// -1 if too large, or -2 when the panel was closed without choosing.
     fn take_folder(mut out: [u8]) -> i64 = "vein_menu_take_folder"
     /// Picks Settings as a click would, for tests.
     fn pick() -> bool = "vein_menu_pick"
