@@ -149,6 +149,31 @@ test "settings: font edit cancel, arrow keys, Space, paste, and Cmd+, shortcut" 
     assert a.focus is .Editor
 }
 
+test "settings: closing the screen keeps the font being typed, and only Escape drops it" {
+    for way in ["⌘W", "⌘,", "outside", "file", "menu", "⎋"] {
+        let a = app_with("one")
+        press(mut a, "⌘,")
+        press(mut a, "↓")
+        press(mut a, "↓")
+        press(mut a, "⏎")
+        a.type_text("Menlo")
+        match way {
+            "outside" => { a.paint(); a.pointer_down(4.0, a.h - 4.0, ui.Mods {}, 1, false); a.pointer_up() }
+            "file" => a.run(.SettingsFile)
+            "menu" => a.menu_settings()
+            _ => press(mut a, way)
+        }
+        assert a.font_edit is .None
+        if way == "⎋" {
+            assert a.focus is .Settings
+            assert a.settings.font_family.is_empty()
+        } else {
+            assert a.focus is .Editor
+            assert a.settings.font_family == "Menlo"
+        }
+    }
+}
+
 test "settings: clicking the Font row, box, and clear button works" {
     let a = app_with("one")
     a.settings.font_family = "/tmp/SomeFont.ttf"

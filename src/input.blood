@@ -476,7 +476,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         }
         .Settings => a.open_settings()
         .SettingsFile => {
-            a.font_edit = .None
+            a.commit_font_edit()
             a.focus = .Editor
             let path = a.settings_path()
             let text = a.settings_text()
@@ -743,7 +743,7 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Case => if a.focus is .Find | .Replace { a.find.exact = !a.find.exact; a.refind() } else { a.search.exact = !a.search.exact; a.run_search() }
         .Word => { a.search.word = !a.search.word; a.run_search() }
         .Regex => { a.search.regex = !a.search.regex; a.run_search() }
-        .Dismiss => { a.focus = if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None; a.font_edit = .None }
+        .Dismiss => { a.commit_font_edit(); a.focus = if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None }
         .Set(s, i) => { if !(s is .Font) { a.commit_font_edit() }; a.press_setting(s); a.choose(s, i) }
         .PickSetting(s) => { if !(s is .Font) { a.commit_font_edit() }; a.press_setting(s) }
         .EditFont => a.start_font_edit()

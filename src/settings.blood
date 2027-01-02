@@ -142,6 +142,7 @@ pub fn App.start_font_edit(mut a: App) {
     a.stale = true
 }
 
+/// Every way out of the field keeps what was typed, except Escape.
 pub fn App.commit_font_edit(mut a: App) {
     let .Some(b) = a.font_edit else { return }
     let next = b.text().replace("\r\n", " ").replace("\r", " ").replace("\n", " ").trim()
@@ -161,7 +162,7 @@ pub fn App.settings_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
         if key is .Space && !m.cmd && !m.ctrl { a.type_text(" "); return }
         match c {
             "⎋" => { a.font_edit = .None; a.stale = true; return }
-            "⌘W" => { a.font_edit = .None; a.focus = .Editor; a.stale = true; return }
+            "⌘W" => { a.commit_font_edit(); a.focus = .Editor; a.stale = true; return }
             "⏎" => { a.commit_font_edit(); return }
             "↓" | "⌃N" | "⇥" => { a.commit_font_edit(); a.setting_at = (a.setting_at + 1) % n; a.show_setting(); return }
             "↑" | "⌃P" | "⇧⇥" => { a.commit_font_edit(); a.setting_at = (a.setting_at + n - 1) % n; a.show_setting(); return }
@@ -169,7 +170,7 @@ pub fn App.settings_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
         }
         if a.keys.get_cloned(c) is .Some(cmd) {
             match cmd {
-                .Settings => { a.font_edit = .None; a.focus = .Editor; a.stale = true; return }
+                .Settings => { a.commit_font_edit(); a.focus = .Editor; a.stale = true; return }
                 .Paste | .Copy | .Cut => { a.run(cmd); return }
                 .Palette | .QuickOpen | .OpenFolder | .ZoomIn | .ZoomOut | .ZoomReset | .Wrap => { a.commit_font_edit(); a.run(cmd); return }
                 _ => ()
