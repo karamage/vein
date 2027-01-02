@@ -242,6 +242,31 @@ test "settings: long font path does not hide the Font title in the smallest wind
     assert a.canvas.layers.any({ l => l.texts.any({ x => x.text.contains("Regular.ttf") && x.text.starts_with("…") }) })
 }
 
+test "settings: changing font in UI updates an open unmodified settings.json tab" {
+    let a = app_with("one")
+    let path = a.settings_path()
+    a.on_ev(.File { path: path.clone(), text: a.settings_text(), stamp: 1, why: .Open })
+    let .Some(ix) = a.doc_at(path) else { assert false; return }
+    assert !a.docs[ix].buf.is_modified()
+    // Changing font_family via Settings UI updates the open clean tab immediately.
+    press(mut a, "⌘,")
+    press(mut a, "↓")
+    press(mut a, "↓")
+    press(mut a, "⏎")
+    a.type_text("Maple Mono NF")
+    press(mut a, "⏎")
+    assert a.docs[ix].buf.text().contains("\"font_family\": \"Maple Mono NF\"")
+    assert !a.docs[ix].buf.is_modified()
+    assert !a.docs[ix].conflict
+    // If the tab has unsaved edits, UI changes must not overwrite them; mark conflict instead.
+    a.docs[ix].buf.type_text("!")
+    assert a.docs[ix].buf.is_modified()
+    let dirty = a.docs[ix].buf.text()
+    click_choice(mut a, .Font, 0)
+    assert a.docs[ix].buf.text() == dirty
+    assert a.docs[ix].conflict
+}
+
 test "settings: arrow keys reach the Font row" {
     let a = app_with("one")
     press(mut a, "⌘,")

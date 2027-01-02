@@ -780,8 +780,25 @@ pub fn App.settings_text(a: App) -> str {
     "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"font_family\": ${q(s.font_family)},\n  \"word_wrap\": ${s.wrap},\n  \"vim_mode\": ${s.vim},\n  \"ownership_vision\": ${s.ownership},\n  \"clone_lens\": ${s.clone_lens},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
 }
 
+/// Keeps an already-open settings.json tab in sync when settings change through the UI.
+pub fn App.sync_settings_doc(mut a: App, path: str, text: str) {
+    let .Some(ix) = a.doc_at(path) else { return }
+    if a.docs[ix].buf.is_modified() {
+        a.docs[ix].conflict = true
+        return
+    }
+    if a.docs[ix].buf.text() != text {
+        a.docs[ix].buf.set_text(text)
+        a.docs[ix].buf.mark_saved()
+        a.edited(ix)
+    }
+}
+
 pub fn App.keep_settings(mut a: App) {
-    a.ask_for(.Write { path: a.settings_path(), text: a.settings_text() })
+    let path = a.settings_path()
+    let text = a.settings_text()
+    a.sync_settings_doc(path, text)
+    a.ask_for(.Write { path, text })
     a.relayout()
 }
 
