@@ -759,6 +759,7 @@ priv fn App.load_settings(mut a: App, text: str) {
     let s = Settings {}
     s.dark = sub_str(v, "theme") != "light"
     if v.get_view("font_size") is .Some(n) { let pt = (n.as_f64() ?? 13.0).to_f32(); if pt >= 8.0 && pt <= 32.0 { s.code_pt = pt } }
+    s.font_family = sub_str(v, "font_family").replace("\r\n", " ").replace("\r", " ").replace("\n", " ").trim()
     s.backend = match sub_str(v, "ai_backend") { "api" => .Api, "claude" => .Claude, _ => if a.tools.claude.is_empty() && a.tools.has_key { .Api } else { .Claude } }
     s.model = sub_str(v, "ai_model")
     if !sub_str(v, "tab_model").is_empty() { s.tab_model = sub_str(v, "tab_model") }
@@ -776,7 +777,7 @@ priv fn App.load_settings(mut a: App, text: str) {
 
 pub fn App.settings_text(a: App) -> str {
     let s = a.settings
-    "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"word_wrap\": ${s.wrap},\n  \"vim_mode\": ${s.vim},\n  \"ownership_vision\": ${s.ownership},\n  \"clone_lens\": ${s.clone_lens},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
+    "{\n  \"theme\": ${q(if s.dark { "dark" } else { "light" })},\n  \"font_size\": ${s.code_pt},\n  \"font_family\": ${q(s.font_family)},\n  \"word_wrap\": ${s.wrap},\n  \"vim_mode\": ${s.vim},\n  \"ownership_vision\": ${s.ownership},\n  \"clone_lens\": ${s.clone_lens},\n  \"ai_backend\": ${q(if s.backend is .Claude { "claude" } else { "api" })},\n  \"ai_model\": ${q(s.model)},\n  \"ai_tab\": ${s.ai_tab},\n  \"tab_model\": ${q(s.tab_model)},\n  \"verify_agent\": ${s.verify}\n}\n"
 }
 
 pub fn App.keep_settings(mut a: App) {

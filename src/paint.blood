@@ -18,6 +18,7 @@ priv fn App.paint_once(mut a: App) {
     let c = std.mem.replace(mut a.canvas, Canvas {})
     c.cell = a.cell
     c.code_pt = a.settings.code_pt
+    c.code_face = a.code_face()
     c.line = a.theme.line
     c.begin()
     let f = a.frame()
@@ -449,7 +450,7 @@ priv fn App.paint_search(a: App, mut c: Canvas, at: ui.Rect) {
             if c.hit(r, .At { path: f.path.clone(), line: f.line, col: f.col }) { c.fill(r, t.hover, 5.0) }
             let line = f.text.trim_start()
             let cut = f.text.len() - line.len()
-            let ty = Type { face: ui.FACE_MONO, pt: 11.0 }
+            let ty = Type { face: a.code_face(), pt: 11.0 }
             if f.col >= cut && !a.search.asked.starts_with("callers of ") {
                 let lead = c.width(line[0..floor_at(line, f.col - cut)], ty)
                 c.fill(rect(at.x + 33.0 + lead, yy + 4.0, std.f32.min(c.width(a.search.asked, ty), at.w - 45.0 - lead), 15.0), t.match_bg, 3.0)

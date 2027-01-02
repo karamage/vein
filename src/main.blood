@@ -147,6 +147,10 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
     defer r.close()
     r.font(FACE_MONO_BOLD, "/System/Library/Fonts/SFNSMono.ttf", 3u8)
     r.font(FACE_MONO_ITALIC, "/System/Library/Fonts/SFNSMonoItalic.ttf", 0u8)
+    // The saved font family is only loaded asynchronously (update.load_settings),
+    // so whatever the user has configured gets registered with the window below,
+    // both when settings arrive and whenever the setting changes while running.
+    let custom_font = ""
     a.recent = recent_projects(home)
     a.start()
     if !file.is_empty() { a.go(file, Pos {}) }
@@ -161,6 +165,23 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
         if menu >= 0 && MenuBar.take() { a.menu_settings() }
         let _ = h.turn(mut a)
         if !a.quitting && played && script.play(mut a, h.busy(a.now) || a.unsettled()) { a.quitting = true }
+        // Register a custom font family with the window when the setting changes.
+        // Only mark custom_font_loaded true if registration actually succeeded, so
+        // an invalid path falls back to system mono instead of proportional SF Pro.
+        if a.settings.font_family != custom_font {
+            if a.settings.font_family.is_empty() {
+                custom_font = ""
+                a.custom_font_loaded = false
+                a.metrics_due = true
+            } else {
+                let loaded = false
+                if r.with_window(ui.app.MAIN, { mut w => { loaded = w.font(FACE_CUSTOM, a.settings.font_family, 0u8) } }) {
+                    custom_font = a.settings.font_family.clone()
+                    a.custom_font_loaded = loaded
+                    a.metrics_due = true
+                }
+            }
+        }
         if a.metrics_due && r.with_window(ui.app.MAIN, { mut w => a.measure(mut w) }) { a.metrics_due = false }
         if a.stale { a.refresh(); r.invalidate(ui.app.MAIN); r.wake_now() }
         if a.quitting || h.quit || !a.open_root.is_empty() { a.keep_session(); let _ = h.turn(mut a); break }
@@ -202,8 +223,8 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
                 let _ = w.set_title(name)
             }
         }
-        // Vim's commands and the settings screen take keys and not text, so an input method has to leave them alone.
-        if !quiet { let ime = if a.vim_commands() || a.focus is .Settings { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(a.canvas.ime, 0u32, 0u32) }; let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ime) } } }
+        // Vim's commands and the settings screen (except while editing the font field) take keys and not text, so an input method has to leave them alone.
+        if !quiet { let ime = if a.vim_commands() || (a.focus is .Settings && a.font_edit is .None) { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(a.canvas.ime, 0u32, 0u32) }; let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_ime_cursor(ime) } } }
         if !script.posts.is_empty() {
             let posts = std.mem.take(mut script.posts)
             let _ = r.with_window(ui.app.MAIN) { mut w => for (k, m, x, y) in posts { let _ = w.post_event(k, m, x, y) } }
@@ -231,7 +252,7 @@ pub fn App.pointer(a: App) -> Pointer {
 /// Measures the fonts, which layout and clicking both depend on.
 priv fn App.measure(mut a: App, mut w: ui.Window) needs { ui.WindowHost } {
     let pt = a.settings.code_pt
-    let m = w.measure_text("0000000000000000000000000000000000000000", pt, ui.FACE_MONO, "") / 40.0
+    let m = w.measure_text("0000000000000000000000000000000000000000", pt, a.code_face(), "") / 40.0
     if m > 1.0 { a.cell = m }
     if a.canvas.tables.is_empty() {
         for ty in UI_TYPES {

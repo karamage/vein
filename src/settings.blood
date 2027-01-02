@@ -2,10 +2,10 @@
 namespace vein
 
 @derive(Copy, Eq)
-pub enum Setting { Theme, TextSize, Wrap, Vim, Ownership, CloneLens, Backend, Model, Verify, AiTab, TabModel }
+pub enum Setting { Theme, TextSize, Font, Wrap, Vim, Ownership, CloneLens, Backend, Model, Verify, AiTab, TabModel }
 
 /// In the order they are shown, which is also the order the arrow keys take.
-const SETTINGS: [Setting; 11] = [.Theme, .TextSize, .Wrap, .Vim, .Ownership, .CloneLens, .Backend, .Model, .Verify, .AiTab, .TabModel]
+const SETTINGS: [Setting; 12] = [.Theme, .TextSize, .Font, .Wrap, .Vim, .Ownership, .CloneLens, .Backend, .Model, .Verify, .AiTab, .TabModel]
 
 pub const MODELS: [str; 3] = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
 const TAB_MODELS: [str; 3] = ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"]
@@ -25,7 +25,7 @@ priv fn group_at(s: Setting) -> str {
 
 priv fn title_of(s: Setting) -> str {
     match s {
-        .Theme => "Theme", .TextSize => "Text size", .Wrap => "Word wrap", .Vim => "Vim mode", .Ownership => "Ownership Vision", .CloneLens => "Clone Lens"
+        .Theme => "Theme", .TextSize => "Text size", .Font => "Font", .Wrap => "Word wrap", .Vim => "Vim mode", .Ownership => "Ownership Vision", .CloneLens => "Clone Lens"
         .Backend => "Backend", .Model => "Model", .Verify => "Check the agent's work", .AiTab => "AI suggestions", .TabModel => "Suggestion model"
     }
 }
@@ -35,6 +35,13 @@ priv fn App.note_of(a: App, s: Setting) -> (str, bool) {
     match s {
         .Theme => ("Colors of the whole window", false)
         .TextSize => ("Points, for code", false)
+        .Font => if !a.settings.font_family.is_empty() && !a.custom_font_loaded {
+            ("Couldn't load font; using system mono", true)
+        } else if a.font_edit is .Some(_) {
+            ("Path or family name (Enter to apply, Esc to cancel)", false)
+        } else {
+            ("Monospace .ttf/.ttc path or family name (empty for system mono)", false)
+        }
         .Wrap => ("Continue long lines on the next row", false)
         .Vim => ("Normal, insert and visual modes in the editor", false)
         .Ownership => ("Show who owns and borrows the value at the caret", false)
@@ -83,6 +90,7 @@ pub fn App.chosen(a: App, s: Setting) -> u64 {
         .Model => return a.models().find_index({ m => m == a.settings.model }) ?? 0
         .TabModel => return with_current(TAB_MODELS, a.settings.tab_model).find_index({ m => m == a.settings.tab_model }) ?? 0
         .TextSize => return 0
+        .Font => return if a.settings.font_family.is_empty() { 0 } else { 1 }
     }
     if on { 1 } else { 0 }
 }
@@ -104,6 +112,7 @@ pub fn App.choose(mut a: App, s: Setting, i: u64) {
         .Verify => a.settings.verify = i == 1
         .AiTab => a.settings.ai_tab = i == 1
         .TabModel => { let m = with_current(TAB_MODELS, a.settings.tab_model); if i < m.len() { a.settings.tab_model = m[i].clone() } }
+        .Font => { a.font_edit = .None; if i == 0 { a.settings.font_family = "" } }
     }
     a.keep_settings()
 }
@@ -121,20 +130,65 @@ pub fn App.open_settings(mut a: App) {
     a.hover = .None
     a.rename = .None
     a.setting_at = 0
+    a.font_edit = .None
     a.scroll[Region.Settings.index()] = 0.0
 }
 
+pub fn App.start_font_edit(mut a: App) {
+    a.setting_at = SETTINGS.find_index({ x => x == .Font }) ?? 0
+    let b = Buffer.new(a.settings.font_family)
+    b.select(Sel.point(Pos.at(0, b.lines[0].len())))
+    a.font_edit = .Some(b)
+    a.stale = true
+}
+
+pub fn App.commit_font_edit(mut a: App) {
+    let .Some(b) = a.font_edit else { return }
+    let next = b.text().replace("\r\n", " ").replace("\r", " ").replace("\n", " ").trim()
+    a.font_edit = .None
+    if next != a.settings.font_family {
+        a.settings.font_family = next
+        a.keep_settings()
+    }
+    a.stale = true
+}
+
 /// The settings screen has every key while it is open, so that nothing changes in the file behind it.
-pub fn App.settings_key(mut a: App, c: str) {
+pub fn App.settings_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) {
     let n = SETTINGS.len()
     let s = SETTINGS[a.setting_at]
+    if a.font_edit is .Some(_) {
+        if key is .Space && !m.cmd && !m.ctrl { a.type_text(" "); return }
+        match c {
+            "⎋" => { a.font_edit = .None; a.stale = true; return }
+            "⌘W" => { a.font_edit = .None; a.focus = .Editor; a.stale = true; return }
+            "⏎" => { a.commit_font_edit(); return }
+            "↓" | "⌃N" | "⇥" => { a.commit_font_edit(); a.setting_at = (a.setting_at + 1) % n; a.show_setting(); return }
+            "↑" | "⌃P" | "⇧⇥" => { a.commit_font_edit(); a.setting_at = (a.setting_at + n - 1) % n; a.show_setting(); return }
+            _ => ()
+        }
+        if a.keys.get_cloned(c) is .Some(cmd) {
+            match cmd {
+                .Settings => { a.font_edit = .None; a.focus = .Editor; a.stale = true; return }
+                .Paste | .Copy | .Cut => { a.run(cmd); return }
+                .Palette | .QuickOpen | .OpenFolder | .ZoomIn | .ZoomOut | .ZoomReset | .Wrap => { a.commit_font_edit(); a.run(cmd); return }
+                _ => ()
+            }
+        }
+        if std.mem.replace(mut a.font_edit, .None) is .Some(b) {
+            let _ = edit_key(mut b, key, m, false)
+            a.font_edit = .Some(b)
+            a.stale = true
+        }
+        return
+    }
     match c {
         "⎋" | "⌘W" => a.focus = .Editor
         "↓" | "⌃N" | "⇥" => { a.setting_at = (a.setting_at + 1) % n; a.show_setting() }
         "↑" | "⌃P" | "⇧⇥" => { a.setting_at = (a.setting_at + n - 1) % n; a.show_setting() }
-        "⏎" | "Space" => a.choose_next(s)
-        "←" => { let at = a.chosen(s); if s is .TextSize || at > 0 { a.choose(s, if at > 0 { at - 1 } else { 0 }) } }
-        "→" => {
+        "⏎" | "Space" => if s is .Font { a.start_font_edit() } else { a.choose_next(s) }
+        "←" => if !(s is .Font) { let at = a.chosen(s); if s is .TextSize || at > 0 { a.choose(s, if at > 0 { at - 1 } else { 0 }) } }
+        "→" => if !(s is .Font) {
             let last = if is_switch(s) || s is .TextSize { 1 } else { a.choices(s).len() - 1 }
             let at = a.chosen(s)
             if s is .TextSize { a.choose(s, 1) } else if at < last { a.choose(s, at + 1) }
@@ -209,7 +263,12 @@ priv fn App.paint_setting(a: App, mut c: Canvas, at: ui.Rect, s: Setting, on: bo
     let now = a.chosen(s)
     if is_switch(s) { let _ = c.hit(at, .Set(s, 1 - now)) } else { let _ = c.hit(at, .PickSetting(s), .Arrow) }
     let right = at.x + at.w - 12.0
-    let left = if is_switch(s) { c.switch(t, right, at, now == 1) } else if s is .TextSize { a.paint_size(mut c, right, at) } else { a.paint_choices(mut c, right, at, s, now) }
+    let left = match s {
+        .TextSize => a.paint_size(mut c, right, at)
+        .Font => a.paint_font(mut c, right, at, on)
+        _ if is_switch(s) => c.switch(t, right, at, now == 1)
+        _ => a.paint_choices(mut c, right, at, s, now)
+    }
     let (note, warn) = a.note_of(s)
     let room = left - at.x - 24.0
     let _ = c.label(rect(at.x + 12.0, at.y + 7.0, room, 18.0), title_of(s), T_BODY, t.text)
@@ -232,6 +291,51 @@ priv fn App.paint_size(a: App, mut c: Canvas, right: f32, row: ui.Rect) -> f32 {
     c.tool(t, rect(b.x + b.w - 31.0, b.y + 3.0, 28.0, 22.0), "plus", .Set(.TextSize, 1), false)
     let pt = "${a.settings.code_pt}"
     c.label_center(b, if pt.ends_with(".0") { pt[0..pt.len() - 2].clone() } else { pt }, T_UI_M, t.text)
+    b.x
+}
+
+/// Keeps the tail of a path visible when it is wider than `max`.
+priv fn Canvas.elide_start(c: Canvas, text: str, ty: Type, max: f32) -> str {
+    if text.is_empty() || c.width(text, ty) <= max { return text.clone() }
+    let room = std.f32.max(max - ty.pt * 0.8, 0.0)
+    let cut = text.len()
+    let used: f32 = 0.0
+    while cut > 0 {
+        let prev = text.prev_grapheme(cut)
+        let g: view str = text[prev..cut]
+        let w = c.width(g, ty)
+        if used + w > room && cut < text.len() { break }
+        used += w
+        cut = prev
+    }
+    let tail: view str = text[cut..]
+    "…$tail"
+}
+
+/// A text field showing the font path or family name; clicking or pressing Enter edits it.
+priv fn App.paint_font(a: App, mut c: Canvas, right: f32, row: ui.Rect, on: bool) -> f32 {
+    let t = a.theme
+    let max_w = std.f32.min(row.w * 0.52, 340.0)
+    let end = right
+    if a.font_edit is .Some(buf) {
+        let w = std.f32.clamp(c.width(buf.lines[0], T_UI_M) + 28.0, 200.0, max_w)
+        let b = rect(end - w, row.y + (row.h - 28.0) / 2.0, w, 28.0)
+        a.field(mut c, b, .Settings, buf, "system mono", T_UI_M, false, true)
+        return b.x
+    }
+    let has = !a.settings.font_family.is_empty()
+    if has {
+        c.tool(t, rect(end - 24.0, row.y + (row.h - 24.0) / 2.0, 24.0, 24.0), "xmark", .Set(.Font, 0), false)
+        end -= 28.0
+    }
+    let raw_w = if has { c.width(a.settings.font_family, T_UI_M) } else { c.width("system mono", T_UI_M) }
+    let w = std.f32.clamp(raw_w + 24.0, 116.0, std.f32.max(max_w - (right - end), 116.0))
+    let b = rect(end - w, row.y + (row.h - 28.0) / 2.0, w, 28.0)
+    let hot = c.hit(b, .EditFont, .Beam)
+    c.outline(b, t.base, if has && !a.custom_font_loaded { t.warn } else if on { t.active } else { t.line }, 7.0)
+    if on { c.fill(rect(b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0), t.active, 6.0) }
+    let shown = if has { c.elide_start(a.settings.font_family, T_UI_M, w - 20.0) } else { "system mono" }
+    c.label_center(b, shown, T_UI_M, if hot || has { t.text } else { t.dim })
     b.x
 }
 

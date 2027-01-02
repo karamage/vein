@@ -323,7 +323,7 @@ pub fn App.paint_peek(a: App, mut c: Canvas, ix: u64, row: Row, e: ui.Rect, x: f
     let r = rect(left - 2.0, y, right - left + 2.0, lh)
     c.fill(r, t.panel)
     c.fill(rect(r.x, y, 2.0, lh), t.info.with_alpha(0.6))
-    let mono = Type { face: ui.FACE_MONO, pt: a.settings.code_pt }
+    let mono = Type { face: a.code_face(), pt: a.settings.code_pt }
     let ty_y = y + (lh - line_box(mono)) / 2.0
     match row.kind {
         .Peek { p } => {

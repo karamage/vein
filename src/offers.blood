@@ -924,7 +924,7 @@ pub fn App.paint_ways(a: App, mut c: Canvas, g: Ghost, x: f32, y: f32, lh: f32) 
     c.label_center(tab, "Tab", T_SMALL, t.dim)
     at += 36.0
     if g.choices.len() < 2 { return at }
-    let ty = Type { face: ui.FACE_MONO, pt: 10.5 }
+    let ty = Type { face: a.code_face(), pt: 10.5 }
     for i in 0..g.choices.len() {
         let w = c.width(g.choices[i].label, ty) + 12.0
         let b = rect(at, y + 2.0, w, lh - 4.0)

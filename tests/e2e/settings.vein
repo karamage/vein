@@ -4,10 +4,18 @@ open src/vec2.blood 1 1
 absent NORMAL
 key ⌘,
 expect Appearance
+expect Font
+expect system mono
 expect Vim mode
+# TextSize
 key ↓
+# Font
 key ↓
+# Wrap
 key ↓
+# Vim
+key ↓
+# toggle Vim on
 key →
 wait 300
 expect NORMAL

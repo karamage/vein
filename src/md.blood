@@ -83,7 +83,7 @@ pub fn Flow.para(mut f: Flow, c: Canvas, t: Theme, line: str, x: f32, base: Type
     let at = x
     let y = f.h
     for s in segs_of(line) {
-        let ty: Type = match s.ink { .Bold => Type { face: 2, pt: base.pt }, .Code => Type { face: ui.FACE_MONO, pt: base.pt - 1.0 }, _ => base }
+        let ty: Type = match s.ink { .Bold => Type { face: 2, pt: base.pt }, .Code => Type { face: c.code_face, pt: base.pt - 1.0 }, _ => base }
         let ink = match s.ink { .Bold => t.text, .Code => t.ty, .Link => t.info, _ => color }
         let run = ""
         let from = at
@@ -141,7 +141,7 @@ priv fn Flow.run(mut f: Flow, t: Theme, text: str, x: f32, y: f32, lead: f32, ty
 
 /// A block of code with its language, and buttons that copy it or put it in the editor.
 pub fn Flow.code(mut f: Flow, c: Canvas, t: Theme, lang: str, lines: Vec<str>, x: f32, tools: bool) {
-    let ty = Type { face: ui.FACE_MONO, pt: 11.5 }
+    let ty = Type { face: c.code_face, pt: 11.5 }
     let cell = c.cell * ty.pt / c.code_pt
     let lead: f32 = 17.0
     // Without its tools the code is all there is, so it goes without a frame too.
