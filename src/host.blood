@@ -29,6 +29,10 @@ pub struct Host {
     priv procs: Vec<Proc> = Vec.new_linear<Proc>()
     /// The terminal's shell; at most one.
     priv shell: Vec<pty.Pty> = Vec.new_linear<pty.Pty>()
+    /// Directory watcher for the project root; at most one.
+    priv watcher: Vec<watch.Watch> = Vec.new_linear<watch.Watch>()
+    /// Resolved project root matching canonical paths emitted by the watcher.
+    priv watch_root: str = ""
     priv root: str
     priv home: str
     /// `PATH` for children, with the compiler's folder in front.
@@ -89,11 +93,28 @@ priv fn seek(name: str, path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-pub fn Host.new(root: str, home: str, path: str) -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn Host.new(root: str, home: str, path: str) -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } {
     sweep_old()
     let env: Vec<str> = ["PATH=$path", "TERM=dumb", "NO_COLOR=1"]
     for e in std.sys.Env.vars() { if e.0 != "PATH" && e.0 != "TERM" && e.0 != "NO_COLOR" { env.push("${e.0}=${e.1}") } }
-    Host { root: root.clone(), home: home.clone(), path: path.clone(), env }
+    let watcher: Vec<watch.Watch> = Vec.new_linear<watch.Watch>()
+    let watch_root = ""
+    if !root.is_empty() {
+        let ignore: Vec<str> = []
+        // Trailing slash matches directories only, keeping plain files named e.g. `build`.
+        for d in SKIP_DIRS { ignore.push("$d/") }
+        // Keep coalesce_ms at 0 so next_batch(0) flushes immediately; a.timers.tree debounces.
+        let cfg = watch.Config { ignore, coalesce_ms: 0, gitignore: false }
+        if (try watch.Watch.open(move cfg)) is .Ok(w) {
+            if w.attach(root) is .Some(_) {
+                watch_root = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
+                watcher.push_linear(move w)
+            } else {
+                watch.Watch.close(move w)
+            }
+        }
+    }
+    Host { watcher, watch_root, root: root.clone(), home: home.clone(), path: path.clone(), env }
 }
 
 priv fn why(e: std.sys.IoError) -> str {
@@ -112,14 +133,88 @@ pub fn Host.turn(mut h: Host, mut a: App) -> bool needs { std.sys.Fs, std.sys.En
         for r in reqs { h.serve(mut a, r.clone()) }
     }
     if h.poll(mut a) { any = true }
-    // Files edited elsewhere show up by themselves.
-    if a.now > h.looked + 1500 * MS && a.focused {
+    if poll_watch_within(mut h, mut a, 0) { any = true }
+    // Fallback poll for open files only when no directory watcher is active.
+    if h.watcher.is_empty() && a.now > h.looked + 1500 * MS && a.focused {
         h.looked = a.now
-        for i in 0..a.docs.len() {
-            if a.docs[i].path.is_empty() || a.docs[i].stamp == 0 || a.docs[i].kind is .Compare { continue }
-            let path = a.docs[i].path.clone()
-            if (try std.sys.Fs.stat(path)) is .Ok(s) && stamp_of(s) != a.docs[i].stamp { a.on_ev(.Touched { path, stamp: stamp_of(s) }); any = true }
+        if check_open_docs(mut a) { any = true }
+    }
+    any
+}
+
+priv fn schedule_tree(mut a: App) {
+    let due = a.after(150)
+    if a.timers.tree == 0 || a.timers.tree > due { a.timers.tree = due }
+}
+
+priv fn Host.drop_watch(mut h: Host) needs { std.sys.Fs, std.os.Libc } {
+    let old = std.mem.replace(mut h.watcher, Vec.new_linear<watch.Watch>())
+    old.drain_with({ move w => watch.Watch.close(move w) })
+}
+
+priv fn check_open_docs(mut a: App) -> bool needs { std.sys.Fs } {
+    let any = false
+    for i in 0..a.docs.len() {
+        if a.docs[i].path.is_empty() || a.docs[i].stamp == 0 || a.docs[i].kind is .Compare { continue }
+        if (try std.sys.Fs.stat(a.docs[i].path)) is .Ok(s) && stamp_of(s) != a.docs[i].stamp {
+            a.on_ev(.Touched { path: a.docs[i].path.clone(), stamp: stamp_of(s) })
+            any = true
         }
+    }
+    any
+}
+
+/// Maps a kernel-canonical watcher event path to an open document index, tolerating
+/// symlinked or case-variant roots (e.g. APFS on macOS).
+priv fn doc_for_watch_path(h: Host, a: App, ev_path: str) -> Option<u64> {
+    if a.doc_at(ev_path) is .Some(ix) { return .Some(ix) }
+    if !h.watch_root.is_empty() && !h.root.is_empty() && ev_path.starts_with("${h.watch_root}/") {
+        let rel: view str = ev_path[h.watch_root.len() + 1..]
+        let mapped = "${h.root}/$rel"
+        if a.doc_at(mapped) is .Some(ix) { return .Some(ix) }
+        let want = std.text.lower(mapped)
+        return a.docs.find_index({ d => d.kind is .File && std.text.lower(d.path) == want })
+    }
+    .None
+}
+
+priv fn poll_watch_within(mut h: Host, mut a: App, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    if h.watcher.is_empty() { return false }
+    let events: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let ok = (try h.watcher[0].next_batch(mut events, wait_ms)) is .Ok(_)
+    if !ok {
+        // Stop a broken watcher so Host falls back cleanly to the open-doc poll.
+        h.drop_watch()
+        return false
+    }
+    let _ = h.watcher[0].take_overflow(mut overflows)
+    if !overflows.is_empty() {
+        let _ = h.watcher[0].rescan()
+        // On macOS, moving/replacing the root detaches it and rescan() is a no-op.
+        if h.watcher[0].count() == 0 {
+            if h.watcher[0].attach(h.root) is .None { h.drop_watch() }
+        }
+        let _ = check_open_docs(mut a)
+        schedule_tree(mut a)
+        return true
+    }
+    if events.is_empty() { return false }
+    let any = false
+    let tree_changed = false
+    for ev in events {
+        if ev.path.ends_with("/.DS_Store") || ev.path == ".DS_Store" { continue }
+        if ev.kind is .Create | .Delete { tree_changed = true }
+        if doc_for_watch_path(h, a, ev.path) is .Some(ix) && a.docs[ix].stamp != 0 {
+            if (try std.sys.Fs.stat(a.docs[ix].path)) is .Ok(s) && stamp_of(s) != a.docs[ix].stamp {
+                a.on_ev(.Touched { path: a.docs[ix].path.clone(), stamp: stamp_of(s) })
+                any = true
+            }
+        }
+    }
+    if tree_changed {
+        schedule_tree(mut a)
+        any = true
     }
     any
 }
@@ -572,7 +667,8 @@ pub fn Host.close(move h: Host) needs { std.sys.Fs, std.sys.Process, pty.PtySys,
     while h.procs.len() > 0 { let job = h.procs[0].job; h.stop(job) }
     // What is still in the way after this goes when Vein starts again.
     for _ in 0..20 { h.sweep() }
-    let Host { procs, shell, .. } = move h
+    let Host { procs, shell, watcher, .. } = move h
     procs.drain_with({ move p => end_proc(.Some(move p)) })
     shell.drain_with({ move p => { let _ = pty.Pty.kill_and_close(move p) } })
+    watcher.drain_with({ move w => watch.Watch.close(move w) })
 }

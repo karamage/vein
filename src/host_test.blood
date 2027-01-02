@@ -21,3 +21,36 @@ test "programs are looked for where a terminal would, without starting a shell" 
         assert !has(dirs, "")
     }
 }
+
+test "watch: creating a folder inside root schedules a tree refresh" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-watch") else { assert false; return }
+        let root = td.path().clone()
+        defer { let _ = try td.close() }
+        let h = Host.new(root, root, "/usr/bin:/bin")
+        defer Host.close(move h)
+        assert !h.watcher.is_empty()
+        let a = App.new(root, root, Tools {})
+        a.now = std.sys.Clock.now()
+        // Initial clean state: no tree timer pending.
+        assert a.timers.tree == 0
+        assert (try std.sys.Fs.make_dir_all("$root/hello")) is .Ok(_)
+        let saw = false
+        for _ in 0..8 {
+            a.now = std.sys.Clock.now()
+            let _ = poll_watch_within(mut h, mut a, 500)
+            if a.timers.tree != 0 { saw = true; break }
+        }
+        assert saw
+    }
+}
+
+test "sidebar: refresh button queues a tree reload" {
+    let a = app_with("one")
+    a.paint()
+    let .Some(n) = a.canvas.hits.find_index({ h => match h.act { .Do(c) => c == .RefreshTree, _ => false } }) else { assert false; return }
+    let r = a.canvas.hits[n].at
+    a.pointer_down(r.x + 4.0, r.y + r.h / 2.0, ui.Mods {}, 1, false)
+    a.pointer_up()
+    assert a.reqs.any({ r => r is .Tree })
+}
