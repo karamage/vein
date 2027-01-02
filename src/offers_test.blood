@@ -316,3 +316,23 @@ test "offers: attributes that fit what is below" {
     assert derivable("namespace app\n@^\nfn f() {}\n").is_empty()
     assert derivable("namespace app\n@sealed @derive(^)\npub struct P { x: str }\n") == ["Eq", "Ord", "Hash", "Show", "Default", "std.Json"].to_vec()
 }
+
+test "offers: malformed types and spans do not panic" {
+    let a = app_with("namespace app\nfn f() {}\n")
+    // Incomplete or malformed brackets in type_mismatch diagnostics.
+    for bad in ["[", "]", "[]", "[u64", "u64]"] {
+        let d = Diag { path: "/p/src/a.blood", from: Pos.at(0, 0), to: Pos.at(0, 1), severity: .Error, code: "type_mismatch", text: "expected `std.Vec<u64>`, found `$bad`" }
+        assert own_of(split_lines("let x = 1"), d) is .None
+    }
+    // Reversed diagnostic span and non-UTF-8 char boundary.
+    let rev = Diag { path: "/p/src/a.blood", from: Pos.at(0, 5), to: Pos.at(0, 2), severity: .Error, code: "moved_read_param", text: "use `.clone()`" }
+    assert own_of(split_lines("let x = 1"), rev) is .None
+    let mid = Diag { path: "/p/src/a.blood", from: Pos.at(0, 1), to: Pos.at(0, 3), severity: .Error, code: "moved_read_param", text: "use `.clone()`" }
+    assert own_of(split_lines("é = 1"), mid) is .None
+    // Malformed tuple and generic Map types in App.can.
+    assert !a.can("/p/src/a.blood", "app", [], "(", "Eq")
+    assert !a.can("/p/src/a.blood", "app", [], "(u64", "Eq")
+    assert !a.can("/p/src/a.blood", "app", [], "Map<>", "Json")
+    assert a.can("/p/src/a.blood", "app", [], "Map<str, u64>", "Json")
+    assert !a.can("/p/src/a.blood", "app", [], "Map<u64, str>", "Json")
+}

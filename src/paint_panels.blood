@@ -409,7 +409,7 @@ pub fn App.paint_overlays(a: App, mut c: Canvas, f: Frame) {
             a.paint_signature(mut c, f.editor, ix)
         }
         if a.hover is .Some(h) && a.suggest is .None { a.paint_hover(mut c, f.editor, ix, h) }
-        if a.rename is .Some(b) {
+        if a.focus is .Rename && a.rename is .Some(b) {
             let (x, y) = a.spot(ix, a.docs[ix].buf.word_at(a.docs[ix].buf.caret()).from())
             let r = rect(x - 8.0, y + a.line_h() + 3.0, 260.0, 54.0)
             c.layer(rect(0.0, 0.0, a.w, a.h), .None)
@@ -419,9 +419,9 @@ pub fn App.paint_overlays(a: App, mut c: Canvas, f: Frame) {
             let _ = c.label(rect(r.x + 13.0, r.y + 33.0, r.w, 16.0), "⏎ to rename everywhere, ⎋ to cancel", T_SMALL, t.faint)
         }
     }
-    if a.palette is .Some(p) { a.paint_palette(mut c, p) }
-    if a.tree_menu is .Some(m) { a.paint_tree_menu(mut c, m) }
-    if a.tree_prompt is .Some(p) { a.paint_tree_prompt(mut c, p) }
+    if a.focus is .Palette && a.palette is .Some(p) { a.paint_palette(mut c, p) }
+    if a.focus is .Tree && a.tree_menu is .Some(m) { a.paint_tree_menu(mut c, m) }
+    if a.focus is .TreePrompt && a.tree_prompt is .Some(p) { a.paint_tree_prompt(mut c, p) }
     if a.focus is .Settings { a.paint_settings(mut c) }
     if !a.toast.is_empty() {
         let w = std.f32.min(c.width(a.toast, T_UI) + 32.0, 620.0)
@@ -448,7 +448,8 @@ priv fn App.paint_suggest(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
     let shown = if s.items.len() < 9 { s.items.len() } else { 9 }
     let w: f32 = 430.0
     let h = shown.to_f32() * SUGGEST_H + 8.0
-    let x = std.f32.clamp(x0 - 30.0, e.x + 4.0, std.f32.max(a.w - w - 8.0, 0.0))
+    let lo = e.x + 4.0
+    let x = std.f32.clamp(x0 - 30.0, lo, std.f32.max(a.w - w - 8.0, lo))
     let y = y0 + a.line_h() + 2.0
     if y + h > a.h - STATUS_H { y = y0 - h - 2.0 }
     let r = rect(x, y, w, h)
@@ -508,7 +509,8 @@ priv fn App.paint_signature(a: App, mut c: Canvas, e: ui.Rect, ix: u64) {
     let ty = Type { face: a.code_face(), pt: 12.0 }
     let (x, y) = a.spot(ix, a.docs[ix].buf.caret())
     let w = std.f32.min(c.width(sig, ty) + 24.0, 640.0)
-    let r = rect(std.f32.clamp(x - 20.0, e.x + 4.0, std.f32.max(a.w - w - 8.0, 0.0)), y - 33.0, w, 28.0)
+    let lo = e.x + 4.0
+    let r = rect(std.f32.clamp(x - 20.0, lo, std.f32.max(a.w - w - 8.0, lo)), y - 33.0, w, 28.0)
     if r.y < e.y { r = rect(r.x, y + a.line_h() + 4.0, w, 28.0) }
     c.float(r, t.raised, 7.0)
     // The parameter being filled in stands out.
@@ -548,7 +550,8 @@ priv fn App.paint_hover(a: App, mut c: Canvas, e: ui.Rect, ix: u64, card: HoverC
     let said: f32 = 0.0
     for x in f.texts { said = std.f32.max(said, x.x + c.width(x.text, x.ty)) }
     let w = std.f32.min(said + 28.0, 526.0)
-    let x = std.f32.clamp(x0 - 12.0, e.x + 4.0, std.f32.max(a.w - w - 8.0, 0.0))
+    let lo = e.x + 4.0
+    let x = std.f32.clamp(x0 - 12.0, lo, std.f32.max(a.w - w - 8.0, lo))
     let y = y0 - h - 4.0
     if y < TITLE_H + 4.0 { y = y0 + a.line_h() + 4.0 }
     let r = rect(x, y, w, h)

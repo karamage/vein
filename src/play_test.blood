@@ -202,3 +202,15 @@ test "play: what is sealed elsewhere is shown, but not as code" {
     assert a.plays[1].out is .Some(o) && o.text == "lib.Token { id: 1 }" && !o.exact
     assert a.plays[1].checks.is_empty()
 }
+
+test "play: empty or UTF-8 log level and out-of-bounds play_act do not panic" {
+    assert log_check(PlayLog { kind: "event", level: "", text: "hi" }) == "std.sim.Log.events().any({ r => r.msg == \"hi\" })"
+    assert log_check(PlayLog { kind: "event", level: "éinfo", text: "hi" }) == "std.sim.Log.events().any({ r => r.level is .Éinfo && r.msg == \"hi\" })"
+    let a = bell_app()
+    a.play("app.ring")
+    assert a.playing is .Some(_)
+    a.play_act(.Layer(0, 99))
+    a.play_act(.There(.Name(99)))
+    a.play_act(.There(.Path(99)))
+    a.play_act(.Open(99))
+}

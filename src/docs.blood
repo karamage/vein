@@ -254,14 +254,15 @@ pub fn App.open_path(mut a: App, path: str, pin: bool) {
 }
 
 /// Opens a file with the caret somewhere, and remembers where we came from.
-pub fn App.go(mut a: App, path: str, at: Pos, removed: Option<(u64, u64)> = .None) {
+pub fn App.go(mut a: App, path: str, at: Pos, removed: Option<(u64, u64)> = .None, utf16: bool = false) {
     a.remember()
     if a.doc_at(path) is .Some(ix) {
         a.activate(ix)
-        a.land(ix, at, removed)
+        let pos = if utf16 && at.line < a.docs[ix].buf.lines.len() { Pos.at(at.line, from_utf16(a.docs[ix].buf.lines[at.line], at.col)) } else { at }
+        a.land(ix, pos, removed)
         return
     }
-    a.pending.push(Place { path: path.clone(), at, removed })
+    a.pending.push(Place { path: path.clone(), at, removed, utf16 })
     a.open_path(path, true)
 }
 

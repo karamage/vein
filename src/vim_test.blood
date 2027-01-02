@@ -301,3 +301,15 @@ test "vim: places that are gone don't matter" {
     vim_play(mut b, "hd")
     assert b.vim_mode() is .Normal
 }
+
+test "vim: huge address with + offset clamps without overflowing" {
+    let a = vim_app("0\n1\n2\n3\n4\n5\n6\n7\n8\n9")
+    a.vim_ex("18446744073709551615+10")
+    assert a.docs[0].buf.caret().line == 9
+    a.vim_ex("99999999999999999999+5")
+    assert a.docs[0].buf.caret().line == 9
+    a.vim_ex("1+99999999999999999999")
+    assert a.docs[0].buf.caret().line == 9
+    a.vim_ex("100-1")
+    assert a.docs[0].buf.caret().line == 8
+}

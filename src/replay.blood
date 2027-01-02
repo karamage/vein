@@ -711,10 +711,11 @@ priv fn Plan.mark_function(mut p: Plan, lines: Vec<str>, file: u64, from: u64, o
             let .Ok(k) = try l.find(" => ") else { continue }
             let end = code_end(l)
             if l[0..end].ends_with(",") { end -= 1 }
+            if end <= k + 4 { continue }
             let value = l[k + 4..end].clone()
             // Inside of `match x {` there is no room for a statement.
             if value.ends_with("{") { if value == "{" || value.starts_with("if ") { p.put(file, line, end, "", line, owner, "") }; continue }
-            if !balanced(l[k + 4..end]) || end <= k + 4 { continue }
+            if !balanced(l[k + 4..end]) { continue }
             p.spots.push(Put { file, line, col: k + 4, text: "{ let _ = dbg(\"vein:$line:\"); ", name: "", owner })
             p.spots.push(Put { file, line, col: end, text: " }", name: "", owner, mark: false })
             continue
@@ -722,7 +723,7 @@ priv fn Plan.mark_function(mut p: Plan, lines: Vec<str>, file: u64, from: u64, o
         p.put(file, line, indent_of(l), "", line, owner, "")
         let t = l.trim().clone()
         if t.starts_with("for ") && t.ends_with("{") {
-            let stop = (try t.find(" in ")).ok() ?? 4
+            let stop = (try t.find_from(" in ", 4)).ok() ?? 4
             for n in names_in(t[4..stop].clone()) { known.push(n.clone()); p.put(file, line, code_end(l), n, line, owner, "") }
             continue
         }
@@ -731,12 +732,13 @@ priv fn Plan.mark_function(mut p: Plan, lines: Vec<str>, file: u64, from: u64, o
         if t.starts_with("for ") && t.ends_with("}") {
             // The whole loop on one line: what goes round, and what its only statement changes.
             let open = (try l.find(" {")).ok() ?? 0
-            let stop = (try t.find(" in ")).ok() ?? 4
-            if open == 0 || !balanced(l[open..code_end(l)]) { continue }
+            let stop = (try t.find_from(" in ", 4)).ok() ?? 4
+            let end_in = code_end(l)
+            if open == 0 || end_in < open + 3 || end_in > l.len() || l.byte(end_in - 1) != '}' || !balanced(l[open..end_in]) { continue }
             for n in names_in(t[4..stop].clone()) { p.put(file, line, open + 2, n, line, owner, "") }
-            let inner = l[open + 2..code_end(l) - 1].trim().clone()
+            let inner = l[open + 2..end_in - 1].trim().clone()
             let name = set_by(inner)
-            if known.contains(name) && !inner.contains(";") { p.put(file, line, code_end(l) - 1, name, line, owner, "") }
+            if known.contains(name) && !inner.contains(";") { p.put(file, line, end_in - 1, name, line, owner, "") }
             continue
         }
         if t.starts_with("let ") {
@@ -820,16 +822,21 @@ priv fn shown_params(head: str) -> Vec<(str, str)> {
 priv fn Plan.fix_input(mut p: Plan, head: str, file: u64, line: u64, f: Failure) {
     let given = inputs(head, f)
     if given.is_empty() { return }
-    let open = (try head.find("(")).ok() ?? 0
-    let quote = (try head.find_from("\"", 6)).ok() ?? 0
-    if open < quote { open = (try head.find_from("(", quote)).ok() ?? 0 }
-    let close = (try head.find_from(")", open)).ok() ?? open
-    let brace = (try head.find_from("{", close)).ok() ?? head.len()
+    if head.len() <= 6 { return }
+    let .Ok(quote) = try head.find_from("\"", 6) else { return }
+    let .Ok(open) = try head.find("(") else { return }
+    if open < quote {
+        let .Ok(next_open) = try head.find_from("(", quote) else { return }
+        open = next_open
+    }
+    let .Ok(close) = try head.find_from(")", open) else { return }
+    let .Ok(brace) = try head.find_from("{", close) else { return }
+    let lines = split_lines(p.files[file].text)
+    if line >= lines.len() { return }
     // In front of the marks that are already there for the same column.
     let all: Vec<Put> = [Put { file, line, col: brace + 1, text: std.text.join(given, "; "), name: "", owner: 0, mark: false }]
     for s in p.spots { all.push(s.clone()) }
     p.spots = all
-    let lines = split_lines(p.files[file].text)
     lines[line] = "${head[0..open]}${" ".repeat(close + 1 - open)}${head[close + 1..]}"
     p.files[file].text = std.text.join(lines, "\n")
 }
@@ -950,6 +957,7 @@ pub fn kept_test(lines: Vec<str>, f: Failure) -> Option<(u64, str)> {
     for i in 0..given.len() { if !word_hits(body, params[i].0).is_empty() { out.push("    ${given[i]}\n") } }
     if code.len() == 1 {
         let end = (try code[0].rfind("}")).ok() ?? code[0].len()
+        if open + 1 > end || end > lines[from].len() { return .None }
         out.push("    ${lines[from][open + 1..end].trim()}\n")
     } else {
         for i in from + 1..to { out.push("${lines[i]}\n") }

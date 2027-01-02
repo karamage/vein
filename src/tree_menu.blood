@@ -85,12 +85,9 @@ priv fn App.expand_dir(mut a: App, rel: str) {
 
 pub fn App.open_tree_menu(mut a: App, x: f32, y: f32, path: str, is_dir: bool) {
     if a.root.is_empty() { return }
+    a.close_overlays()
     a.tree_menu = .Some(TreeMenu { x, y, path: path.clone(), is_dir, at: 0 })
     a.tree_at = if path.is_empty() { "" } else { a.full(path) }
-    a.tree_prompt = .None
-    a.suggest = .None
-    a.hover = .None
-    a.palette = .None
     a.focus = .Tree
     a.stale = true
 }
@@ -134,7 +131,7 @@ pub fn App.tree_menu_key(mut a: App, c: str) -> bool {
 }
 
 pub fn App.run_tree_op(mut a: App, op: TreeOp, rel: str, is_dir: bool) {
-    a.tree_menu = .None
+    a.close_overlays()
     if a.root.is_empty() { a.say("Open a folder first"); return }
     match op {
         .CopyPath => {

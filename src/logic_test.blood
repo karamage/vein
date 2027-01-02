@@ -263,3 +263,119 @@ test "a commit stops when staging fails" {
     assert git_asked(mut a).is_empty()
     assert a.message.text() == "Try" && !a.committing
 }
+
+test "UI-01: rank and model_title handle UTF-8 and empty segments safely" {
+    let pool: Vec<Suggestion> = [
+        Suggestion { label: "日本語", detail: "", kind: "fn", insert: "", score: 10 }
+        Suggestion { label: "élan", detail: "", kind: "fn", insert: "", score: 10 }
+        Suggestion { label: "abc", detail: "", kind: "fn", insert: "", score: 10 }
+    ]
+    let ranked = rank(pool, "é")
+    assert ranked.len() == 1 && ranked[0].label == "élan"
+    let jp = rank([Suggestion { label: "日本語", detail: "", kind: "fn", insert: "", score: 10 }], "日")
+    assert jp.len() == 1 && jp[0].label == "日本語"
+    assert model_title("claude--1") == "claude--1"
+    assert model_title("claude-é-2") == "É 2"
+    assert model_title("claude-opus-5-6") == "Opus 5.6"
+}
+
+priv fn lsp_msg(mut a: App, body: str) {
+    let wire = "Content-Length: ${body.len()}\r\n\r\n$body"
+    a.on_lsp(std.bytes.Bytes.from_vec(std.bytes.of_str(wire)))
+}
+
+test "LSP-01: Init does not reset deaths, and Definition/Symbols convert UTF-16" {
+    let a = app_with("let s = \"😀\"; fn foo() {}\n")
+    a.lsp.deaths = 3
+    a.lsp.asked.push(Asked { id: 1, want: .Init, path: "", at: Pos {} })
+    lsp_msg(mut a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}")
+    assert a.lsp.deaths == 3 && a.lsp.ready
+    // Non-Init response resets deaths.
+    a.lsp.asked.push(Asked { id: 2, want: .Hover, path: "/p/src/a.blood", at: Pos {} })
+    lsp_msg(mut a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":{\"value\":\"\"}}}")
+    assert a.lsp.deaths == 0
+    // In `let s = "😀"; fn foo() {}`, 😀 is 4 UTF-8 bytes and 2 UTF-16 code units.
+    // `fn foo` starts at UTF-16 col 16 (byte col 18).
+    a.lsp.asked.push(Asked { id: 3, want: .Definition, path: "/p/src/a.blood", at: Pos {} })
+    lsp_msg(mut a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"uri\":\"file:///p/src/a.blood\",\"range\":{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":19}}}}")
+    assert a.docs[0].buf.caret() == Pos.at(0, 18)
+    a.lsp.asked.push(Asked { id: 4, want: .Symbols, path: "/p/src/a.blood", at: Pos {} })
+    lsp_msg(mut a, "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[{\"name\":\"foo\",\"kind\":12,\"selectionRange\":{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":19}},\"children\":[{\"name\":\"bar\",\"kind\":6,\"selectionRange\":{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":19}},\"children\":[]},{\"name\":\"oob\",\"kind\":6,\"selectionRange\":{\"start\":{\"line\":9,\"character\":3},\"end\":{\"line\":9,\"character\":4}},\"children\":[]}]}]}")
+    assert a.docs[0].symbols.len() == 3 && a.docs[0].symbols[0].col == 18 && a.docs[0].symbols[1].col == 18 && a.docs[0].symbols[2].col == 3
+    // Cross-file Definition & Diagnostics on closed file convert UTF-16 via Place.utf16 and a.sources.
+    let closed_text = "let s = \"😀\"; fn baz() {}\n"
+    a.sources.push(Saved { path: "/p/src/b.blood", text: closed_text.clone() })
+    a.lsp.asked.push(Asked { id: 5, want: .Definition, path: "/p/src/a.blood", at: Pos {} })
+    lsp_msg(mut a, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"uri\":\"file:///p/src/b.blood\",\"range\":{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":19}}}}")
+    assert a.pending.len() == 1 && a.pending[0].utf16
+    a.on_ev(.File { path: "/p/src/b.blood", text: closed_text, stamp: 1, why: .Open })
+    assert a.docs[1].buf.caret() == Pos.at(0, 18)
+    lsp_msg(mut a, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p/src/c.blood\",\"version\":2,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":19}},\"severity\":1,\"message\":\"boom\"}]}}")
+    a.sources.push(Saved { path: "/p/src/d.blood", text: "let s = \"😀\"; fn qux() {}\n" })
+    lsp_msg(mut a, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p/src/d.blood\",\"version\":2,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":16},\"end\":{\"line\":0,\"character\":19}},\"severity\":1,\"message\":\"boom\"}]}}")
+    assert a.diags.any({ d => d.path == "/p/src/d.blood" && d.from.col == 18 && d.to.col == 21 })
+    assert a.diags.any({ d => d.path == "/p/src/c.blood" && d.from.col == 16 })
+}
+
+priv fn seed_overlays(mut x: App) {
+    x.preedit = "かな"
+    x.palette = .Some(Palette { kind: .Files, input: Buffer.new("") })
+    x.suggest = .Some(Suggest { from: Pos {}, items: [Suggestion { label: "a", detail: "", kind: "fn", insert: "", score: 0 }], at: 0 })
+    x.hover = .Some(HoverCard { at: Pos {}, text: "hi" })
+    x.rename = .Some(Buffer.new("x"))
+    x.tree_menu = .Some(TreeMenu { x: 10.0, y: 10.0, path: "src", is_dir: true, at: 0 })
+    x.tree_prompt = .Some(TreePrompt { kind: .NewFile, target: "", is_dir: false, input: Buffer.new("") })
+}
+
+test "UI-02: switching overlays clears stale state and preedit, and paint guards focus" {
+    let a = app_with("fn greet() {}\n")
+    seed_overlays(mut a)
+    a.open_settings()
+    assert a.focus is .Settings && a.preedit.is_empty() && a.palette is .None && a.suggest is .None && a.hover is .None && a.rename is .None && a.tree_menu is .None && a.tree_prompt is .None
+    seed_overlays(mut a)
+    a.open_palette(.Commands)
+    assert a.focus is .Palette && a.preedit.is_empty() && a.suggest is .None && a.hover is .None && a.rename is .None && a.tree_menu is .None && a.tree_prompt is .None
+    seed_overlays(mut a)
+    a.open_ask()
+    assert a.focus is .Ask && a.preedit.is_empty() && a.palette is .None && a.suggest is .None && a.hover is .None && a.rename is .None && a.tree_menu is .None && a.tree_prompt is .None
+    // Re-opening Ask while already open also clears stale overlays.
+    seed_overlays(mut a)
+    a.open_ask()
+    assert a.focus is .Ask && a.preedit.is_empty() && a.palette is .None && a.tree_menu is .None
+    seed_overlays(mut a)
+    a.open_tree_menu(10.0, 10.0, "src", true)
+    assert a.focus is .Tree && a.preedit.is_empty() && a.palette is .None && a.rename is .None && a.tree_prompt is .None
+    seed_overlays(mut a)
+    a.run(.Chat)
+    assert a.focus is .Chat && a.preedit.is_empty() && a.palette is .None && a.suggest is .None && a.hover is .None && a.rename is .None && a.tree_menu is .None && a.tree_prompt is .None
+    a.preedit = "かな"
+    a.run(.Chat)
+    assert a.focus is .Editor && a.preedit.is_empty() && !a.chat_open
+    seed_overlays(mut a)
+    a.run(.Find)
+    assert a.focus is .Find && a.preedit.is_empty() && a.palette is .None && a.suggest is .None && a.hover is .None && a.rename is .None && a.tree_menu is .None && a.tree_prompt is .None
+    a.docs[0].buf.select(Sel.point(Pos.at(0, 4)))
+    seed_overlays(mut a)
+    a.run(.Rename)
+    assert a.focus is .Rename && a.preedit.is_empty() && a.palette is .None && a.suggest is .None && a.hover is .None && a.rename is .Some(_) && a.tree_menu is .None && a.tree_prompt is .None
+    seed_overlays(mut a)
+    a.run_tree_op(.NewFile, "", true)
+    assert a.focus is .TreePrompt && a.preedit.is_empty() && a.palette is .None && a.suggest is .None && a.hover is .None && a.rename is .None && a.tree_menu is .None && a.tree_prompt is .Some(_)
+    seed_overlays(mut a)
+    a.act(.Dismiss, 0.0, 0.0, ui.Mods {}, 1)
+    assert a.preedit.is_empty() && a.hover is .None && a.focus is .Tree && a.tree_menu is .None && a.tree_prompt is .None && a.palette is .None && a.rename is .None
+    a.preedit = "かな"
+    a.palette = .Some(Palette { kind: .Files, input: Buffer.new("") })
+    a.act(.Dismiss, 0.0, 0.0, ui.Mods {}, 1)
+    assert a.preedit.is_empty() && a.focus is .Editor
+    // Stale overlays are not painted or swallow keys/right-clicks when focus is Editor.
+    seed_overlays(mut a)
+    a.focus = .Editor
+    a.paint()
+    assert !a.canvas.layers.any({ l => l.texts.any({ x => x.text.contains("to rename everywhere") }) })
+    assert !a.canvas.hits.any({ h => h.act is .TreeMenuAct(_) || h.act is .TreePromptOk || h.act is .Pick(_) })
+    a.preedit = ""
+    let before = a.docs[0].buf.caret()
+    a.key(.Right, ui.Mods {})
+    assert a.docs[0].buf.caret() != before
+}
