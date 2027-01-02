@@ -1,0 +1,170 @@
+namespace vein
+
+priv fn tree_app() -> App {
+    let a = app_with("pub fn main() {}")
+    a.tree = [
+        Entry { path: "src", is_dir: true },
+        Entry { path: "src/main.blood", is_dir: false },
+        Entry { path: "README.md", is_dir: false },
+    ]
+    a.open_dirs = ["src"]
+    a.side = .Files
+    a.side_open = true
+    a
+}
+
+test "tree menu: right-click opens context menu on file, folder, and empty space" {
+    let a = tree_app()
+    a.paint()
+    // Right-click on folder `src`
+    let .Some(di) = a.canvas.hits.find_index({ h => match h.act { .Dir(p) => p == "src", _ => false } }) else { assert false; return }
+    let dr = a.canvas.hits[di].at
+    a.pointer_down(dr.x + 10.0, dr.y + dr.h / 2.0, ui.Mods {}, 1, true)
+    assert a.tree_menu is .Some(m) && m.path == "src" && m.is_dir
+    if a.tree_menu is .Some(m) {
+        let items = tree_menu_items(m)
+        assert items.any({ it => it.0 == .NewFile })
+        assert items.any({ it => it.0 == .NewFolder })
+        assert items.any({ it => it.0 == .Rename })
+        assert items.any({ it => it.0 == .Delete })
+    }
+    // Right-click on file `README.md`
+    let .Some(fi) = a.canvas.hits.find_index({ h => match h.act { .Open { path, .. } => path.ends_with("/README.md"), _ => false } }) else { assert false; return }
+    let fr = a.canvas.hits[fi].at
+    a.pointer_down(fr.x + 10.0, fr.y + fr.h / 2.0, ui.Mods {}, 1, true)
+    assert a.tree_menu is .Some(m) && m.path == "README.md" && !m.is_dir
+    // Right-click on empty area below rows opens root menu
+    a.pointer_down(40.0, 320.0, ui.Mods {}, 1, true)
+    assert a.tree_menu is .Some(m) && m.path.is_empty() && m.is_dir
+    if a.tree_menu is .Some(m) {
+        let items = tree_menu_items(m)
+        assert !items.any({ it => it.0 == .Delete })
+        assert !items.any({ it => it.0 == .Rename })
+    }
+    // Escape closes the menu.
+    press(mut a, "⎋")
+    assert a.tree_menu is .None
+}
+
+test "tree menu: new file and new folder validate names and queue requests" {
+    let a = tree_app()
+    a.run_tree_op(.NewFile, "src", true)
+    assert a.focus is .TreePrompt
+    // Path traversal is rejected.
+    a.paste("../escape.blood")
+    press(mut a, "⏎")
+    assert a.tree_prompt is .Some(_)
+    assert !a.reqs.any({ r => r is .Write { .. } })
+    // Existing file is rejected.
+    press(mut a, "⌘a")
+    a.paste("main.blood")
+    press(mut a, "⏎")
+    assert a.tree_prompt is .Some(_)
+    // Nested valid path writes the file and expands intermediate folder.
+    press(mut a, "⌘a")
+    a.paste("sub/util.blood")
+    press(mut a, "⏎")
+    assert a.tree_prompt is .None
+    assert a.open_dirs.contains("src/sub")
+    assert a.reqs.any({ r => match r { .CreateFile { path } => path.ends_with("/src/sub/util.blood"), _ => false } })
+    // New folder creates directory and expands it.
+    a.run_tree_op(.NewFolder, "", true)
+    a.paste("tests")
+    press(mut a, "⏎")
+    assert a.open_dirs.contains("tests")
+    assert a.reqs.any({ r => match r { .MakeDir { path } => path.ends_with("/tests"), _ => false } })
+}
+
+test "tree menu: rename updates open file and folder paths and rejects slashes" {
+    let a = tree_app()
+    let old = a.full("src/main.blood")
+    a.docs[0].path = old.clone()
+    a.docs[0].name = "main.blood"
+    a.run_tree_op(.Rename, "src/main.blood", false)
+    // Stem is selected without `.blood`.
+    assert a.field_text().selected() == "main"
+    // Slashes are rejected in Rename.
+    press(mut a, "⌘a")
+    a.paste("other/name.blood")
+    press(mut a, "⏎")
+    assert a.tree_prompt is .Some(_)
+    // Valid rename updates doc path, name, and queues Move.
+    press(mut a, "⌘a")
+    a.paste("app.blood")
+    press(mut a, "⏎")
+    assert a.docs[0].path == a.full("src/app.blood")
+    assert a.docs[0].name == "app.blood"
+    assert a.reqs.any({ r => match r { .Move { from, to } => from.ends_with("/src/main.blood") && to.ends_with("/src/app.blood"), _ => false } })
+    // Renaming a folder rewrites open_dirs and nested open doc paths.
+    a.run_tree_op(.Rename, "src", true)
+    press(mut a, "⌘a")
+    a.paste("lib")
+    press(mut a, "⏎")
+    assert a.open_dirs.contains("lib")
+    assert !a.open_dirs.contains("src")
+    assert a.docs[0].path == a.full("lib/app.blood")
+}
+
+test "tree menu: delete asks confirmation, closes clean tabs, keeps dirty tabs" {
+    let a = tree_app()
+    let clean = a.full("src/main.blood")
+    a.docs[0].path = clean.clone()
+    a.docs[0].name = "main.blood"
+    a.docs[0].buf.mark_saved()
+    a.run_tree_op(.Delete, "src/main.blood", false)
+    assert a.focus is .TreePrompt
+    // Escape cancels without trashing.
+    press(mut a, "⎋")
+    assert a.tree_prompt is .None
+    assert !a.reqs.any({ r => r is .Trash { .. } })
+    // Confirming trashes and closes the clean open tab.
+    a.run_tree_op(.Delete, "src/main.blood", false)
+    press(mut a, "⏎")
+    assert a.reqs.any({ r => match r { .Trash { path } => path == clean, _ => false } })
+    assert a.docs.is_empty()
+    // Dirty tab stays open when its folder is trashed.
+    a.on_ev(.File { path: a.full("src/dirty.blood"), text: "hello", stamp: 1, why: .Open })
+    a.docs[0].buf.type_text("!")
+    assert a.docs[0].buf.is_modified()
+    a.run_tree_op(.Delete, "src", true)
+    press(mut a, "⏎")
+    assert a.docs.len() == 1
+    assert !a.open_dirs.contains("src")
+    assert a.toast.contains("unsaved")
+}
+
+test "tree menu: copy path, reveal, keyboard shortcuts, and menu navigation" {
+    let a = tree_app()
+    // Empty tree_at does NOT accidentally target row 0 on Backspace.
+    a.tree_at = ""
+    a.focus = .Tree
+    press(mut a, "⌫")
+    assert a.tree_prompt is .None
+    // Cmd+C copies relative path, Opt+Cmd+C copies full path.
+    a.tree_at = a.full("README.md")
+    press(mut a, "⌘c")
+    assert a.reqs.any({ r => match r { .ClipSet { text } => text == "README.md", _ => false } })
+    a.reqs.clear()
+    press(mut a, "⌥⌘c")
+    assert a.reqs.any({ r => match r { .ClipSet { text } => text == a.full("README.md"), _ => false } })
+    // F2 opens rename prompt.
+    press(mut a, "F2")
+    assert a.focus is .TreePrompt && a.tree_prompt is .Some(p) && p.kind is .Rename
+    // Global Cmd+W / Cmd+P do NOT leak while prompt is open.
+    press(mut a, "⌘w")
+    assert a.focus is .TreePrompt && a.docs.len() == 1
+    press(mut a, "⎋")
+    // Backspace opens delete confirmation.
+    press(mut a, "⌫")
+    assert a.focus is .TreePrompt && a.tree_prompt is .Some(p) && p.kind is .Delete
+    press(mut a, "⎋")
+    // Keyboard navigation inside context menu invokes Reveal, and unrelated keys don't leak.
+    a.open_tree_menu(40.0, 120.0, "README.md", false)
+    press(mut a, "⌫")
+    assert a.tree_menu is .Some(_) && a.tree_prompt is .None
+    press(mut a, "↓")
+    press(mut a, "↓")
+    press(mut a, "↓")
+    press(mut a, "⏎")
+    assert a.reqs.any({ r => match r { .RevealItem { path } => path == a.full("README.md"), _ => false } })
+}

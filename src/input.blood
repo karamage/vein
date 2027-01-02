@@ -53,6 +53,7 @@ priv fn App.with_field(mut a: App, f: |mut Buffer| -> ()) {
         .Commit => f(mut a.message)
         .Ask => if a.ask.clone() is .Some(old) { let box = old.clone(); f(mut box.input); a.ask = .Some(box) }
         .Rename => if a.rename.clone() is .Some(old) { let b = old.clone(); f(mut b); a.rename = .Some(b) }
+        .TreePrompt => if std.mem.replace(mut a.tree_prompt, .None) is .Some(p) { if !(p.kind is .Delete) { f(mut p.input) }; a.tree_prompt = .Some(p) }
         .Play(b) => a.play_edit(b, f)
         _ => ()
     }
@@ -72,6 +73,7 @@ pub fn App.field_text(a: App) -> Buffer {
         .Chat => a.chat.input.clone(), .Commit => a.message.clone()
         .Ask => match a.ask { .Some(b) => b.input.clone(), .None => Buffer.new("") }
         .Rename => match a.rename { .Some(b) => b.clone(), .None => Buffer.new("") }
+        .TreePrompt => match a.tree_prompt { .Some(p) => p.input.clone(), .None => Buffer.new("") }
         .Play(b) => a.play_text(b)
         .Editor => match a.here() { .Some(ix) => a.docs[ix].buf.clone(), .None => Buffer.new("") }
         _ => Buffer.new("")
@@ -104,6 +106,11 @@ pub fn App.type_text(mut a: App, text: str) {
         a.timers.ghost = a.after(350)
         return
     }
+    if a.focus is .TreePrompt {
+        let clean = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+        a.with_field({ mut b => b.paste(clean) })
+        return
+    }
     // On Vim's command line and in its search a bracket is a bracket and brings no other.
     let bare = (a.focus is .Find && a.vim.due is .Some(_)) || (a.focus is .Palette && a.palette is .Some(p) && p.kind is .Ex)
     a.with_field({ mut b => if bare { b.paste(text) } else { b.type_text(text) } })
@@ -120,7 +127,7 @@ pub fn App.paste(mut a: App, text: str) {
         a.reveal = true
         return
     }
-    let one = if a.focus is .Chat | .Commit | .Play(.Text(_)) { text } else { text.replace("\n", " ") }
+    let one = if a.focus is .Chat | .Commit | .Play(.Text(_)) { text } else { text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ") }
     a.with_field({ mut b => b.paste(one) })
 }
 
@@ -181,6 +188,7 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     if a.focus is .Term && c == "⌘K" { a.ask_for(.TermSend { bytes: "\x0c" }); return }
     // ⌥↑ and ⌥↓ would move lines of the file behind it.
     if a.focus is .Effects && a.effects_key(key, m) { return }
+    if a.focus is .Tree && (c == "F2" || c == "⌘C" || c == "⌥⌘C") { a.tree_key(key, m); return }
     if a.keys.get_cloned(c) is .Some(cmd) {
         let field = !(a.focus is .Editor | .Tree | .Term | .Effects)
         // A few commands mean something else, or nothing, inside a text box.
@@ -191,7 +199,7 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     }
     match a.focus {
         .Editor => a.editor_key(key, m)
-        .Tree => a.tree_key(key)
+        .Tree => a.tree_key(key, m)
         .Effects => ()
         _ => a.field_key(key, m)
     }
@@ -200,6 +208,18 @@ pub fn App.key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
 /// Lists and cards that sit on top get first pick of the keys.
 priv fn App.overlay_key(mut a: App, key: ui.KeyIn, m: ui.Mods, c: str) -> bool {
     if a.focus is .Settings { a.settings_key(c); return true }
+    if a.tree_menu is .Some(_) { let _ = a.tree_menu_key(c); return true }
+    if a.focus is .TreePrompt && a.tree_prompt is .Some(p) {
+        match c {
+            "⎋" => { a.cancel_tree_prompt(); return true }
+            "⏎" => { a.finish_tree_prompt(); return true }
+            _ => if p.kind is .Delete { return true }
+        }
+        if key is .Space && !m.cmd && !m.ctrl { a.type_text(" "); return true }
+        if a.keys.get_cloned(c) is .Some(cmd) && cmd is .Paste | .Copy | .Cut { a.run(cmd); return true }
+        a.with_field({ mut b => { let _ = edit_key(mut b, key, m, false) } })
+        return true
+    }
     if a.focus is .Palette && a.palette is .Some(p) {
         let n = p.picks.len()
         let at = p.at
@@ -334,24 +354,31 @@ priv fn App.field_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     }
 }
 
-/// Arrow keys in the file tree.
-priv fn App.tree_key(mut a: App, key: ui.KeyIn) {
+/// Arrow keys and file actions in the file tree.
+priv fn App.tree_key(mut a: App, key: ui.KeyIn, m: ui.Mods) {
     let rows = a.tree_rows()
-    let at = rows.find_index({ e => a.full(e.path) == a.tree_at }) ?? 0
     if rows.is_empty() { return }
+    let found = rows.find_index({ e => a.full(e.path) == a.tree_at })
     match key {
-        .Down => if at + 1 < rows.len() { a.tree_at = a.full(rows[at + 1].path) }
-        .Up => if at > 0 { a.tree_at = a.full(rows[at - 1].path) }
-        .Right => if rows[at].is_dir && !a.open_dirs.contains(rows[at].path) { a.open_dirs.push(rows[at].path.clone()) }
-        .Left => {
-            let p = rows[at].path.clone()
-            if a.open_dirs.contains(p) { a.open_dirs.retain({ d => d != p }) } else if !parent_of(p).is_empty() { a.tree_at = a.full(parent_of(p)) }
+        .Down => { let at = found ?? 0; if found is .Some(_) && at + 1 < rows.len() { a.tree_at = a.full(rows[at + 1].path) } else if found is .None { a.tree_at = a.full(rows[0].path) }; a.follow(.Side, if found is .Some(k) && k + 1 < rows.len() { k + 1 } else { at }, TREE_H, 20) }
+        .Up => { let at = found ?? 0; if found is .Some(_) && at > 0 { a.tree_at = a.full(rows[at - 1].path) } else if found is .None { a.tree_at = a.full(rows[0].path) }; a.follow(.Side, if found is .Some(k) && k > 0 { k - 1 } else { at }, TREE_H, 20) }
+        .Right => if found is .Some(at) { let e = rows[at]; if e.is_dir && !a.open_dirs.contains(e.path) { a.open_dirs.push(e.path.clone()) } }
+        .Left => if found is .Some(at) {
+            let e = rows[at]
+            if a.open_dirs.contains(e.path) { a.open_dirs.retain({ d => d != e.path }) } else if !parent_of(e.path).is_empty() { a.tree_at = a.full(parent_of(e.path)) }
         }
-        .Enter => if !rows[at].is_dir { a.open_path(a.full(rows[at].path), true); a.focus = .Editor }
+        .Enter => if found is .Some(at) {
+            let e = rows[at]
+            if e.is_dir {
+                if a.open_dirs.contains(e.path) { a.open_dirs.retain({ d => d != e.path }) } else { a.open_dirs.push(e.path.clone()) }
+            } else { a.open_path(a.full(e.path), true); a.focus = .Editor }
+        }
+        .F { n } if n == 2 => if found is .Some(at) { let e = rows[at]; a.run_tree_op(.Rename, e.path, e.is_dir) }
+        .Backspace | .Delete => if found is .Some(at) { let e = rows[at]; a.run_tree_op(.Delete, e.path, e.is_dir) }
+        .Char { ch } if m.cmd && (ch == 'c' || ch == 'C') => if found is .Some(at) { let e = rows[at]; a.run_tree_op(if m.opt { .CopyPath } else { .CopyRel }, e.path, e.is_dir) }
         .Escape => a.focus = .Editor
         _ => ()
     }
-    a.follow(.Side, at, TREE_H, 20)
 }
 
 /// The tree with closed folders left out.
@@ -640,9 +667,13 @@ pub fn App.pointer_down(mut a: App, x: f32, y: f32, m: ui.Mods, clicks: u64, rig
     a.typed_at = a.now
     a.hover = .None
     a.stale = true
-    let .Some(i) = a.canvas.find_hit(x, y) else { return }
+    if right {
+        if a.tree_prompt is .Some(_) || a.palette is .Some(_) || a.focus is .Settings { return }
+        if !a.right_click_tree(x, y) { a.tree_menu = .None }
+        return
+    }
+    let .Some(i) = a.canvas.find_hit(x, y) else { a.tree_menu = .None; return }
     let act = a.canvas.hits[i].act.clone()
-    if right { return }
     a.grab_x = x
     a.grab_y = y
     a.act(act, x, y, m, clicks)
@@ -722,9 +753,12 @@ pub fn App.act(mut a: App, move act: Act, x: f32, y: f32, m: ui.Mods, clicks: u6
         .Case => if a.focus is .Find | .Replace { a.find.exact = !a.find.exact; a.refind() } else { a.search.exact = !a.search.exact; a.run_search() }
         .Word => { a.search.word = !a.search.word; a.run_search() }
         .Regex => { a.search.regex = !a.search.regex; a.run_search() }
-        .Dismiss => { a.focus = if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None }
+        .Dismiss => { a.focus = if a.tree_menu is .Some(_) { .Tree } else if a.palette is .Some(p) && p.kind is .Mention { .Chat } else { .Editor }; a.palette = .None; a.suggest = .None; a.rename = .None; a.tree_menu = .None; a.tree_prompt = .None }
         .Set(s, i) => { a.press_setting(s); a.choose(s, i) }
         .PickSetting(s) => a.press_setting(s)
+        .TreeMenuAct(op) => if std.mem.replace(mut a.tree_menu, .None) is .Some(menu) { a.run_tree_op(op, menu.path, menu.is_dir) }
+        .TreePromptOk => a.finish_tree_prompt()
+        .TreePromptCancel => a.cancel_tree_prompt()
         .Effect(i) => a.go_effect(i)
         .EffectOpen(i) => { a.focus = .Effects; a.toggle_effect(i) }
         .EffectPick(i) => { a.focus = .Effects; a.pick_effect(i) }
@@ -792,6 +826,7 @@ priv fn App.field_of(a: App, f: Focus) -> Buffer {
         .Palette => match a.palette { .Some(p) => p.input.clone(), .None => Buffer.new("") }
         .Ask => match a.ask { .Some(b) => b.input.clone(), .None => Buffer.new("") }
         .Rename => match a.rename { .Some(b) => b.clone(), .None => Buffer.new("") }
+        .TreePrompt => match a.tree_prompt { .Some(p) => p.input.clone(), .None => Buffer.new("") }
         .Play(b) => a.play_text(b)
         _ => Buffer.new("")
     }

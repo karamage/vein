@@ -197,14 +197,70 @@ priv fn Host.serve(mut h: Host, mut a: App, move r: Req) needs { std.sys.Fs, std
         .ClipSet { text } => { h.clip = text.clone(); if h.window != 0 { let _ = ui.WindowHost.clipboard_write(h.window, text) } }
         .ClipGet => a.on_ev(.Clip { text: h.read_clip() })
         .Remove { path } => { let _ = try std.sys.Fs.remove(path); a.timers.tree = a.after(50) }
-        .Move { from, to } => { let _ = try std.sys.Fs.rename(from, to); a.timers.tree = a.after(50) }
-        .MakeDir { path } => { let _ = try std.sys.Fs.make_dir_all(path); a.timers.tree = a.after(50) }
+        .Trash { path } => {
+            if !h.root.is_empty() && inside_root_clean(h.root, path) && stays_in(h.root, parent_of(path)) {
+                let has_trash = (try std.sys.Fs.exists("/usr/bin/trash")) is .Ok(true)
+                if has_trash {
+                    let c = std.sys.command("/usr/bin/trash")
+                    c.args = [path.clone()]
+                    c.timeout_ns = 5000 * MS
+                    match try std.sys.Process.run_status(c) {
+                        .Ok(out) if out.status is .Code { code: 0 } => a.say("Moved ${base_name(path)} to Trash")
+                        .Ok(_) => a.say("Couldn't move ${base_name(path)} to Trash")
+                        .Err(_) => a.say("Couldn't move ${base_name(path)} to Trash")
+                    }
+                } else {
+                    match try std.sys.Fs.remove(path) {
+                        .Ok(_) => a.say("Removed ${base_name(path)}")
+                        .Err(e) => a.say("Couldn't remove ${base_name(path)}: ${why(e)}")
+                    }
+                }
+                a.timers.tree = a.after(50)
+            }
+        }
+        .CreateFile { path } => {
+            if !h.root.is_empty() && inside_root_clean(h.root, path) {
+                let parent = parent_of(path)
+                if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) {
+                    a.say("Couldn't create ${base_name(path)}: ${why(e)}")
+                } else if !stays_in(h.root, parent) {
+                    a.say("Couldn't create ${base_name(path)}: path is outside the project")
+                } else if (try std.sys.Fs.exists(path)) is .Ok(true) {
+                    a.say("Already exists: ${base_name(path)}")
+                } else {
+                    let err = write_file(path, "")
+                    if !err.is_empty() { a.say("Couldn't create ${base_name(path)}: $err") }
+                }
+                a.timers.tree = a.after(50)
+            }
+        }
+        .Move { from, to } => {
+            if !h.root.is_empty() && inside_root_clean(h.root, from) && inside_root_clean(h.root, to) && stays_in(h.root, parent_of(from)) && stays_in(h.root, parent_of(to)) {
+                if (try std.sys.Fs.rename(from, to)) is .Err(e) { a.say("Couldn't rename ${base_name(from)}: ${why(e)}") }
+                a.timers.tree = a.after(50)
+            }
+        }
+        .MakeDir { path } => {
+            if !h.root.is_empty() && inside_root_clean(h.root, path) {
+                if (try std.sys.Fs.make_dir_all(path)) is .Err(e) { a.say("Couldn't create ${base_name(path)}: ${why(e)}") }
+                a.timers.tree = a.after(50)
+            }
+        }
         .Folders { typed } => a.on_ev(.Folders { typed, found: folders_like(typed) })
         .Reveal { path } => if path.starts_with("https://") || path.starts_with("/") {
             let c = std.sys.command("/usr/bin/open")
             c.args = [path]
             c.timeout_ns = 3000 * MS
             let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+        }
+        .RevealItem { path } => if !h.root.is_empty() && (path == h.root || inside_root_clean(h.root, path)) {
+            let c = std.sys.command("/usr/bin/open")
+            c.args = ["-R", path.clone()]
+            c.timeout_ns = 3000 * MS
+            match try std.sys.Process.run_status(c) {
+                .Ok(out) if out.status is .Code { code: 0 } => ()
+                _ => a.say("Couldn't reveal ${base_name(path)}")
+            }
         }
         .Quit => h.quit = true
     }
@@ -245,6 +301,12 @@ priv fn Host.perform(mut h: Host, mut a: App, job: Job, dir: str, r: Rehearsal) 
 
 /// Whether `path` is still below `dir` once links are followed. A linked folder is copied as a link,
 /// and writing through it would change the original.
+priv fn inside_root_clean(root: str, path: str) -> bool {
+    let base = if root.ends_with("/") && root.len() > 1 { root[0..root.len() - 1] } else { root }
+    if base == "/" { return path.starts_with("/") && !path.contains("/../") && !path.ends_with("/..") }
+    path.starts_with("$base/") && !path.contains("/../") && !path.ends_with("/..")
+}
+
 priv fn stays_in(dir: str, path: str) -> bool needs { std.sys.Fs } {
     let .Ok(top) = try std.sys.Fs.resolve(dir) else { return false }
     let .Ok(full) = try std.sys.Fs.resolve(path) else { return false }
