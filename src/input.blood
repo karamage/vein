@@ -394,6 +394,7 @@ pub fn App.run(mut a: App, cmd: Cmd) {
         .GotoSymbol => a.open_palette(.Symbols)
         .ProjectSymbol => a.open_palette(.ProjectSymbols)
         .OpenFolder => a.open_palette(.Folder)
+        .RefreshTree => a.ask_for(.Tree)
         .NewFile => a.new_file()
         .SaveAll => a.save_all()
         .CloseTab => if a.cur is .Some(id) { a.close_doc(id) }

@@ -9,7 +9,7 @@ pub enum Cmd {
     ToggleComment, LineUp, LineDown, DuplicateLine, DeleteLine, JoinLines
     CaretUp, CaretDown, NextMatch, AllMatches, Format, Rename, FoldHere, UnfoldAll, FoldAll, Complete
     Definition, References, Hover, Back, Forward, NextProblem, PrevProblem, Bracket
-    Files, Search, Git, Outline, Sidebar, Chat, Panel, Problems, Output, Terminal, NewTerminal, Tests, Effects, DerivePeek, Copies
+    Files, Search, Git, Outline, Sidebar, Chat, Panel, Problems, Output, Terminal, NewTerminal, Tests, Effects, DerivePeek, Copies, RefreshTree
     ZoomIn, ZoomOut, ZoomReset, Theme, Wrap, Vim, Ownership, CloneLens
     Run, Build, Check, Test, TestHere, FuzzHere, Replay, Trace, KeepInput, TryOut, KeepTry, Lint, Stop
     Ask, NewChat, AddToChat, FixProblem, Explain, WriteTests, AcceptAll, RejectAll, StopAi, Restore, Backend, Model
@@ -35,6 +35,7 @@ pub fn all_cmds() -> Vec<CmdInfo> {
         ci(.ProjectSymbol, "Go to Symbol in Project", "⌘T"),
         ci(.NewFile, "New File", "⌘N"),
         ci(.OpenFolder, "Open Folder…", "⌘O"),
+        ci(.RefreshTree, "Refresh Files", ""),
         ci(.Save, "Save", "⌘S"),
         ci(.SaveAll, "Save All", "⌥⌘S"),
         ci(.CloseTab, "Close Tab", "⌘W"),
