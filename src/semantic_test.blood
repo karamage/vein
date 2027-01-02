@@ -159,3 +159,151 @@ test "semantic: body edits, comments and non-Blood files have no summary" {
     d.update("notes.md", old, new, hunks_between(old, new))
     assert d.groups.is_empty()
 }
+
+test "agent: on_changed preserves dirty tabs and restore never deletes skipped >1MB or dirty files" {
+    let a = App.new("/p", "/h", Tools {})
+    let _ = a.add_doc("/p/dirty.blood", "original", 1)
+    a.docs[0].buf.type_text(" manual")
+    assert a.docs[0].buf.is_modified()
+    a.chat.before = [Saved { path: "/p/dirty.blood", text: "original" }]
+    a.on_changed([Saved { path: "/p/dirty.blood", text: "agent-edit" }])
+    assert a.docs[0].buf.text() == " manualoriginal"
+    assert a.docs[0].conflict
+
+    // Clean tab still updates cleanly.
+    let _ = a.add_doc("/p/clean.blood", "before", 1)
+    a.chat.before.push(Saved { path: "/p/clean.blood", text: "before" })
+    a.on_changed([Saved { path: "/p/clean.blood", text: "after" }])
+    assert a.docs[1].buf.text() == "after"
+    assert !a.docs[1].buf.is_modified()
+
+    // Pre-existing tab in `before` with unsaved edits must NOT be overwritten by restore, nor forgotten.
+    a.docs[0].buf.type_text("!")
+    let keep_dirty = a.docs[0].buf.text()
+    a.chat.changed.push("/p/dirty.blood")
+    a.reqs = []
+    a.restore("/p/dirty.blood")
+    assert !a.reqs.any({ r => r is .Write { path, .. } && path == "/p/dirty.blood" })
+    assert a.docs[0].buf.text() == keep_dirty
+    assert a.chat.changed.contains("/p/dirty.blood")
+
+    // Pre-existing >1 MB file recorded as skipped must NOT be removed by restore, nor forgotten.
+    a.chat.skipped = ["/p/big.blood"]
+    a.chat.changed.push("/p/big.blood")
+    let _ = a.add_doc("/p/big.blood", "shrunk", 1)
+    a.reqs = []
+    a.restore("/p/big.blood")
+    assert !a.reqs.any({ r => r is .Remove { .. } })
+    assert a.doc_at("/p/big.blood") is .Some(_)
+    assert a.chat.changed.contains("/p/big.blood")
+
+    // Brand-new file with unsaved manual edits must NOT be removed or dropped by restore, nor forgotten.
+    let _ = a.add_doc("/p/new_dirty.blood", "gen", 1)
+    let .Some(ndi) = a.doc_at("/p/new_dirty.blood") else { assert false; return }
+    a.docs[ndi].buf.type_text("!")
+    a.chat.changed.push("/p/new_dirty.blood")
+    a.reqs = []
+    a.restore("/p/new_dirty.blood")
+    assert !a.reqs.any({ r => r is .Remove { .. } })
+    assert a.doc_at("/p/new_dirty.blood") is .Some(_)
+    assert a.chat.changed.contains("/p/new_dirty.blood")
+
+    // on_changed deleted=true on dirty tab preserves text and marks conflict.
+    a.on_changed([Saved { path: "/p/dirty.blood", text: "", deleted: true }])
+    assert a.docs[0].buf.text() == keep_dirty
+    assert a.docs[0].conflict
+
+    // Brand-new clean file still removes normally.
+    let _ = a.add_doc("/p/new_clean.blood", "gen", 1)
+    a.chat.changed.push("/p/new_clean.blood")
+    a.reqs = []
+    a.restore("/p/new_clean.blood")
+    assert a.reqs.any({ r => r is .Remove { path } && path == "/p/new_clean.blood" })
+    assert a.doc_at("/p/new_clean.blood") is .None
+    assert !a.chat.changed.contains("/p/new_clean.blood")
+}
+
+test "snapshot: oversized pre-existing file is marked skipped on first snapshot" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-snap-skip") else { assert false; return }
+        let root = td.path().clone()
+        defer { let _ = try td.close() }
+        let fd = try { std.sys.Fs.open("$root/huge.txt", .CreateNew)? } catch { _ => { assert false; return } }
+        assert (try std.sys.Fs.truncate(fd, 1_100_000)) is .Ok(_)
+        assert (try std.sys.Fs.close(move fd)) is .Ok(_)
+        assert write_file("$root/small.txt", "hi").is_empty()
+
+        let h = Host.new(root, root, "/usr/bin:/bin")
+        defer Host.close(move h)
+        let a = App.new(root, root, Tools {})
+        a.now = std.sys.Clock.now()
+        a.reqs = [.Snapshot { first: true }]
+        let _ = h.turn(mut a)
+        assert a.chat.skipped.contains("$root/huge.txt")
+        assert a.chat.before.any({ s => s.path == "$root/small.txt" })
+        // Simulate agent shrinking huge.txt below 1 MB: restore must refuse `.Remove`.
+        assert write_file("$root/huge.txt", "small now").is_empty()
+        a.reqs = [.Snapshot { first: false }]
+        let _ = h.turn(mut a)
+        assert a.chat.changed.contains("$root/huge.txt")
+        a.reqs = []
+        a.restore("")
+        assert !a.reqs.any({ r => r is .Remove { path } && path == "$root/huge.txt" })
+    }
+}
+
+test "inline ask: preserves Agent baseline, ignores empty/fence reply, and avoids blind undo and ABA" {
+    let a = App.new("/p", "/h", Tools { has_key: true })
+    a.settings.backend = .Api
+    let _ = a.add_doc("/p/a.blood", "line1\nline2", 1)
+    a.activate(0)
+    a.docs[0].before = .Some(["agent-baseline"])
+    a.open_ask()
+    let .Some(box) = a.ask.clone() else { assert false; return }
+    box.input.type_text("rewrite")
+    a.ask = .Some(box)
+    a.send_ask()
+    // Must reuse existing Agent baseline without claiming ownership.
+    assert a.ask is .Some(b1) && !b1.own_before
+    // Empty / whitespace / fenced empty answer must not wipe the region.
+    a.on_ai(.Inline, bytes_of("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"```blood\\n```\\n\"}}\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\ndata: {\"type\":\"message_stop\"}\n"))
+    assert a.docs[0].buf.text() == "line1\nline2"
+    assert a.ask is .Some(b2) && !b2.error.is_empty()
+    // Closing without keeping preserves Agent baseline.
+    a.close_ask(false)
+    assert a.docs[0].before == Option<Vec<str>>.Some(["agent-baseline"])
+
+    // Edit before first chunk arrives stops inline apply cleanly.
+    a.open_ask()
+    let .Some(box_pre) = a.ask.clone() else { assert false; return }
+    box_pre.input.type_text("late")
+    a.ask = .Some(box_pre)
+    a.send_ask()
+    a.docs[0].buf.type_text("PRE")
+    let after_pre = a.docs[0].buf.text()
+    a.on_ai(.Inline, bytes_of("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"late1\\n\"}}\n"))
+    assert a.docs[0].buf.text() == after_pre
+    a.close_ask(false)
+    assert a.docs[0].buf.text() == after_pre
+    assert a.docs[0].before == Option<Vec<str>>.Some(["agent-baseline"])
+
+    // ABA collision: user does undo() + new commit with same undos.len() -> must NOT undo user edit.
+    a.docs[0].buf.set_text("line1\nline2")
+    a.docs[0].buf.mark_saved()
+    a.open_ask()
+    let .Some(box2) = a.ask.clone() else { assert false; return }
+    box2.input.type_text("change")
+    a.ask = .Some(box2)
+    a.send_ask()
+    a.on_ai(.Inline, bytes_of("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"new1\\n\"}}\n"))
+    assert a.docs[0].buf.text().contains("new1")
+    assert a.docs[0].buf.undo()
+    a.docs[0].buf.type_text("USER")
+    a.docs[0].buf.commit(a.docs[0].buf.sels.clone(), .Other)
+    let after_user = a.docs[0].buf.text()
+    a.on_ai(.Inline, bytes_of("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"new2\\n\"}}\n"))
+    assert a.docs[0].buf.text() == after_user
+    a.close_ask(false)
+    assert a.docs[0].buf.text() == after_user
+    assert a.docs[0].before == Option<Vec<str>>.Some(["agent-baseline"])
+}

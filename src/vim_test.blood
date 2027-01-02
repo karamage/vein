@@ -209,7 +209,21 @@ test "vim: the command line" {
     let a = vim_app("‸a")
     vim_play(mut a, "xix⎋:w⏎")
     assert a.reqs.any({ r => r is .Write { path, .. } && path == "/p/src/a.blood" })
+    assert a.docs[0].buf.is_modified()
+    a.docs[0].conflict = true
+    a.on_wrote("/p/src/a.blood", 2, "disk full")
+    assert a.docs[0].buf.is_modified()
+    assert a.docs[0].conflict
+    a.on_wrote("/p/src/a.blood", 2, "")
+    assert a.docs[0].buf.is_modified()
+    assert a.docs[0].conflict
+    // Retry save and let `.Wrote` succeed with no edits in flight.
+    a.reqs = []
+    vim_play(mut a, ":w⏎")
+    assert a.docs[0].buf.is_modified()
+    a.on_wrote("/p/src/a.blood", 3, "")
     assert !a.docs[0].buf.is_modified()
+    assert !a.docs[0].conflict
     vim_play(mut a, "ix⎋:q⏎")
     assert a.docs.len() == 1
     vim_play(mut a, ":q!⏎")
@@ -300,4 +314,107 @@ test "vim: places that are gone don't matter" {
     b.docs[0].buf.set_text("a\nb\nc")
     vim_play(mut b, "hd")
     assert b.vim_mode() is .Normal
+}
+
+test "save and :wq never lose edits on failure, concurrent typing, or overlapping writes" {
+    // 1. Editing while `.Write` is in flight keeps doc dirty; undo restores clean state.
+    let a = vim_app("‸hi")
+    vim_play(mut a, "a!⎋:w⏎")
+    assert a.docs[0].buf.is_modified()
+    vim_play(mut a, "a?⎋")
+    assert a.docs[0].buf.is_modified()
+    a.on_wrote("/p/src/a.blood", 2, "")
+    assert a.docs[0].buf.is_modified()
+    vim_play(mut a, "u")
+    assert !a.docs[0].buf.is_modified()
+
+    // 2. `:wq` waits for `.Wrote` and stays open on error or concurrent edits.
+    let b = vim_app("‸hi")
+    vim_play(mut b, "a!⎋:wq⏎")
+    assert b.docs.len() == 1
+    b.on_wrote("/p/src/a.blood", 2, "permission denied")
+    assert b.docs.len() == 1
+    assert b.docs[0].buf.is_modified()
+
+    vim_play(mut b, ":wq⏎")
+    assert b.docs.len() == 1
+    vim_play(mut b, "a?⎋")
+    b.on_wrote("/p/src/a.blood", 3, "")
+    assert b.docs.len() == 1
+    assert b.docs[0].buf.is_modified()
+
+    vim_play(mut b, ":wq⏎")
+    assert b.docs.len() == 1
+    b.on_wrote("/p/src/a.blood", 4, "")
+    assert b.docs.is_empty()
+
+    // 3. Back-to-back saves: first `.Wrote` does not prematurely clear the second save.
+    let c = vim_app("‸hi")
+    vim_play(mut c, "a1⎋:w⏎")
+    vim_play(mut c, "a2⎋:w⏎")
+    c.on_wrote("/p/src/a.blood", 2, "")
+    assert c.docs[0].buf.is_modified()
+    c.on_wrote("/p/src/a.blood", 3, "")
+    assert !c.docs[0].buf.is_modified()
+
+    // 4. `:wq` on unnamed buffer opens NewFile palette without closing the tab.
+    let d = vim_app("‸hi")
+    d.docs[0].path = ""
+    vim_play(mut d, ":wq⏎")
+    assert d.docs.len() == 1
+    assert d.palette is .Some(p) && p.kind is .NewFile
+
+    // 5. History divergence while `.Write` is in flight must NEVER falsely mark a different step saved.
+    let e = vim_app("‸")
+    vim_play(mut e, "iA\n⎋:w⏎")
+    assert e.docs[0].buf.is_modified()
+    vim_play(mut e, "uiX⎋aY⎋")
+    let divergent = e.docs[0].buf.text()
+    e.on_wrote("/p/src/a.blood", 2, "")
+    assert e.docs[0].buf.is_modified()
+    vim_play(mut e, "u")
+    assert e.docs[0].buf.text() != divergent
+    assert e.docs[0].buf.text().contains("X")
+    assert e.docs[0].buf.is_modified()
+
+    // 6. `:wqa` waits for `.Write` to confirm before quitting, and cancels on error.
+    let f = vim_app("‸hi")
+    vim_play(mut f, "a!⎋:wqa⏎")
+    assert !f.quitting
+    assert f.quit_after_save
+    f.on_wrote("/p/src/a.blood", 2, "disk full")
+    assert !f.quitting
+    assert !f.quit_after_save
+    vim_play(mut f, ":wqa⏎")
+    assert !f.quitting
+    assert f.quit_after_save
+    f.on_wrote("/p/src/a.blood", 3, "")
+    assert f.quitting
+
+    // 7. Renaming a tab while `.Write` is in flight clears pending save state so future saves work.
+    let g = vim_app("‸hi")
+    vim_play(mut g, "a!⎋:w⏎")
+    assert g.docs[0].pending_saves == 1
+    g.on_moved("/p/src/a.blood", "/p/src/b.blood")
+    assert g.docs[0].pending_saves == 0
+    assert g.docs[0].pending_save is .None
+    g.on_wrote("/p/src/a.blood", 2, "")
+    vim_play(mut g, ":w⏎")
+    g.on_wrote("/p/src/b.blood", 3, "")
+    assert !g.docs[0].buf.is_modified()
+
+    // 8. Optimistic write outside App.save (e.g. settings sync) failing marks open tab dirty.
+    let h = vim_app("‸hi")
+    h.docs[0].buf.mark_saved()
+    assert h.docs[0].pending_saves == 0
+    h.on_wrote("/p/src/a.blood", 0, "read-only")
+    assert h.docs[0].buf.is_modified()
+
+    // 9. `:wq` on a Compare tab closes it immediately without writing.
+    let j = vim_app("‸hi")
+    j.docs[0].kind = .Compare
+    j.reqs = []
+    vim_play(mut j, ":wq⏎")
+    assert j.docs.is_empty()
+    assert !j.reqs.any({ r => r is .Write { .. } })
 }
