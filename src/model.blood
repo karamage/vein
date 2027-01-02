@@ -557,6 +557,8 @@ pub struct App {
     pub scroll_acc: f32 = 0.0
     /// Another project was chosen; the shell starts over with it.
     pub open_root: str = ""
+    /// True when the native folder picker was requested from the palette.
+    pub want_folder: bool = false
     /// Projects opened before, latest first.
     pub recent: Vec<str> = []
     /// The next committed text that arrives for this path opens a comparison.

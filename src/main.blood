@@ -158,11 +158,23 @@ priv fn session(args: Args, root: str, file: str, home: str, mut script: Script)
     let title = ""
     let rooted = false
     let menu: i32 = -1
+    let pick_buf: Vec<u8> = Vec.filled<u8>(4096, 0)
     while true {
         a.tick(std.sys.Clock.now())
         // The menu bar comes with the first window.
         if menu < 0 && !quiet { menu = MenuBar.install() }
         if menu >= 0 && MenuBar.take() { a.menu_settings() }
+        if menu >= 0 && a.want_folder { a.want_folder = false; MenuBar.choose_folder() }
+        if menu >= 0 {
+            let n = MenuBar.take_folder(mut pick_buf.slice_mut(0, pick_buf.len()))
+            if n > 0 {
+                if (try std.text.from_utf8_slice(pick_buf.view_of()[0..n.to_u64()])) is .Ok(picked) && !picked.is_empty() { a.open_folder(picked) }
+            } else if n == -2 {
+                rooted = false
+                a.stale = true
+                r.wake_now()
+            }
+        }
         let _ = h.turn(mut a)
         if !a.quitting && played && script.play(mut a, h.busy(a.now) || a.unsettled()) { a.quitting = true }
         // Register a custom font family with the window when the setting changes.

@@ -700,7 +700,7 @@ pub fn App.accept_pick(mut a: App, which: u64) {
         .Go { path, line, col } => if line == std.u64.MAX { a.open_path(path, true) } else { a.go(path, Pos.at(line, col)) }
         .Mention(path) => a.mention_file(path)
         .Folder(path) => a.open_folder(path)
-        .Finder => a.ask_for(.Start { job: .Choose, argv: ["/usr/bin/osascript", "-e", "tell me to activate", "-e", "POSIX path of (choose folder with prompt \"Open a project\")"], cwd: "/", input: "", keep_open: false })
+        .Finder => { a.palette = .None; a.focus = .Editor; a.want_folder = true; a.stale = true }
     }
 }
 
