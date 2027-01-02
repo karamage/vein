@@ -212,7 +212,7 @@ The Blood compiler's language server (`blood lsp`) runs as a separate process wi
 ### Prerequisites
 
 - **macOS 15 or later** on **Apple silicon**
-- **[`blood` compiler](https://blood-lang.org)** (tested with `0.0.29`) — Vein finds it on `PATH` and in common locations such as `~/.blood/bin`, `~/.local/bin`, `/opt/homebrew/bin`, or `.toolchain/blood`. Set `VEIN_BLOOD` to point to a specific binary.
+- **[`blood` compiler](https://blood-lang.org)** (tested with `0.0.30`) — Vein finds it on `PATH` and in common locations such as `~/.blood/bin`, `~/.local/bin`, `/opt/homebrew/bin`, or `.toolchain/blood`. Set `VEIN_BLOOD` to point to a specific binary.
 - **[Claude Code](https://claude.com/claude-code)** (`claude`) or **`ANTHROPIC_API_KEY`** — *optional*; only needed if you use the AI coding agent, `⌘K`, AI commands, or *AI suggestions*.
 
 ### Build it yourself
@@ -224,7 +224,7 @@ scripts/app.sh          # builds build/Vein.app (size-optimized with --opt z --l
 open build/Vein.app     # or launch directly: build/vein path/to/project
 ```
 
-- `package.blood` pins the compiler that builds Vein to `0.0.29`.
+- `package.blood` pins the compiler that builds Vein to `0.0.30`.
 - Pass `--dev` (`scripts/app.sh --dev`) for faster debug builds during development.
 - An app built locally embeds the compiler path (`VEIN_BLOOD`) in its `Info.plist` so launching from Finder or the Dock works without extra shell setup.
 - Started without a path, Vein reopens the project you had open last.

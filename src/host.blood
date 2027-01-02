@@ -134,8 +134,8 @@ pub fn Host.turn(mut h: Host, mut a: App) -> bool needs { std.sys.Fs, std.sys.En
     }
     if h.poll(mut a) { any = true }
     if poll_watch_within(mut h, mut a, 0) { any = true }
-    // Fallback poll for open files only when no directory watcher is active.
-    if h.watcher.is_empty() && a.now > h.looked + 1500 * MS && a.focused {
+    // The watcher is silent about open files outside the project, like the settings, and below `SKIP_DIRS`.
+    if a.now > h.looked + 1500 * MS && a.focused {
         h.looked = a.now
         if check_open_docs(mut a) { any = true }
     }

@@ -54,3 +54,27 @@ test "sidebar: refresh button queues a tree reload" {
     a.pointer_up()
     assert a.reqs.any({ r => r is .Tree })
 }
+
+test "watch: an open file outside the project still reloads when it changes elsewhere" {
+    provide { std.sys.Host, ui.WindowHost, pty.PtySys, std.os.Libc } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("vein-watch") else { assert false; return }
+        let base = td.path().clone()
+        defer { let _ = try td.close() }
+        let root = "$base/project"
+        assert (try std.sys.Fs.make_dir_all("$root/build")) is .Ok(_)
+        let h = Host.new(root, base, "/usr/bin:/bin")
+        defer Host.close(move h)
+        assert !h.watcher.is_empty()
+        // Settings live outside the root, and what is below a skipped folder is never reported.
+        for path in ["$base/settings.json", "$root/build/out.txt"] {
+            assert write_file(path, "new").is_empty()
+            let a = App.new(root, base, Tools {})
+            a.now = std.sys.Clock.now()
+            a.focused = true
+            let _ = a.add_doc(path, "old", 1)
+            h.looked = 0
+            let _ = h.turn(mut a)
+            assert a.reqs.any({ r => r is .Read { path: p, .. } && p == path })
+        }
+    }
+}
