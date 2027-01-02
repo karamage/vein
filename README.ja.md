@@ -378,8 +378,8 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 2. **プロジェクト内に閉じたツール境界**: `api` バックエンドのファイルツールはすべてパスを正規化して `inside_root` で検査し、開いているプロジェクト外のパスへのアクセスを遮断します。`blood` ツールも `check` / `test` / `lint` / `map` / `show` / `guide` に限定しています。`claude` バックエンドでも `--safe-mode` と明示的な `--tools` / `--allowedTools` で権限を絞ります。
 3. **API キーをコマンドライン引数へ露出しない**: `api` バックエンドは `curl` の `--variable %ANTHROPIC_API_KEY --expand-header` を使って環境変数から直接ヘッダを展開するため、`ps` 等から見えるプロセス引数に API キーは残りません。
 4. **アトミック書き込みと事前スナップショット**: ファイル保存は一時ファイル経由のアトミック書き込みで行い、クラッシュ時の破損を防ぎます。エージェント実行前にはプロジェクト内のファイルをスナップショット保持するため、ハンク単位の取り消しや実行前への一括復元を安全に行えます。
-5. **起動する外部プログラム**: `blood`、`git`、`grep`、`cp`（プロジェクトの一時的な写しの作成）、`open`（リンクを開く操作）、`osascript`（フォルダ選択ダイアログを出す固定のスクリプト）、AI 機能で使う `claude` または `curl` です。引数はすべてリストで渡し、文字列からシェルのコマンドを組み立てることはありません。シェルを起動するのは内蔵ターミナルだけで、ユーザー自身のログインシェルを使います。
-6. **ネイティブコード**: Vein 自身のものは、メニューバーに *Settings* を追加する [`mac/menu.m`](mac/menu.m) だけです。依存パッケージでは、`ui` と `ui.app` がウィンドウ、`pty` がターミナル、`diff` が C インターフェースのために使います。いずれも Blood 公式のパッケージで、`package.lock` で固定しています。
+5. **起動する外部プログラム**: `blood`、`git`、`grep`、`cp`（プロジェクトの一時的な写しの作成）、`open`（リンクを開く操作と *Reveal in Finder*）、`trash`（*Move to Trash*）、AI 機能で使う `claude` または `curl` です。引数はすべてリストで渡し、文字列からシェルのコマンドを組み立てることはありません。シェルを起動するのは内蔵ターミナルだけで、ユーザー自身のログインシェルを使います。
+6. **ネイティブコード**: Vein 自身のものは、メニューバーに *Settings* を追加し、フォルダ選択ダイアログを出す [`mac/menu.m`](mac/menu.m) だけです。依存パッケージでは、`ui` と `ui.app` がウィンドウ、`pty` がターミナル、`watch` とそれが使う `walk` がファイルの変更の検知、`diff` が C インターフェースのために使います。いずれも Blood 公式のパッケージで、`package.lock` で固定しています。
 
 脆弱性の報告方法は [SECURITY.md](SECURITY.md) を参照してください。
 
@@ -403,7 +403,7 @@ Vein.app（約 3.0 MB のネイティブ Blood バイナリ＋AppKit メニュ�
 
 - **言語**: [Blood](https://blood-lang.org)（`package.blood`）
 - **使用 Blood パッケージ**: `ui`, `ui.app`, `ui.tokens`, `vt`, `pty`, `syntax`, `fuzzy`, `diff`
-- **ネイティブ macOS 連携**: 最小限の Objective-C AppKit メニューバーブリッジ（`mac/menu.m`）
+- **ネイティブ macOS 連携**: メニューバーとフォルダ選択ダイアログのための最小限の Objective-C AppKit ブリッジ（`mac/menu.m`）
 
 ### ディレクトリ構成
 
@@ -435,7 +435,7 @@ vein/
 │   ├── settings.blood         # アプリ内設定画面
 │   ├── cmd.blood              # コマンド一覧と macOS ショートカット定義
 │   └── *_test.blood           # ユニットテスト（buffer / sight / effects / semantic / peek / copies / offers / replay / play / vim / settings / host / logic）
-├── mac/menu.m                 # ネイティブ AppKit メニューバー統合
+├── mac/menu.m                 # ネイティブ AppKit のメニューバーとフォルダ選択ダイアログ
 ├── tests/
 │   ├── sample/                # Orbit サンプル Blood プロジェクト（voyage / logbook / vec2 / main）
 │   ├── e2e/*.vein             # ヘッドレス E2E セッションテスト（28 スイート）

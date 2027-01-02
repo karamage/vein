@@ -377,8 +377,8 @@ Vein.app (~3.0 MB native Blood binary + AppKit menu shim)
 2. **Project-scoped tool sandbox**: in the `api` backend, every file tool path is normalized and checked with `inside_root` so paths escaping the open project directory are rejected; the `blood` tool permits only `check`, `test`, `lint`, `map`, `show`, and `guide`. In the `claude` backend, `--safe-mode` and explicit `--tools` / `--allowedTools` restrict capabilities.
 3. **API key never exposed in process arguments**: the `api` backend passes `ANTHROPIC_API_KEY` to `curl` via `--variable %ANTHROPIC_API_KEY --expand-header`, keeping the key out of command-line arguments visible to other processes.
 4. **Atomic writes & pre-agent snapshots**: file saves use atomic write-and-rename so crashes cannot leave half-written files. Before an AI agent run modifies anything, Vein snapshots the project files in memory so you can undo individual hunks or restore every file cleanly.
-5. **Programs it starts**: Vein runs `blood`, `git`, `grep`, `cp` (for the temporary copies of a project), `open` (for links), `osascript` (a fixed script that shows the folder dialog) and, for AI features, `claude` or `curl`. Each gets its arguments as a list. Vein never builds a shell command from text. The only shell is your own login shell in the built-in terminal.
-6. **Native code**: Vein's own is [`mac/menu.m`](mac/menu.m), which adds *Settings* to the menu bar. Of its dependencies, `ui` and `ui.app` need native code for the window, `pty` for the terminal, and `diff` for its C interface. All are Blood's own packages, locked in `package.lock`.
+5. **Programs it starts**: Vein runs `blood`, `git`, `grep`, `cp` (for the temporary copies of a project), `open` (for links and *Reveal in Finder*), `trash` (for *Move to Trash*) and, for AI features, `claude` or `curl`. Each gets its arguments as a list. Vein never builds a shell command from text. The only shell is your own login shell in the built-in terminal.
+6. **Native code**: Vein's own is [`mac/menu.m`](mac/menu.m), which adds *Settings* to the menu bar and shows the folder dialog. Of its dependencies, `ui` and `ui.app` need native code for the window, `pty` for the terminal, `watch` and the `walk` it uses for noticing changed files, and `diff` for its C interface. All are Blood's own packages, locked in `package.lock`.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
@@ -402,7 +402,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 - **Language**: [Blood](https://blood-lang.org) (`package.blood`)
 - **Blood packages**: `ui`, `ui.app`, `ui.tokens`, `vt`, `pty`, `syntax`, `fuzzy`, `diff`
-- **Native macOS shim**: minimal Objective-C AppKit menu bar bridge (`mac/menu.m`)
+- **Native macOS shim**: minimal Objective-C AppKit bridge for the menu bar and the folder dialog (`mac/menu.m`)
 
 ### Project structure
 
@@ -434,7 +434,7 @@ vein/
 │   ├── settings.blood         # In-app Settings screen
 │   ├── cmd.blood              # Command registry & macOS shortcut table
 │   └── *_test.blood           # Blood unit tests (buffer, sight, effects, semantic, peek, copies, offers, replay, play, vim, settings, host, logic)
-├── mac/menu.m                 # Native AppKit menu bar integration
+├── mac/menu.m                 # Native AppKit menu bar and folder dialog
 ├── tests/
 │   ├── sample/                # Orbit sample Blood project (voyage, logbook, vec2, main)
 │   ├── e2e/*.vein             # End-to-end headless session scripts (28 suites)
